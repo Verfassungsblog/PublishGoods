@@ -1,5 +1,7 @@
 pub mod api;
 pub mod git;
+pub mod remote;
+pub mod remote_api;
 pub mod user_interface;
 
 /// HTTP-level coverage of template ownership: templates are only visible, editable and usable
@@ -74,6 +76,7 @@ mod integration_tests {
                     super::user_interface::form_create_template,
                     super::api::get_template,
                     super::api::update_template,
+                    super::api::update_template_metadata,
                     super::api::get_assets,
                     super::api::get_assets_for_export_format,
                     super::api::get_asset_file,
@@ -95,6 +98,13 @@ mod integration_tests {
                     super::api::move_export_step,
                     super::api::update_export_step,
                     super::api::delete_export_step,
+                    super::remote_api::get_git_status,
+                    super::remote_api::set_git_remote,
+                    super::remote_api::delete_git_remote,
+                    super::remote_api::regenerate_git_key,
+                    super::remote_api::forget_git_host_key,
+                    super::remote_api::pull_git_remote,
+                    super::remote_api::push_git_remote,
                     crate::projects::api::get_project_template,
                     crate::projects::api::set_project_template,
                     crate::projects::api::list_project_templates,
@@ -761,12 +771,9 @@ mod integration_tests {
         for dir in ["assets", "formats/pdf"] {
             std::fs::create_dir_all(w.settings.template_dir(id).join(dir)).unwrap();
         }
-        for (url, invalid) in [
-            (format!("/api/templates/{id}/assets"), Status::ImATeapot),
-            (
-                format!("/api/templates/{id}/export_formats/pdf/assets"),
-                Status::BadRequest,
-            ),
+        for url in [
+            format!("/api/templates/{id}/assets"),
+            format!("/api/templates/{id}/export_formats/pdf/assets"),
         ] {
             // nothing to delete is still a (successful) change
             let before = version(&w, id).await;
@@ -778,7 +785,10 @@ mod integration_tests {
             assert_ne!(version(&w, id).await, before, "{url}");
 
             let body = serde_json::json!({ "paths": [""] });
-            assert_eq!(send(&w, "DELETE", url, Some(body)).await, invalid);
+            assert_eq!(
+                send(&w, "DELETE", url, Some(body)).await,
+                Status::BadRequest
+            );
         }
         Ok(())
     }
@@ -791,16 +801,11 @@ mod integration_tests {
         std::fs::create_dir_all(w.settings.template_dir(id).join("formats/pdf")).unwrap();
         std::fs::create_dir_all(w.settings.template_dir(id).join("assets")).unwrap();
 
-        for (url, dir, conflict) in [
-            (
-                format!("/api/templates/{id}/assets/folder"),
-                "assets/sub",
-                Status::ImATeapot,
-            ),
+        for (url, dir) in [
+            (format!("/api/templates/{id}/assets/folder"), "assets/sub"),
             (
                 format!("/api/templates/{id}/export_formats/pdf/assets/folder"),
                 "formats/pdf/sub",
-                Status::Conflict,
             ),
         ] {
             let body = serde_json::json!({ "name": "sub" });
@@ -815,7 +820,7 @@ mod integration_tests {
             // git doesn't track the empty folder: no commit for it
             assert!(!commit_messages(&w, id).iter().any(|m| m.contains("folder")));
 
-            assert_eq!(send(&w, "POST", url, Some(body)).await, conflict);
+            assert_eq!(send(&w, "POST", url, Some(body)).await, Status::Conflict);
             assert_eq!(
                 version(&w, id).await,
                 created,
@@ -1145,6 +1150,144 @@ mod integration_tests {
         let lock = super::git::lock(id).await;
         super::git::commit(&w.pool, &w.settings, id, lock, "After import").await;
         assert_eq!(commit_messages(&w, id)[0], "After import");
+        Ok(())
+    }
+
+    /// Sends `body` (JSON) to `uri` with `method`, returning the status and the parsed response.
+    async fn send_json(
+        client: &Client,
+        method: rocket::http::Method,
+        uri: String,
+        body: &str,
+    ) -> (Status, serde_json::Value) {
+        let response = client
+            .req(method, uri)
+            .header(ContentType::JSON)
+            .body(body.to_string())
+            .dispatch()
+            .await;
+        let status = response.status();
+        let json = response
+            .into_string()
+            .await
+            .and_then(|body| serde_json::from_str(&body).ok())
+            .unwrap_or(serde_json::Value::Null);
+        (status, json)
+    }
+
+    #[sqlx::test]
+    async fn git_remotes_are_set_with_a_deploy_key(pool: PgPool) -> sqlx::Result<()> {
+        use rocket::http::Method::{Delete, Get, Post, Put};
+        let w = world(pool).await;
+        // allowed hosts aren't resolved: no DNS lookups in tests
+        let settings = Settings {
+            git_remote_allowed_private_hosts: vec!["github.com".to_string()],
+            ..w.settings.clone()
+        };
+        let alice = login(&w.pool, &settings, "alice@example.com").await;
+        let git = format!("/api/templates/{}/git", w.template);
+
+        let (status, json) = send_json(&alice, Get, git.clone(), "").await;
+        assert_eq!(status, Status::Ok);
+        assert!(json["data"]["remote"].is_null());
+
+        let remote = format!("{git}/remote");
+        let (status, json) = send_json(
+            &alice,
+            Put,
+            remote.clone(),
+            r#"{"url": " git@github.com:owner/repo.git ", "branch": ""}"#,
+        )
+        .await;
+        assert_eq!(status, Status::Ok, "{json}");
+        let view = &json["data"];
+        assert_eq!(view["url"], "git@github.com:owner/repo.git");
+        assert_eq!(view["branch"], "main");
+        assert_eq!(view["transport"], "ssh");
+        let key = view["public_key"].as_str().unwrap().to_string();
+        assert!(key.starts_with("ssh-ed25519 "));
+        // the private key is never sent
+        assert!(!json.to_string().contains("PRIVATE"));
+        assert!(!json.to_string().contains("private"));
+
+        // changing the remote keeps the key, regenerating replaces it
+        let (status, json) = send_json(
+            &alice,
+            Put,
+            remote.clone(),
+            r#"{"url": "ssh://git@github.com/owner/repo.git", "branch": "templates", "auto_push": false}"#,
+        )
+        .await;
+        assert_eq!(status, Status::Ok);
+        assert_eq!(json["data"]["public_key"], key.as_str());
+        assert_eq!(json["data"]["branch"], "templates");
+        let (status, json) = send_json(&alice, Post, format!("{remote}/key"), "").await;
+        assert_eq!(status, Status::Ok);
+        assert_ne!(json["data"]["public_key"], key.as_str());
+        assert_eq!(
+            send_json(&alice, Delete, format!("{remote}/host_key"), "")
+                .await
+                .0,
+            Status::Ok
+        );
+
+        for body in [
+            r#"{"url": "file:///etc/passwd"}"#,
+            r#"{"url": "/srv/repo.git"}"#,
+            r#"{"url": "https://github.com/owner/repo.git", "auto_push": true}"#,
+            r#"{"url": "git@github.com:owner/repo.git", "branch": "a..b"}"#,
+        ] {
+            let (status, json) = send_json(&alice, Put, remote.clone(), body).await;
+            assert_eq!(status, Status::BadRequest, "{body}: {json}");
+        }
+        // by default, only public hosts
+        let (status, json) = send_json(
+            &w.alice,
+            Put,
+            remote.clone(),
+            r#"{"url": "ssh://git@127.0.0.1/repo.git"}"#,
+        )
+        .await;
+        assert_eq!(status, Status::BadRequest);
+        assert!(json.to_string().contains("not a public host"), "{json}");
+
+        // other teams' templates are invisible
+        let foreign = format!("/api/templates/{}/git", w.foreign_template);
+        assert_eq!(
+            send_json(&alice, Get, foreign.clone(), "").await.0,
+            Status::NotFound
+        );
+        assert_eq!(
+            send_json(
+                &alice,
+                Put,
+                format!("{foreign}/remote"),
+                r#"{"url": "git@github.com:owner/repo.git"}"#
+            )
+            .await
+            .0,
+            Status::NotFound
+        );
+
+        assert_eq!(
+            send_json(&alice, Delete, remote.clone(), "").await.0,
+            Status::Ok
+        );
+        assert_eq!(
+            send_json(&alice, Delete, remote.clone(), "").await.0,
+            Status::NotFound
+        );
+        let (_, json) = send_json(&alice, Get, git.clone(), "").await;
+        assert!(json["data"]["remote"].is_null());
+        // nothing to push to or pull from
+        for action in ["push", "pull"] {
+            assert_eq!(
+                send_json(&alice, Post, format!("{git}/{action}"), "{}")
+                    .await
+                    .0,
+                Status::NotFound
+            );
+        }
         Ok(())
     }
 }

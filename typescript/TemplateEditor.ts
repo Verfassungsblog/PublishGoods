@@ -1,5 +1,5 @@
 // Import API functions
-import {PdfVariant, ProjectTemplateV2, TemplateAPI} from "./api_requests";
+import {GitStatus, PdfVariant, ProjectTemplateV2, TemplateAPI, TemplateGitAPI} from "./api_requests";
 import * as Tools from "./tools";
 
 import {basicSetup, EditorView} from "codemirror"
@@ -7,6 +7,7 @@ import {html} from "@codemirror/lang-html"
 
 let typing_timer: any | null = null;
 let template_api = TemplateAPI();
+let git_api = TemplateGitAPI();
 let template_data: ProjectTemplateV2 | null = null;
 let current_export_format: string | null = null;
 let editor: EditorView | null = null;
@@ -20,58 +21,312 @@ let focused_before_saved: string | null = null;
 let selectionEnd_before_saved: number | null = null;
 let selectionStart_before_saved: number | null = null;
 
-async function tstart() {
+/**
+ * Bumped whenever the main panel shows something new, so a git operation can tell whether the user left the git
+ * panel while it ran, see `git_result`.
+ */
+let main_panel_generation = 0;
+
+/** Loads the editor. `git_outcome` (HTML): show the git panel with it on top, see `show_git`. */
+async function tstart(git_outcome: string | null = null) {
+    if (!await load_template()) {
+        return;
+    }
+    try {
+        // the git panel if the URL asks for it (e.g. after creating a template from a repository)
+        if (git_outcome || window.location.hash === "#git") {
+            await show_git(git_outcome);
+        } else {
+            show_metadata();
+        }
+    } catch (e) {
+        console.error("Error loading template data: ", e);
+        Tools.show_alert("Error loading Template Editor :( ", "danger");
+    }
+}
+
+/** (Re)loads the template's data and the sidebar, leaving the main panel alone. Returns whether that worked. */
+async function load_template(): Promise<boolean> {
     // Get template_id from URL (last part of the URL)
     let url = new URL(window.location.href);
     let template_id = url.pathname.split("/").pop();
     if (template_id == null) {
         console.error("Template ID not found in URL, cannot continue.");
-        return;
+        return false;
     }
-
-    // Load the current template data
 
     try {
         template_data = await template_api.read_template(template_id);
-        console.log(template_data);
-
-        // Add Sidebar:
         let sidebar = document.getElementById("template_editor_sidebar");
         // @ts-ignore
         sidebar.innerHTML = Handlebars.templates.template_editor_sidebar(template_data);
-
-        // Add Main:
-        show_metadata();
     } catch (e) {
         console.error("Error loading template data: ", e);
-        // Show error message
         Tools.show_alert("Error loading Template Editor :( ", "danger");
+        return false;
     }
 
-    // Add event listeners
+    // Add event listeners (the sidebar is new, so they aren't there yet)
     document.getElementById("template_editor_sidebar_new_export_format_btn").addEventListener("click", add_export_format_handler);
     document.getElementById("template_editor_global_assets_btn").addEventListener("click", show_global_assets);
+    document.getElementById("template_editor_git_btn").addEventListener("click", () => show_git());
     let export_format_entries = Array.from(document.getElementsByClassName("template_editor_sidebar_export_format"));
     for (let entry of export_format_entries) {
         entry.addEventListener("click", export_format_list_click_lstn)
     }
+    return true;
+}
 
-    // Event listeners for context menu:
-    document.addEventListener('click', function (event) {
-        let contextmenu = document.getElementById("template_editor_assets_contextmenu");
-        if (!contextmenu || !event.target) {
-            return;
-        }
-        let isClickInside = contextmenu.contains(event.target as Node);
+/** Hides the assets' context menu on clicks outside of it. Added once, for the whole page. */
+function hide_contextmenu_on_outside_click(event: MouseEvent) {
+    let contextmenu = document.getElementById("template_editor_assets_contextmenu");
+    if (!contextmenu || !event.target) {
+        return;
+    }
+    if (!contextmenu.contains(event.target as Node)) {
+        contextmenu.classList.add("hide");
+    }
+}
 
-        if (!isClickInside) {
-            // The click was outside the contextmenu, hide it.
-            contextmenu.classList.add("hide");
-        }
+// --- Git ---
+
+/** Leaves the git panel's URL hash, so a reload doesn't reopen it. */
+function clear_git_hash() {
+    if (window.location.hash === "#git") {
+        history.replaceState(null, "", window.location.pathname + window.location.search);
+    }
+}
+
+function format_time(time: string | null): string | null {
+    return time ? new Date(time).toLocaleString() : null;
+}
+
+/**
+ * Shows the git panel. `outcome` (HTML) is shown on top of it, e.g. what the last pull did; `failed`: the outcome is
+ * an error.
+ */
+async function show_git(outcome: string | null = null, failed: boolean = false) {
+    let generation = main_panel_generation;
+    let status: GitStatus;
+    try {
+        status = await git_api.status(template_data.id);
+    } catch (e) {
+        Tools.show_alert(e.message, "danger");
+        return;
+    }
+    // the user opened something else meanwhile
+    if (generation !== main_panel_generation) {
+        return;
+    }
+    main_panel_generation++;
+    current_export_format = null;
+    if (window.location.hash !== "#git") {
+        history.replaceState(null, "", "#git");
+    }
+    let remote = status.remote;
+    let known_state = status.ahead !== null && status.behind !== null;
+    let log = status.log.map(entry => ({...entry, created_at: format_time(entry.created_at)}));
+    let last_entry = log.length > 0 ? log[0] : null;
+    // an outcome already tells what just went wrong
+    let last_error = !outcome && last_entry && !last_entry.success ? last_entry : null;
+    let main = document.getElementById("template_editor_main_panel");
+    // @ts-ignore
+    main.innerHTML = Handlebars.templates.template_editor_git({
+        name: template_data.name,
+        head: status.head,
+        remote: remote,
+        is_ssh: remote && remote.transport === "ssh",
+        known_state: known_state,
+        in_sync: known_state && status.ahead === 0 && status.behind === 0,
+        ahead: status.ahead,
+        behind: status.behind,
+        last_push_at: remote ? format_time(remote.last_push_at) : null,
+        last_pull_at: remote ? format_time(remote.last_pull_at) : null,
+        last_error: last_error,
+        show_access_hint: remote && (failed || last_error !== null),
+        log: log,
     });
+    if (outcome) {
+        document.getElementById("template_editor_git_outcome").innerHTML = outcome;
+    }
+
+    document.getElementById("template_editor_git_remote_form").addEventListener("submit", save_git_remote);
+    let listeners: [string, () => void][] = [
+        ["template_editor_git_remove_btn", remove_git_remote],
+        ["template_editor_git_pull_btn", () => git_pull(false)],
+        ["template_editor_git_push_btn", () => git_push(false)],
+        ["template_editor_git_copy_key_btn", copy_git_key],
+        ["template_editor_git_regenerate_key_btn", regenerate_git_key],
+        ["template_editor_git_forget_host_key_btn", forget_git_host_key],
+        // offered by a pull or push outcome
+        ["template_editor_git_replace_btn", () => {
+            if (confirm("The template's files, export formats and settings will be replaced by the state of the remote. Its current state stays in the git history. Continue?")) {
+                git_pull(true);
+            }
+        }],
+        ["template_editor_git_force_push_btn", () => {
+            if (confirm("The remote branch will be overwritten with the template's state: changes that exist only in the remote are lost there. Continue?")) {
+                git_push(true);
+            }
+        }],
+        ["template_editor_git_outcome_pull_btn", () => git_pull(false)],
+    ];
+    for (let [id, listener] of listeners) {
+        let element = document.getElementById(id);
+        if (element) {
+            element.addEventListener("click", listener);
+        }
+    }
+}
+
+function escape_html(text: string): string {
+    let element = document.createElement("div");
+    element.innerText = text;
+    return element.innerHTML;
+}
+
+function git_alert(type: string, message: string, actions: string = ""): string {
+    return `<div class="alert alert-${type} alert-inline" role="alert">${message}${actions ? `<div class="mt-2">${actions}</div>` : ""}</div>`;
+}
+
+const GIT_DIVERGED_ACTIONS = `
+    <button type="button" class="btn btn-sm btn-outline-danger" id="template_editor_git_replace_btn">Replace the template with the remote's state</button>
+    <button type="button" class="btn btn-sm btn-outline-danger ms-2" id="template_editor_git_force_push_btn">Force push (overwrite the remote)</button>`;
+
+/**
+ * Shows the outcome of a git operation that started when the main panel was at `generation` (see
+ * `main_panel_generation`): on top of the git panel if that is still shown, otherwise as an alert, so whatever the
+ * user opened meanwhile (e.g. a file with unsaved changes) stays. `message` is HTML; `actions` (HTML) are only offered
+ * in the git panel; `failed`: the operation failed.
+ */
+async function git_result(generation: number, type: string, message: string, actions: string = "", failed: boolean = false) {
+    if (generation === main_panel_generation) {
+        await show_git(git_alert(type, message, actions), failed);
+    } else {
+        // DOMParser doesn't run anything in the HTML
+        let text = new DOMParser().parseFromString(message, "text/html").body.textContent ?? "";
+        Tools.show_alert(text, type);
+    }
+}
+
+/**
+ * Runs a git operation with the panel's buttons disabled and a spinner. Returns its result (`null` if it failed,
+ * which is shown) and the `main_panel_generation` it started at, for `git_result`.
+ */
+async function git_operation<T>(operation: () => Promise<T>): Promise<[T | null, number]> {
+    let generation = main_panel_generation;
+    let buttons = Array.from(document.querySelectorAll("#template_editor_main_panel button")) as HTMLButtonElement[];
+    buttons.forEach(button => button.disabled = true);
+    Tools.start_loading_spinner();
+    try {
+        return [await operation(), generation];
+    } catch (e) {
+        await git_result(generation, "danger", escape_html(e.message), "", true);
+        return [null, generation];
+    } finally {
+        Tools.stop_loading_spinner();
+        buttons.forEach(button => button.disabled = false);
+    }
+}
+
+async function git_pull(replace_local: boolean) {
+    let [outcome, generation] = await git_operation(() => git_api.pull(template_data.id, replace_local));
+    if (!outcome) {
+        return;
+    }
+    switch (outcome.status) {
+        case "up_to_date":
+            await git_result(generation, "success", "Already up to date: the template has everything the remote has.");
+            break;
+        case "local_ahead":
+            await git_result(generation, "info", "Nothing to pull: the template has changes the remote doesn't have yet. Push them.");
+            break;
+        case "fast_forwarded":
+        case "replaced":
+            // files, export formats and settings may have changed: reload the template's data and the sidebar
+            await load_template();
+            await git_result(generation, "success", outcome.status === "replaced"
+                ? "The template was replaced with the remote's state."
+                : "Pulled the remote's changes into the template.");
+            break;
+        case "diverged":
+            await git_result(generation, "warning",
+                "The template and the remote both have changes the other doesn't have, so they can't simply be combined. "
+                + "Either replace the template with the remote's state (e.g. when you created the template to import the repository), "
+                + "or overwrite the remote with the template's state.", GIT_DIVERGED_ACTIONS);
+            break;
+    }
+}
+
+async function git_push(force: boolean) {
+    let [outcome, generation] = await git_operation(() => git_api.push(template_data.id, force));
+    if (!outcome) {
+        return;
+    }
+    if (outcome.status === "pushed") {
+        await git_result(generation, "success", "Pushed the template to the remote.");
+    } else {
+        await git_result(generation, "warning", escape_html(outcome.message),
+            `<button type="button" class="btn btn-sm btn-outline-primary" id="template_editor_git_outcome_pull_btn">Pull</button>` + GIT_DIVERGED_ACTIONS);
+    }
+}
+
+async function save_git_remote(e: Event) {
+    e.preventDefault();
+    let url = (document.getElementById("template_editor_git_url") as HTMLInputElement).value.trim();
+    let branch = (document.getElementById("template_editor_git_branch") as HTMLInputElement).value.trim();
+    let auto_push = (document.getElementById("template_editor_git_auto_push") as HTMLInputElement).checked;
+    let [result, generation] = await git_operation(() => git_api.set_remote(template_data.id, {url, branch, auto_push}));
+    if (result) {
+        await git_result(generation, "success", result.transport === "ssh"
+            ? "Saved. Add the deploy key below to the repository (if you haven't yet), then pull or push."
+            : "Saved.");
+    }
+}
+
+async function remove_git_remote() {
+    if (!confirm("Remove the remote? The template itself stays as it is, but its deploy key is deleted: remove it from the repository too.")) {
+        return;
+    }
+    let [removed, generation] = await git_operation(() => git_api.delete_remote(template_data.id).then(() => true));
+    if (removed) {
+        await git_result(generation, "success", "The remote was removed.");
+    }
+}
+
+async function copy_git_key() {
+    let key = (document.getElementById("template_editor_git_public_key") as HTMLInputElement);
+    try {
+        await navigator.clipboard.writeText(key.value);
+        Tools.show_alert("Deploy key copied.", "success");
+    } catch (e) {
+        key.select();
+        Tools.show_alert("Couldn't copy the key: select it and copy it manually.", "warning");
+    }
+}
+
+async function regenerate_git_key() {
+    if (!confirm("Generate a new deploy key? The current key stops working: replace it in the repository with the new one.")) {
+        return;
+    }
+    let [regenerated, generation] = await git_operation(() => git_api.regenerate_key(template_data.id));
+    if (regenerated) {
+        await git_result(generation, "success", "Generated a new deploy key. Add it to the repository and remove the old one there.");
+    }
+}
+
+async function forget_git_host_key() {
+    if (!confirm("Reset the remembered host key? The next connection trusts whatever key the host presents. Only do this if the host really changed its key.")) {
+        return;
+    }
+    let [forgotten, generation] = await git_operation(() => git_api.forget_host_key(template_data.id).then(() => true));
+    if (forgotten) {
+        await git_result(generation, "success", "The host key was reset.");
+    }
 }
 
 async function export_format_list_click_lstn(e: Event) {
+    clear_git_hash();
     let target = e.target as HTMLElement;
     let slug = target.getAttribute("data-slug") as string;
     if (!slug) {
@@ -122,6 +377,7 @@ async function show_export_format() {
 
 
     let main = document.getElementById("template_editor_main_panel");
+    main_panel_generation++;
     // @ts-ignore
     main.innerHTML = Handlebars.templates.template_editor_export_format(data);
 
@@ -603,7 +859,9 @@ async function save_export_steps() {
 }
 
 function show_metadata() {
+    main_panel_generation++;
     current_export_format = null;
+    clear_git_hash();
     let main = document.getElementById("template_editor_main_panel");
     // @ts-ignore
     main.innerHTML = Handlebars.templates.template_editor_metadata(template_data);
@@ -615,10 +873,12 @@ function show_metadata() {
 
 async function show_global_assets() {
     current_export_format = null;
+    clear_git_hash();
     console.log("Loading global asset list");
     let main = document.getElementById("template_editor_main_panel");
     let assets = await template_api.list_global_assets(template_data.id);
 
+    main_panel_generation++;
     // @ts-ignore
     main.innerHTML = Handlebars.templates.template_editor_assets(assets);
     console.log(assets);
@@ -1096,19 +1356,21 @@ function select_deselect_all_handler() {
 async function save_metadata() {
     clearTimeout(typing_timer);
     let template_name = document.getElementById("template_name").innerText.trim() || null;
-    let template_description = document.getElementById("template_description").innerHTML.trim() || null;
+    // plain text: rendered escaped, see the template_editor_metadata template
+    let template_description = document.getElementById("template_description").innerText.trim() || null;
 
     if (!template_name || !template_description) {
         return;
     }
     template_data.name = template_name;
     template_data.description = template_description;
-    console.log(template_data);
 
-    // Save the metadata
-    await template_api.update_template(template_data);
+    // only the name and description: the export formats are saved by their own requests, and
+    // template_data's copy of them may be outdated (e.g. after a pull in another tab)
+    await template_api.update_template_metadata(template_data.id, template_name, template_description);
 }
 
 window.addEventListener("load", async function () {
+    document.addEventListener("click", hide_contextmenu_on_outside_click);
     tstart();
 });

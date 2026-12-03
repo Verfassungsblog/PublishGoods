@@ -11,6 +11,7 @@ use sqlx::PgConnection;
 use sqlx::PgPool;
 use sqlx::postgres::PgExecutor;
 use sqlx::types::Json;
+use sqlx::{Acquire, Postgres};
 use std::collections::HashMap;
 use uuid::Uuid;
 use vb_exchange::export_formats::{ExportFormat, ExportStep};
@@ -253,15 +254,16 @@ pub async fn insert(
 
 /// Fully replaces a template's name/description and its entire set of export formats
 /// (delete-then-reinsert), bumping `version`. The owning team never changes. Mirrors the old code's whole-struct overwrite
-/// semantics for `PUT /api/templates/<id>`.
-pub async fn replace(
-    pool: &PgPool,
+/// semantics for `PUT /api/templates/<id>`. Runs in a transaction of its own, or a savepoint if
+/// `conn` is in one.
+pub async fn replace<'c>(
+    conn: impl Acquire<'c, Database = Postgres>,
     id: Uuid,
     name: &str,
     description: &str,
     export_formats: &HashMap<String, ExportFormat>,
 ) -> Result<(), DbError> {
-    let mut tx = pool.begin().await?;
+    let mut tx = conn.begin().await?;
 
     let result = sqlx::query!(
         "UPDATE project_templates SET name = $2, description = $3, version = gen_random_uuid() WHERE id = $1",
@@ -296,6 +298,58 @@ pub async fn touch_version<'e>(exec: impl PgExecutor<'e>, id: Uuid) -> Result<()
         "UPDATE project_templates SET version = gen_random_uuid() WHERE id = $1",
         id
     )
+    .execute(exec)
+    .await?;
+    if result.rows_affected() == 0 {
+        return Err(DbError::NotFound("template"));
+    }
+    Ok(())
+}
+
+/// Sets a template's `version` to `version`, so the caller knows which version a change it makes
+/// in a transaction results in. Fails with [`DbError::NotFound`] if no template with that id
+/// exists.
+pub async fn set_version<'e>(
+    exec: impl PgExecutor<'e>,
+    id: Uuid,
+    version: Uuid,
+) -> Result<(), DbError> {
+    let result = sqlx::query("UPDATE project_templates SET version = $2 WHERE id = $1")
+        .bind(id)
+        .bind(version)
+        .execute(exec)
+        .await?;
+    if result.rows_affected() == 0 {
+        return Err(DbError::NotFound("template"));
+    }
+    Ok(())
+}
+
+/// The `version` of a template, `None` if no template with that id exists.
+pub async fn version<'e>(exec: impl PgExecutor<'e>, id: Uuid) -> Result<Option<Uuid>, DbError> {
+    Ok(
+        sqlx::query_scalar("SELECT version FROM project_templates WHERE id = $1")
+            .bind(id)
+            .fetch_optional(exec)
+            .await?,
+    )
+}
+
+/// Sets a template's name and description, bumping `version`; its export formats stay as they
+/// are. Fails with [`DbError::NotFound`] if no template with that id exists.
+pub async fn update_metadata<'e>(
+    exec: impl PgExecutor<'e>,
+    id: Uuid,
+    name: &str,
+    description: &str,
+) -> Result<(), DbError> {
+    let result = sqlx::query(
+        "UPDATE project_templates SET name = $2, description = $3, version = gen_random_uuid()
+         WHERE id = $1",
+    )
+    .bind(id)
+    .bind(name)
+    .bind(description)
     .execute(exec)
     .await?;
     if result.rows_affected() == 0 {

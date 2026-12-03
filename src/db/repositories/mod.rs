@@ -10,6 +10,7 @@ pub mod folders;
 pub mod persons;
 pub mod projects;
 pub mod sections;
+pub mod template_remotes;
 pub mod templates;
 pub mod users;
 
