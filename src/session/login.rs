@@ -377,6 +377,16 @@ pub(crate) mod integration_tests {
             min_password_length: 8,
             zotero_translation_timeout: 2,
             import_media_download_timeout: 30,
+            git_remote_timeout: 60,
+            git_remote_max_size_mb: 200,
+            git_remote_allowed_private_hosts: Vec::new(),
+            git_remote_max_entries: 20_000,
+            git_remote_max_depth: 64,
+            git_remote_max_metadata_kb: 1024,
+            git_author_name: "PublishGoods".to_string(),
+            git_author_email: "templates@publishgoods.invalid".to_string(),
+            git_racy_window_seconds: 2,
+            git_auto_push_delay: 10,
         }
     }
 

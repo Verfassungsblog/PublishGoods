@@ -1,0 +1,158 @@
+<h2 class="mt-3">Git</h2>
+<p class="text-muted">
+    Every change of this template is versioned in git{{#if head}} (latest commit <code>{{head}}</code>){{/if}}.
+    Connect a remote repository (e.g. on GitHub) to push the template there, pull changes made there, or start this template from an existing repository.
+</p>
+
+<div id="template_editor_git_outcome"></div>
+{{#if show_access_hint}}
+    <p class="small text-muted mt-2">
+        If the remote refused access or requires authentication: add this template's deploy key to the repository (with
+        write access for pushing) and use the repository's <strong>SSH</strong> URL, e.g. <code>git@github.com:owner/repository.git</code>.
+    </p>
+{{/if}}
+
+{{#if remote}}
+    <div class="card mt-3">
+        <div class="card-header">Sync</div>
+        <div class="card-body">
+            {{#if last_error}}
+                <div class="alert alert-warning alert-inline" role="alert">
+                    <strong>Last {{last_error.operation}} failed ({{last_error.created_at}}):</strong> {{last_error.message}}
+                </div>
+            {{/if}}
+            <p class="mb-2">
+                {{#if known_state}}
+                    {{#if in_sync}}
+                        The template and the remote branch <code>{{remote.branch}}</code> are in sync.
+                    {{else}}
+                        {{#if ahead}}{{ahead}} change(s) of the template are not pushed yet.{{/if}}
+                        {{#if behind}}The remote has {{behind}} change(s) that are not pulled yet.{{/if}}
+                    {{/if}}
+                    <span class="text-muted">(As of the last push or pull.)</span>
+                {{else}}
+                    Not pushed or pulled yet.
+                {{/if}}
+            </p>
+            <p class="text-muted small mb-3">
+                Last push: {{#if last_push_at}}{{last_push_at}}{{else}}never{{/if}} ·
+                Last pull: {{#if last_pull_at}}{{last_pull_at}}{{else}}never{{/if}}
+                {{#if remote.auto_push}} · <strong>Auto-push is on:</strong> changes are pushed a few seconds after they are made.{{/if}}
+            </p>
+            <button type="button" class="btn btn-primary" id="template_editor_git_pull_btn">Pull</button>
+            {{#if is_ssh}}
+                <button type="button" class="btn btn-primary ms-2" id="template_editor_git_push_btn">Push</button>
+            {{/if}}
+            <p class="text-muted small mt-2 mb-0">
+                Pull takes the state of the remote branch: the template's files, export formats and settings are replaced by it.
+                {{#if is_ssh}}Push sends the template's state to the remote branch.{{else}}HTTPS remotes can only be pulled from: use an SSH URL to push.{{/if}}
+            </p>
+            {{#if log.length}}
+                <h6 class="mt-4">Recent operations</h6>
+                <table class="table table-sm small mb-0">
+                    <tbody>
+                    {{#each log}}
+                        <tr>
+                            <td class="text-nowrap text-muted">{{created_at}}</td>
+                            <td class="text-capitalize">{{operation}}</td>
+                            <td>
+                                {{#if success}}
+                                    <span class="text-success">Succeeded</span>
+                                {{else}}
+                                    <span class="text-danger">Failed</span>{{#if message}}: {{message}}{{/if}}
+                                {{/if}}
+                            </td>
+                        </tr>
+                    {{/each}}
+                    </tbody>
+                </table>
+            {{/if}}
+        </div>
+    </div>
+{{/if}}
+
+<div class="card mt-3">
+    <div class="card-header">{{#if remote}}Remote repository{{else}}Add a remote repository{{/if}}</div>
+    <div class="card-body">
+        <form id="template_editor_git_remote_form">
+            <label for="template_editor_git_url">Repository URL</label>
+            <input type="text" class="form-control" id="template_editor_git_url" value="{{remote.url}}"
+                   placeholder="git@github.com:owner/repository.git" autocomplete="off" required>
+            <small class="text-muted">
+                Use the repository's <strong>SSH</strong> URL, e.g. <code>git@github.com:owner/repository.git</code>
+                (on GitHub: the green <em>Code</em> button → <em>SSH</em>). Public repositories can also be pulled from their
+                <code>https://</code> URL, but not pushed to.
+            </small>
+            <div class="row mt-2">
+                <div class="col col-12 col-md-6">
+                    <label for="template_editor_git_branch">Branch</label>
+                    <input type="text" class="form-control" id="template_editor_git_branch" value="{{remote.branch}}" placeholder="main" autocomplete="off">
+                    <small class="text-muted">Created by the first push if it doesn't exist yet.</small>
+                </div>
+                <div class="col col-12 col-md-6 d-flex align-items-center">
+                    <div class="form-check mt-3">
+                        <input class="form-check-input" type="checkbox" id="template_editor_git_auto_push" {{#if remote.auto_push}}checked{{/if}}>
+                        <label class="form-check-label" for="template_editor_git_auto_push">Push every change automatically (SSH only)</label>
+                    </div>
+                </div>
+            </div>
+            <div class="mt-3">
+                <button type="submit" class="btn btn-success">{{#if remote}}Save{{else}}Add remote{{/if}}</button>
+                {{#if remote}}
+                    <button type="button" class="btn btn-outline-danger ms-2" id="template_editor_git_remove_btn">Remove remote</button>
+                {{/if}}
+            </div>
+        </form>
+    </div>
+</div>
+
+{{#if remote}}
+    {{#if is_ssh}}
+        <div class="card mt-3">
+            <div class="card-header">Deploy key</div>
+            <div class="card-body">
+                <p>
+                    The server signs in to the repository with this template's own SSH key. Add its public key to the repository as a
+                    <strong>deploy key</strong>: it then grants access to this one repository only, and you can revoke it there at any time.
+                </p>
+                <div class="input-group">
+                    <input type="text" class="form-control font-monospace" id="template_editor_git_public_key" value="{{remote.public_key}}" readonly>
+                    <button type="button" class="btn btn-outline-secondary" id="template_editor_git_copy_key_btn">Copy</button>
+                </div>
+
+                <h6 class="mt-3">Adding the deploy key on GitHub</h6>
+                <ol>
+                    <li>Open the repository on GitHub and go to <strong>Settings</strong> → <strong>Deploy keys</strong> (in the <em>Security</em> section of the sidebar). You need admin rights on the repository.</li>
+                    <li>Click <strong>Add deploy key</strong>.</li>
+                    <li>Enter a title, e.g. <em>PublishGoods template {{name}}</em>, and paste the key from above into <strong>Key</strong>.</li>
+                    <li>Check <strong>Allow write access</strong>. Without it the template can only be pulled, not pushed (or auto-pushed).</li>
+                    <li>Click <strong>Add key</strong>, then come back here and pull or push.</li>
+                </ol>
+                <p class="small text-muted mb-1">
+                    GitLab, Gitea, Forgejo and Codeberg work the same way: the repository's settings have a <em>Deploy keys</em> page
+                    (on GitLab under <em>Settings → Repository</em>), where you add the key and enable write access for it.
+                    Bitbucket's access keys are read-only, so there you can only pull.
+                </p>
+                <p class="small text-muted">
+                    GitHub accepts a key for one repository only. If you point the template at another repository, generate a new key.
+                </p>
+                <button type="button" class="btn btn-outline-secondary btn-sm" id="template_editor_git_regenerate_key_btn">Generate new key</button>
+
+                <h6 class="mt-4">Host key</h6>
+                {{#if remote.host_key_fingerprint}}
+                    <p class="mb-2">
+                        The server remembers the SSH host key of the remote and refuses to connect if it changes:
+                        <code>{{remote.host_key_fingerprint}}</code>
+                    </p>
+                    <p class="small text-muted">
+                        GitHub publishes its fingerprints in its documentation ("GitHub's SSH key fingerprints"). Only reset the remembered
+                        key if the host really changed its key.
+                    </p>
+                    <button type="button" class="btn btn-outline-secondary btn-sm" id="template_editor_git_forget_host_key_btn">Reset host key</button>
+                {{else}}
+                    <p class="small text-muted mb-0">The host key is remembered on the first connection.</p>
+                {{/if}}
+            </div>
+        </div>
+    {{/if}}
+{{/if}}

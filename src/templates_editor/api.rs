@@ -10,7 +10,6 @@ use rocket::fs::{NamedFile, TempFile};
 use rocket::http::Status;
 use rocket::serde::json::Json;
 use sqlx::PgPool;
-use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::path::PathBuf;
@@ -75,7 +74,7 @@ pub async fn update_template(
 ) -> APIResult<()> {
     let template_id = auth.id;
 
-    let mut template = template.into_inner();
+    let template = template.into_inner();
 
     // Check if id in template matches id in url
     if template_id != template.id {
@@ -86,27 +85,62 @@ pub async fn update_template(
         .into());
     }
 
-    // Formats saved before slugs were validated may have unusable ones: derive valid slugs for
-    // them instead of making the whole template unsaveable.
-    let renamed = normalize_export_format_slugs(&mut template.export_formats);
+    if !template
+        .export_formats
+        .values()
+        .all(|format| is_valid_name(&format.slug))
+    {
+        return Err(ApiErrorType::BadRequest("Invalid Slug".to_string()).into());
+    }
+    let name = checked_template_name(&template.name)?;
 
     let lock = git::lock(template_id).await;
 
     templates::replace(
         pool.inner(),
         template_id,
-        &template.name,
+        name,
         &template.description,
         &template.export_formats,
     )
     .await?;
 
-    for (old_slug, new_slug) in renamed {
-        move_legacy_format_dir(settings, template_id, &old_slug, &new_slug).await;
-    }
-
     git::commit(pool.inner(), settings, template_id, lock, "Update template").await;
 
+    Ok(().into())
+}
+
+/// The template name `name` (user input), trimmed; a [`ApiErrorType::BadRequest`] if it is empty,
+/// which a pull of the template's repository would refuse.
+pub fn checked_template_name(name: &str) -> Result<&str, ApiError> {
+    match name.trim() {
+        "" => Err(ApiErrorType::BadRequest("The template needs a name.".to_string()).into()),
+        name => Ok(name),
+    }
+}
+
+#[derive(serde::Deserialize)]
+pub struct TemplateMetadata {
+    pub name: String,
+    pub description: String,
+}
+
+/// POST /api/templates/<_>/metadata
+/// Updates the name and description of a template. Unlike [`update_template`], it leaves the
+/// export formats alone, so an editor with an outdated copy of them (e.g. opened before a pull)
+/// can't revert them.
+#[post("/api/templates/<_>/metadata", data = "<metadata>")]
+pub async fn update_template_metadata(
+    auth: AuthorizedTemplate,
+    metadata: Json<TemplateMetadata>,
+    pool: &State<PgPool>,
+    settings: &State<Settings>,
+) -> APIResult<()> {
+    let template_id = auth.id;
+    let name = checked_template_name(&metadata.name)?;
+    let lock = git::lock(template_id).await;
+    templates::update_metadata(pool.inner(), template_id, name, &metadata.description).await?;
+    git::commit(pool.inner(), settings, template_id, lock, "Update template").await;
     Ok(().into())
 }
 
@@ -164,142 +198,40 @@ pub fn sanitize_path(path: &str) -> String {
 }
 
 /// Validates the `<slug>` of an export format route before it is used as a directory name or
-/// DB key: it must be a single plain path component, see [`is_valid_slug`]. Slugs are never
+/// DB key: it must be a single plain path component, see [`is_valid_name`]. Slugs are never
 /// rewritten, an invalid one is a `BadRequest`.
 fn checked_slug(slug: &str) -> Result<String, ApiError> {
-    if is_valid_slug(slug) {
+    if is_valid_name(slug) {
         Ok(slug.to_string())
     } else {
         Err(ApiErrorType::BadRequest("Invalid Slug".to_string()).into())
     }
 }
 
-/// An export format slug names a single directory and is used verbatim as the DB key, so it
-/// must be a single normal path component (not `.` or `..`) that survives [`sanitize_path`]
-/// unchanged. Nor may it be a `.git` name, whose files are never versioned, see
-/// [`git::is_git_dir_name`].
-fn is_valid_slug(slug: &str) -> bool {
-    !slug.is_empty()
-        && !slug.contains('/')
-        && sanitize_path(slug) == slug
-        && !git::is_git_dir_name(slug)
+/// Whether `name` can be the name of a template file or folder the editor can handle: a single
+/// normal path component (not `.` or `..`) that survives [`sanitize_path`] unchanged, and not a
+/// `.git` name, whose files are never versioned, see [`git::is_git_dir_name`].
+pub fn is_valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.contains('/')
+        && sanitize_path(name) == name
+        && !git::is_git_dir_name(name)
 }
 
-/// Derives a valid slug from an invalid `slug`: the part of it [`sanitize_path`] keeps (the
-/// directory the format's files were stored in so far), else one made from the format's `name`,
-/// else `"format"`.
-fn generate_slug(slug: &str, name: &str) -> String {
-    let from_name = name.trim().replace(char::is_whitespace, "-");
-    [slug, &from_name]
-        .into_iter()
-        .map(|s| sanitize_path(s).replace('/', "-"))
-        .find(|candidate| is_valid_slug(candidate))
-        .unwrap_or_else(|| "format".to_string())
-}
-
-/// Replaces every invalid slug in `formats` by a generated one that is unique among the
-/// formats (valid slugs are never touched) and re-keys the map accordingly. Returns the
-/// `(old, new)` slug pairs that changed.
-fn normalize_export_format_slugs(
-    formats: &mut HashMap<String, ExportFormat>,
-) -> Vec<(String, String)> {
-    let (valid, mut invalid): (Vec<_>, Vec<_>) = std::mem::take(formats)
-        .into_values()
-        .partition(|format| is_valid_slug(&format.slug));
-    formats.extend(
-        valid
-            .into_iter()
-            .map(|format| (format.slug.clone(), format)),
-    );
-    invalid.sort_by(|a, b| a.slug.cmp(&b.slug));
-
-    let mut renamed = Vec::new();
-    for mut format in invalid {
-        let old_slug = format.slug.clone();
-        let base = generate_slug(&old_slug, &format.name);
-        let mut slug = base.clone();
-        let mut counter = 2;
-        while formats.contains_key(&slug) {
-            slug = format!("{base}-{counter}");
-            counter += 1;
-        }
-        format.slug = slug.clone();
-        formats.insert(slug.clone(), format);
-        renamed.push((old_slug, slug));
-    }
-    renamed
-}
-
-/// Moves the files of a format whose invalid slug was replaced to the directory of its new
-/// slug. Best effort: the old directory is where [`sanitize_path`] put the files, which is
-/// usually already the new one. Never overwrites an existing directory.
-async fn move_legacy_format_dir(
-    settings: &Settings,
-    template_id: Uuid,
-    old_slug: &str,
-    new_slug: &str,
-) {
-    let base = formats_dir(settings, template_id);
-    let (Ok(old_path), Ok(new_path)) = (
-        safe_path_combine(&base, old_slug),
-        safe_path_combine(&base, new_slug),
-    ) else {
-        return;
-    };
-    if old_path == new_path
-        || !tokio::fs::try_exists(&old_path).await.unwrap_or(false)
-        || tokio::fs::try_exists(&new_path).await.unwrap_or(true)
-    {
-        return;
-    }
-    if let Err(e) = tokio::fs::rename(&old_path, &new_path).await {
-        error!(
-            "Couldn't move files of export format {old_slug:?} to {new_slug:?} in template {template_id}: {e}"
-        );
-    }
-}
-
-/// Safely combines a base path with a user input path.
+/// Safely combines a base path with a user input path. The input is sanitized, see
+/// [`sanitize_path`], and must consist of plain components only, none of them a `.git` name: files
+/// there would silently be left out of the template's history, see [`git::is_git_dir_name`].
 pub fn safe_path_combine(base_path: impl AsRef<Path>, user_input: &str) -> Result<PathBuf, ()> {
-    let sanitized_input = sanitize_path(user_input);
-    if sanitized_input.is_empty() {
-        return Err(());
-    }
-    // `starts_with` compares components without resolving `..`, so only plain components are
-    // allowed (sanitize_path already drops the others, this keeps the invariant local).
-    if !Path::new(&sanitized_input)
-        .components()
-        .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
-    {
-        return Err(());
-    }
-
-    let base = base_path.as_ref();
-    let full_path = base.join(sanitized_input);
-
-    // Sicherstellen, dass der resultierende Pfad im Basisverzeichnis bleibt
-    if !full_path.starts_with(base) {
-        return Err(());
-    }
-
-    Ok(full_path)
-}
-
-/// Whether a sanitized relative path has a `.git` component, see [`git::is_git_dir_name`].
-fn has_git_component(sanitized_path: &str) -> bool {
-    sanitized_path.split('/').any(git::is_git_dir_name)
-}
-
-/// Like [`safe_path_combine`], for paths a template file is written to (created, edited or
-/// moved to): rejects paths with a `.git` component, see [`git::is_git_dir_name`]. Such files
-/// would silently be left out of the template's history. Reading, deleting and moving away
-/// existing ones stays possible.
-fn safe_new_path_combine(base_path: impl AsRef<Path>, user_input: &str) -> Result<PathBuf, ()> {
     // Check what is actually used: sanitizing can turn `.g!it` into `.git`.
-    if has_git_component(&sanitize_path(user_input)) {
+    let sanitized_input = sanitize_path(user_input);
+    let is_safe = |c: Component| match c {
+        Component::Normal(name) => !name.to_str().is_some_and(git::is_git_dir_name),
+        _ => false,
+    };
+    if sanitized_input.is_empty() || !Path::new(&sanitized_input).components().all(is_safe) {
         return Err(());
     }
-    safe_path_combine(base_path, user_input)
+    Ok(base_path.as_ref().join(sanitized_input))
 }
 
 /// Records a change of the template: new version, and a commit of the current state to its git
@@ -319,10 +251,11 @@ async fn record_change(
     Ok(())
 }
 
-/// `Ok(name)` unless `name` (sanitized user input for a new file or folder) is empty or has a
-/// `.git` component, see [`git::is_git_dir_name`].
-fn checked_new_name(name: String) -> Result<String, ApiError> {
-    if name.is_empty() || has_git_component(&name) {
+/// The sanitized `name` (user input for a new file or folder), see [`sanitize_path`]. Fails if
+/// nothing usable is left or it has a `.git` component, see [`git::is_git_dir_name`].
+fn checked_new_name(name: &str) -> Result<String, ApiError> {
+    let name = sanitize_path(name);
+    if name.is_empty() || name.split('/').any(git::is_git_dir_name) {
         return Err(ApiErrorType::BadRequest("Invalid or reserved name".to_string()).into());
     }
     Ok(name)
@@ -341,35 +274,26 @@ fn numbered_name(filename: &str, attempt: u32) -> String {
 }
 
 /// The name an upload with the client-supplied file name `raw` is saved under: its last path
-/// component (some browsers send `C:\Users\x\style.css`), sanitized. Rocket's sanitized
-/// `FileName::as_str` would strip the extension, which assets are referenced by. Empty if
-/// nothing usable is left, see [`checked_new_name`].
-fn upload_file_name(raw: &str) -> String {
-    let last = raw.rsplit(['/', '\\']).next().unwrap_or_default();
-    sanitize_path(last)
+/// component (some browsers send `C:\Users\x\style.css`), checked, see [`checked_new_name`].
+/// Rocket's sanitized `FileName::as_str` would strip the extension, which assets are referenced by.
+fn upload_file_name(raw: &str) -> Result<String, ApiError> {
+    checked_new_name(raw.rsplit(['/', '\\']).next().unwrap_or_default())
 }
 
 /// Saves an uploaded file into the directory `prefix` of the template, under a numbered name if
-/// the file name is taken. `no_name` is the error for an upload without a file name.
+/// the file name is taken.
 async fn save_upload(
     pool: &PgPool,
     settings: &Settings,
     template_id: Uuid,
     prefix: &str,
     mut file: TempFile<'_>,
-    no_name: ApiErrorType,
 ) -> APIResult<()> {
     let dir = settings.template_dir(template_id).join(prefix);
-    let filename = match file.raw_name() {
-        Some(name) => name,
-        None => {
-            eprintln!("No file name provided");
-            return Err(no_name.into());
-        }
+    let Some(filename) = file.raw_name() else {
+        return Err(ApiErrorType::BadRequest("No file name provided".to_string()).into());
     };
-    let filename = checked_new_name(upload_file_name(
-        filename.dangerous_unsafe_unsanitized_raw().as_str(),
-    ))?;
+    let filename = upload_file_name(filename.dangerous_unsafe_unsanitized_raw().as_str())?;
 
     // Before looking for a free name, or another upload could take it meanwhile.
     let lock = git::lock(template_id).await;
@@ -404,23 +328,35 @@ async fn save_upload(
     }
 }
 
-/// Creates the folder `name` (user input) in the directory `prefix` of the template. `exists` is
-/// the error for a folder that already exists.
+/// Creates the folder `name` (user input) in the directory `prefix` of the template. `format`:
+/// the slug of the export format `prefix` belongs to, which must exist.
 async fn create_folder(
     pool: &PgPool,
     settings: &Settings,
     template_id: Uuid,
     prefix: &str,
+    format: Option<&str>,
     name: &str,
-    exists: ApiErrorType,
 ) -> APIResult<()> {
-    let name = checked_new_name(sanitize_path(name))?;
+    let name = checked_new_name(name)?;
     let dir = settings.template_dir(template_id).join(prefix);
     let lock = git::lock(template_id).await;
+    // Under the lock: the missing parent is created below, which would bring back the directory
+    // of a format deleted meanwhile.
+    if let Some(format) = format
+        && !templates::export_format_exists(pool, template_id, format).await?
+    {
+        return Err(ApiErrorType::ResourceNotFound("export format".to_string()).into());
+    }
 
+    // The parent is missing if it was never created, or if the template was pulled from a
+    // repository without files in it (git doesn't track empty folders).
+    tokio::fs::create_dir_all(&dir).await?;
     if let Err(e) = tokio::fs::create_dir(dir.join(&name)).await {
         return Err(match e.kind() {
-            io::ErrorKind::AlreadyExists => exists.into(),
+            io::ErrorKind::AlreadyExists => {
+                ApiErrorType::Conflict("Folder already exists".to_string()).into()
+            }
             _ => {
                 eprintln!("Error creating folder: {}", e);
                 ApiErrorType::InternalServerError.into()
@@ -451,11 +387,11 @@ async fn update_file(
     content: String,
 ) -> APIResult<()> {
     let dir = settings.template_dir(template_id).join(prefix);
-    let rel = sanitize_path(&path.to_string_lossy());
-    let Ok(full_path) = safe_new_path_combine(&dir, &rel) else {
+    let Ok(full_path) = safe_path_combine(&dir, &path.to_string_lossy()) else {
         eprintln!("Error updating asset, invalid path.");
         return Err(ApiErrorType::BadRequest("Invalid path".to_string()).into());
     };
+    let rel = full_path.strip_prefix(&dir).unwrap_or(&full_path).display();
     let lock = git::lock(template_id).await;
 
     if !full_path.exists() {
@@ -492,7 +428,7 @@ async fn move_asset_in(
 
     let (Ok(old_path), Ok(new_path)) = (
         safe_path_combine(&base_path, &asset.old_path),
-        safe_new_path_combine(&base_path, &asset.new_path),
+        safe_path_combine(&base_path, &asset.new_path),
     ) else {
         eprintln!("Error moving asset, invalid path.");
         return Err(ApiErrorType::BadRequest("Invalid path".to_string()).into());
@@ -521,14 +457,12 @@ async fn move_asset_in(
 /// Deletes the files and folders at the user-supplied relative `paths` below the directory
 /// `prefix` of the template, stopping at the first failure. What was deleted until then is
 /// recorded as a change, if anything was; a request that succeeds always is, even without paths.
-/// `invalid_path` is the error for an unusable path.
 async fn delete_and_record(
     pool: &PgPool,
     settings: &Settings,
     template_id: Uuid,
     prefix: &str,
     paths: &[String],
-    invalid_path: ApiErrorType,
 ) -> Result<(), ApiError> {
     let base_path = template_dir(&settings.template_dir(template_id).join(prefix))?;
     let lock = git::lock(template_id).await;
@@ -538,7 +472,7 @@ async fn delete_and_record(
         for path in paths {
             let Ok(full_path) = safe_path_combine(&base_path, path) else {
                 eprintln!("Error deleting asset, invalid path.");
-                return Err(invalid_path);
+                return Err(ApiErrorType::BadRequest("Invalid path".to_string()));
             };
             let removed = if full_path.is_dir() {
                 tokio::fs::remove_dir_all(&full_path).await
@@ -573,57 +507,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_is_valid_slug() {
-        assert!(is_valid_slug("pdf-print_v2.1"));
-        assert!(!is_valid_slug(""));
-        assert!(!is_valid_slug("a/b"));
-        assert!(!is_valid_slug("../../x"));
-        assert!(!is_valid_slug("a b"));
-        assert!(!is_valid_slug("."));
-        assert!(!is_valid_slug(".."));
-    }
-
-    fn format(slug: &str, name: &str) -> ExportFormat {
-        ExportFormat {
-            slug: slug.to_string(),
-            name: name.to_string(),
-            export_steps: vec![],
-            output_files: vec![],
-            preview_pdf_path: None,
-        }
+    fn test_is_valid_name() {
+        assert!(is_valid_name("pdf-print_v2.1"));
+        assert!(!is_valid_name(""));
+        assert!(!is_valid_name("a/b"));
+        assert!(!is_valid_name("../../x"));
+        assert!(!is_valid_name("a b"));
+        assert!(!is_valid_name("."));
+        assert!(!is_valid_name(".."));
     }
 
     #[test]
-    fn test_generate_slug() {
-        assert_eq!(generate_slug("print pdf", "Print"), "printpdf");
-        assert_eq!(generate_slug("a/b", "x"), "a-b");
-        assert_eq!(generate_slug("..", "My Format"), "My-Format");
-        assert_eq!(generate_slug("///", "!!!"), "format");
-    }
-
-    #[test]
-    fn test_normalize_export_format_slugs() {
-        let mut formats = HashMap::new();
-        for f in [
-            format("pdf", "Pdf"),
-            format("p df", "A"),
-            format("pdf ", "B"),
-            format("", "Epub"),
-        ] {
-            formats.insert(f.slug.clone(), f);
-        }
-
-        let renamed = normalize_export_format_slugs(&mut formats);
-
-        assert_eq!(formats.len(), 4);
-        assert!(
-            formats
-                .iter()
-                .all(|(k, f)| *k == f.slug && is_valid_slug(k))
-        );
-        assert_eq!(formats["pdf"].name, "Pdf");
-        assert_eq!(renamed.len(), 3);
-        assert!(formats.contains_key("Epub"));
+    fn template_names_are_trimmed_and_required() {
+        assert_eq!(checked_template_name("  Book  ").ok(), Some("Book"));
+        assert!(checked_template_name("").is_err());
+        assert!(checked_template_name(" \n\t ").is_err());
     }
 
     #[test]
@@ -651,29 +549,20 @@ mod tests {
     }
 
     #[test]
-    fn test_new_paths_reject_git_dir_components() {
+    fn test_paths_reject_git_dir_components() {
         let base = "/data/templates/t/assets";
-        for reserved in [".git/config", "a/.GIT/b", ".git", "a/.git."] {
-            assert_eq!(
-                safe_new_path_combine(base, reserved),
-                Err(()),
-                "{reserved:?}"
-            );
-            assert!(
-                checked_new_name(sanitize_path(reserved)).is_err(),
-                "{reserved:?}"
-            );
+        for reserved in [".git/config", "a/.GIT/b", ".git", "a/.git.", "a/.g!it/x"] {
+            assert_eq!(safe_path_combine(base, reserved), Err(()), "{reserved:?}");
+            assert!(checked_new_name(reserved).is_err(), "{reserved:?}");
         }
         // other names git treats specially are ordinary template files
         for name in [".gitignore", "a/.gitattributes", ".github/x", "a/b.css"] {
-            assert!(safe_new_path_combine(base, name).is_ok(), "{name:?}");
-            assert!(checked_new_name(sanitize_path(name)).is_ok(), "{name:?}");
+            assert!(safe_path_combine(base, name).is_ok(), "{name:?}");
+            assert!(checked_new_name(name).is_ok(), "{name:?}");
         }
-        assert!(checked_new_name(String::new()).is_err());
-        // existing files with such names can still be read, moved away and deleted
-        assert!(safe_path_combine(base, "a/.git/x").is_ok());
-        assert!(!is_valid_slug(".git"));
-        assert!(is_valid_slug(".gitignore"));
+        assert!(checked_new_name("").is_err());
+        assert!(!is_valid_name(".git"));
+        assert!(is_valid_name(".gitignore"));
     }
 
     #[test]
@@ -686,14 +575,18 @@ mod tests {
 
     #[test]
     fn test_upload_file_name() {
-        assert_eq!(upload_file_name("style.css"), "style.css");
-        assert_eq!(upload_file_name("sub/x.css"), "x.css");
-        assert_eq!(upload_file_name("../../etc/passwd"), "passwd");
-        assert_eq!(upload_file_name(r"C:\Users\x\font.woff2"), "font.woff2");
-        assert_eq!(upload_file_name("we ird$.png"), "weird.png");
-        // nothing usable left: rejected by `checked_new_name`
-        assert_eq!(upload_file_name("dir/"), "");
-        assert_eq!(upload_file_name(".."), "");
+        assert_eq!(upload_file_name("style.css").unwrap(), "style.css");
+        assert_eq!(upload_file_name("sub/x.css").unwrap(), "x.css");
+        assert_eq!(upload_file_name("../../etc/passwd").unwrap(), "passwd");
+        assert_eq!(
+            upload_file_name(r"C:\Users\x\font.woff2").unwrap(),
+            "font.woff2"
+        );
+        assert_eq!(upload_file_name("we ird$.png").unwrap(), "weird.png");
+        // nothing usable left, or reserved
+        assert!(upload_file_name("dir/").is_err());
+        assert!(upload_file_name("..").is_err());
+        assert!(upload_file_name("x/.git").is_err());
     }
 
     #[test]
@@ -771,7 +664,6 @@ pub async fn create_file_asset(
         template_id,
         "assets",
         asset.into_inner().file,
-        ApiErrorType::Other("No file name provided".to_string()),
     )
     .await
 }
@@ -792,15 +684,7 @@ pub async fn delete_assets(
 ) -> APIResult<()> {
     let template_id = auth.id;
 
-    delete_and_record(
-        pool.inner(),
-        settings,
-        template_id,
-        "assets",
-        &paths.paths,
-        ApiErrorType::Other("Invalid path".to_string()),
-    )
-    .await?;
+    delete_and_record(pool.inner(), settings, template_id, "assets", &paths.paths).await?;
 
     Ok(().into())
 }
@@ -820,8 +704,8 @@ pub async fn create_folder_asset(
         settings,
         template_id,
         "assets",
+        None,
         &asset.name,
-        ApiErrorType::Other("Folder already exists".to_string()),
     )
     .await
 }
@@ -981,7 +865,7 @@ pub async fn add_export_format(
 
     // Get the format to be added
     let format = data.into_inner();
-    if !is_valid_slug(&format.slug) {
+    if !is_valid_name(&format.slug) {
         return Err(ApiErrorType::BadRequest("Invalid Slug".to_string()).into());
     }
 
@@ -1243,7 +1127,6 @@ pub async fn create_file_asset_for_export_format(
         template_id,
         &format!("formats/{slug}"),
         asset.into_inner().file,
-        ApiErrorType::BadRequest("No file name provided".to_string()),
     )
     .await
 }
@@ -1267,7 +1150,6 @@ pub async fn delete_assets_for_export_format(
         template_id,
         &format!("formats/{slug}"),
         &paths.paths,
-        ApiErrorType::BadRequest("Invalid path".to_string()),
     )
     .await?;
 
@@ -1294,8 +1176,8 @@ pub async fn create_folder_asset_for_export_format(
         settings,
         template_id,
         &format!("formats/{slug}"),
+        Some(&slug),
         &asset.name,
-        ApiErrorType::Conflict("Folder already exists".to_string()),
     )
     .await
 }

@@ -40,6 +40,33 @@ zotero_translation_timeout = 2
 # Timeout in seconds for downloading a single media file during import
 import_media_download_timeout = 30
 
+# Git remotes of templates
+# Timeout in seconds for a push to or pull from a template's git remote
+git_remote_timeout = 60
+# Maximum size in MB of what is fetched from a template's git remote (and of the files taken from it)
+git_remote_max_size_mb = 200
+# Hosts that git remotes may be on although they resolve to private or local addresses (e.g. an intranet git server),
+# exactly as they appear in the remote URL, e.g. ["git.intranet.example", "10.0.0.5"]. Every other host must resolve
+# to public addresses only, so users can't make the server connect to internal hosts. Wildcards or address ranges
+# are not supported: list every host.
+git_remote_allowed_private_hosts = []
+# Maximum number of files and folders taken from a template's git remote
+git_remote_max_entries = 20000
+# Maximum directory depth taken from a template's git remote
+git_remote_max_depth = 64
+# Maximum size in KB of the template.json (name, description, export formats) taken from a template's git remote
+git_remote_max_metadata_kb = 1024
+# Author of all template commits. A fixed system identity, never a user's: the repositories are pushed to external
+# remotes.
+git_author_name = "PublishGoods"
+git_author_email = "templates@publishgoods.invalid"
+# Seconds a file must be unchanged before a commit caches its hash instead of reading it again next time. Files changed
+# within the file system's timestamp granularity may keep their timestamps, so don't set this below that granularity.
+git_racy_window_seconds = 2
+# Seconds after a change of a template before it is pushed automatically (if auto-push is on); changes within that
+# time are pushed together
+git_auto_push_delay = 10
+
 # How many failed login attempts within lockout_window_minutes trigger a lockout.
 max_login_attempts = 5
 # Rolling window (in minutes) used both to count recent failed login attempts and to lock the account.

@@ -7,7 +7,7 @@
 //! commits the whole directory, plus a snapshot of the template's database metadata as
 //! `template.json`, which exists only in the repository: the directory is what the renderer gets,
 //! and it has no use for the metadata. Commits always use a fixed system identity and carry no user data, as the
-//! repositories are meant to be pushed to external remotes later.
+//! repositories are pushed to external remotes, see [`super::remote`].
 
 use crate::db::repositories::{DbError, templates};
 use crate::settings::Settings;
@@ -24,17 +24,50 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 use vb_exchange::export_formats::ExportFormat;
 
-const AUTHOR_NAME: &str = "PublishGoods";
-const AUTHOR_EMAIL: &str = "templates@publishgoods.invalid";
 /// Name of the metadata snapshot at the root of each template repository.
-const METADATA_FILE: &str = "template.json";
-const BRANCH: &str = "main";
+pub(super) const METADATA_FILE: &str = "template.json";
+/// The local branch of every template repository.
+pub(super) const BRANCH: &str = "main";
+/// The reference of [`BRANCH`].
+pub(super) const BRANCH_REF: &str = "refs/heads/main";
+
 /// Name of the [`StatCache`] in the git dir.
 const STAT_CACHE_FILE: &str = "stat-cache.json";
-/// How much older than the commit a file's timestamps must be for its hash to be cached. A file
-/// rewritten within the file system's timestamp granularity keeps its timestamps, so a younger
-/// one could change later without its stat showing it.
-const RACY_WINDOW: Duration = Duration::from_secs(2);
+
+/// What a commit needs from the [`Settings`], owned so it can move into a blocking task.
+#[derive(Clone, Debug)]
+pub(super) struct CommitConfig {
+    /// The identity of every commit, see the module documentation.
+    author_name: String,
+    author_email: String,
+    /// How much older than the commit a file's timestamps must be for its hash to be cached, see
+    /// [`Settings::git_racy_window_seconds`].
+    racy_window: Duration,
+}
+
+impl CommitConfig {
+    pub(super) fn new(settings: &Settings) -> CommitConfig {
+        CommitConfig {
+            author_name: settings.git_author_name.clone(),
+            author_email: settings.git_author_email.clone(),
+            racy_window: Duration::from_secs(settings.git_racy_window_seconds),
+        }
+    }
+
+    /// The identity of every commit.
+    pub(super) fn signature(&self) -> Result<Signature<'static>, git2::Error> {
+        Signature::now(&self.author_name, &self.author_email)
+    }
+
+    #[cfg(test)]
+    pub(super) fn for_tests() -> CommitConfig {
+        CommitConfig {
+            author_name: "PublishGoods".to_string(),
+            author_email: "templates@publishgoods.invalid".to_string(),
+            racy_window: Duration::from_secs(2),
+        }
+    }
+}
 
 /// Whether a single path component is (or, on NTFS/HFS, would be) the `.git` directory itself.
 /// Such paths are never committed (libgit2 refuses them, and a nested repository must not end up
@@ -42,12 +75,29 @@ const RACY_WINDOW: Duration = Duration::from_secs(2);
 pub fn is_git_dir_name(component: &str) -> bool {
     // Windows file systems drop trailing dots and spaces, so `.git.` is `.git` there.
     let name = component.trim_end_matches(['.', ' ']);
+    // `git~1` is the 8.3 short name of `.git` on NTFS. Other short names (`git~2`, ...) only go
+    // to `.git` if another name had taken `git~1` before it was created, which can't happen in a
+    // clone, as it creates `.git` first. Git itself (`is_ntfs_dotgit`) checks only `git~1` too.
     name.eq_ignore_ascii_case(".git") || name.eq_ignore_ascii_case("git~1")
 }
 
-/// One lock per template, see [`lock`]. Entries are never removed: a removed mutex could still be
-/// held while a later [`lock`] creates a new one, and an entry is only a few bytes.
-static LOCKS: LazyLock<DashMap<Uuid, Arc<tokio::sync::Mutex<()>>>> = LazyLock::new(DashMap::new);
+/// One mutex per template. Entries are never removed: a removed mutex could still be held while a
+/// later [`KeyedLocks::lock`] creates a new one, and an entry is only a few bytes.
+pub(super) struct KeyedLocks(LazyLock<DashMap<Uuid, Arc<tokio::sync::Mutex<()>>>>);
+
+impl KeyedLocks {
+    pub(super) const fn new() -> KeyedLocks {
+        KeyedLocks(LazyLock::new(DashMap::new))
+    }
+
+    pub(super) async fn lock(&self, template_id: Uuid) -> tokio::sync::OwnedMutexGuard<()> {
+        let mutex = self.0.entry(template_id).or_default().clone();
+        mutex.lock_owned().await
+    }
+}
+
+/// The template locks, see [`lock`].
+static LOCKS: KeyedLocks = KeyedLocks::new();
 
 /// Exclusive access to the files and the repository of one template, see [`lock`].
 pub struct TemplateLock {
@@ -61,14 +111,13 @@ pub struct TemplateLock {
 /// locking itself. [`commit`] moves the guard into the blocking task that writes the commit,
 /// so it is held until libgit2 is done even if the request is cancelled meanwhile.
 pub async fn lock(template_id: Uuid) -> TemplateLock {
-    let mutex = LOCKS.entry(template_id).or_default().clone();
     TemplateLock {
-        _guard: mutex.lock_owned().await,
+        _guard: LOCKS.lock(template_id).await,
     }
 }
 
 #[derive(Debug)]
-enum GitError {
+pub(super) enum GitError {
     Git(git2::Error),
     Io(std::io::Error),
     Db(DbError),
@@ -117,11 +166,12 @@ impl From<tokio::task::JoinError> for GitError {
 }
 
 /// The part of a template that lives in the database, as committed to `template.json`.
-/// Leaves out `version` (changes on every edit) and `owner_team_id` (internal), and orders the
-/// export formats, so the file only changes when the template actually does.
+/// Leaves out `version` (changes on every edit), `owner_team_id` (internal) and `id` (differs
+/// between instances sharing a repository through a remote, which would otherwise rewrite the
+/// file back and forth), and orders the export formats, so the file only changes when the
+/// template actually does.
 #[derive(serde::Serialize)]
 struct TemplateSnapshot<'a> {
-    id: Uuid,
     name: &'a str,
     description: &'a str,
     export_formats: BTreeMap<&'a str, &'a ExportFormat>,
@@ -130,20 +180,31 @@ struct TemplateSnapshot<'a> {
 /// Records the current state of the template in its repository, as a commit with `message`.
 /// `lock` is the template's [`lock`], taken before the change that is recorded. Failures are
 /// logged, not returned: the files are already changed at this point, and the next commit picks
-/// up whatever this one missed.
+/// up whatever this one missed. A new commit is pushed in the background if the template's
+/// remote has auto-push enabled, see [`super::remote::schedule_auto_push`]. Returns whether a
+/// commit was made.
 pub async fn commit(
     pool: &PgPool,
     settings: &Settings,
     template_id: Uuid,
     lock: TemplateLock,
     message: &str,
-) {
-    if let Err(e) = try_commit(pool, settings, template_id, lock, message).await {
-        error!("Couldn't commit template {template_id} ({message}): {e}");
+) -> bool {
+    match try_commit(pool, settings, template_id, lock, message).await {
+        Ok(Some(_)) => {
+            super::remote::schedule_auto_push(pool, settings, template_id).await;
+            true
+        }
+        Ok(None) => false,
+        Err(e) => {
+            error!("Couldn't commit template {template_id} ({message}): {e}");
+            false
+        }
     }
 }
 
-/// Like [`commit`], but returns the new commit's id (`None` if nothing changed) and the error.
+/// Like [`commit`], but returns the new commit's id (`None` if nothing changed) and the error,
+/// and never triggers an auto-push.
 async fn try_commit(
     pool: &PgPool,
     settings: &Settings,
@@ -151,9 +212,23 @@ async fn try_commit(
     lock: TemplateLock,
     message: &str,
 ) -> Result<Option<Oid>, GitError> {
-    let template = templates::get(pool, template_id).await?;
+    let json = snapshot(&templates::get(pool, template_id).await?)?;
+    let workdir = settings.template_dir(template_id);
+    let git_dir = settings.template_git_dir(template_id);
+    let config = CommitConfig::new(settings);
+    let message = message.to_string();
+    // The guard lives in the blocking task: dropping this future (client disconnect, shutdown)
+    // must not release the lock while the task is still writing to the repository.
+    tokio::task::spawn_blocking(move || {
+        let _lock = lock;
+        commit_template_dir(&workdir, &git_dir, &message, &json, &config)
+    })
+    .await?
+}
+
+/// The template's database metadata as committed to [`METADATA_FILE`].
+pub(super) fn snapshot(template: &templates::Template) -> Result<String, GitError> {
     let snapshot = TemplateSnapshot {
-        id: template.id,
         name: &template.name,
         description: &template.description,
         export_formats: template
@@ -162,24 +237,42 @@ async fn try_commit(
             .map(|(slug, format)| (slug.as_str(), format))
             .collect(),
     };
-    let json = serde_json::to_string_pretty(&snapshot)?;
+    Ok(serde_json::to_string_pretty(&snapshot)?)
+}
 
-    let workdir = settings.template_dir(template_id);
-    let git_dir = settings.template_git_dir(template_id);
-    let message = message.to_string();
-    // The guard lives in the blocking task: dropping this future (client disconnect, shutdown)
-    // must not release the lock while the task is still writing to the repository.
-    tokio::task::spawn_blocking(move || {
-        let _lock = lock;
-        std::fs::create_dir_all(&workdir)?;
-        commit_dir(
-            &workdir,
-            &git_dir,
-            &message,
-            &[(METADATA_FILE, json.as_bytes())],
-        )
-    })
-    .await?
+/// Commits the template directory `workdir` with the metadata snapshot `json` (see
+/// [`snapshot`]), creating the directory if it doesn't exist yet. Blocking; the caller holds
+/// the template's [`lock`].
+pub(super) fn commit_template_dir(
+    workdir: &Path,
+    git_dir: &Path,
+    message: &str,
+    json: &str,
+    config: &CommitConfig,
+) -> Result<Option<Oid>, GitError> {
+    std::fs::create_dir_all(workdir)?;
+    commit_dir(
+        workdir,
+        git_dir,
+        message,
+        &[(METADATA_FILE, json.as_bytes())],
+        config,
+    )
+}
+
+/// Opens the template repository in `git_dir`, initializing it if there is none. Blocking; the
+/// caller holds the template's [`lock`].
+pub(super) fn open_or_init(git_dir: &Path) -> Result<Repository, git2::Error> {
+    // `open`, not `discover`: never pick up a repository further up the tree. The repository is
+    // bare, so nothing is ever written into the template directory.
+    match Repository::open(git_dir) {
+        Err(e) if e.code() == ErrorCode::NotFound => {
+            let mut options = RepositoryInitOptions::new();
+            options.initial_head(BRANCH).bare(true);
+            Repository::init_opts(git_dir, &options)
+        }
+        result => result,
+    }
 }
 
 /// Commits the files in `workdir` to the repository in `git_dir` (initializing it first if there
@@ -195,20 +288,11 @@ fn commit_dir(
     git_dir: &Path,
     message: &str,
     root_files: &[(&str, &[u8])],
+    config: &CommitConfig,
 ) -> Result<Option<Oid>, GitError> {
-    // `open`, not `discover`: never pick up a repository further up the tree. The repository is
-    // bare, so nothing is ever written into `workdir`.
-    let repo = match Repository::open(git_dir) {
-        Ok(repo) => repo,
-        Err(e) if e.code() == ErrorCode::NotFound => {
-            let mut options = RepositoryInitOptions::new();
-            options.initial_head(BRANCH).bare(true);
-            Repository::init_opts(git_dir, &options)?
-        }
-        Err(e) => return Err(e.into()),
-    };
+    let repo = open_or_init(git_dir)?;
 
-    let mut cache = StatCache::load(git_dir);
+    let mut cache = StatCache::load(git_dir, config.racy_window);
     let odb = repo.odb()?;
     // Unlike any other tree, the root of a commit may be empty. `insert` replaces a workdir file
     // of the same name.
@@ -233,7 +317,7 @@ fn commit_dir(
     }
 
     let tree = repo.find_tree(tree_id)?;
-    let signature = Signature::now(AUTHOR_NAME, AUTHOR_EMAIL)?;
+    let signature = config.signature()?;
     let parents: Vec<&git2::Commit> = parent.iter().collect();
     let oid = repo.commit(
         Some("HEAD"),
@@ -293,12 +377,13 @@ struct CachedBlob {
 struct StatCache {
     old: HashMap<String, CachedBlob>,
     new: HashMap<String, CachedBlob>,
-    /// Files whose timestamps are younger than this aren't cached, see [`RACY_WINDOW`].
+    /// Files whose timestamps are younger than this aren't cached, see
+    /// [`CommitConfig::racy_window`].
     cutoff_ns: i128,
 }
 
 impl StatCache {
-    fn load(git_dir: &Path) -> StatCache {
+    fn load(git_dir: &Path, racy_window: Duration) -> StatCache {
         let path = git_dir.join(STAT_CACHE_FILE);
         let old = match std::fs::read(&path) {
             Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|e| {
@@ -317,7 +402,7 @@ impl StatCache {
         StatCache {
             old,
             new: HashMap::new(),
-            cutoff_ns: now.saturating_sub(RACY_WINDOW).as_nanos() as i128,
+            cutoff_ns: now.saturating_sub(racy_window).as_nanos() as i128,
         }
     }
 
@@ -329,7 +414,8 @@ impl StatCache {
         odb.exists(oid).then_some(oid)
     }
 
-    /// Remembers `oid` for the next commit, unless the file is too young, see [`RACY_WINDOW`].
+    /// Remembers `oid` for the next commit, unless the file is too young, see
+    /// [`CommitConfig::racy_window`].
     fn insert(&mut self, path: String, stat: FileStat, oid: Oid) {
         if stat.mtime_ns < self.cutoff_ns && stat.ctime_ns < self.cutoff_ns {
             let oid = oid.to_string();
@@ -526,6 +612,11 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
+    #[test]
+    fn test_branch_ref_names_branch() {
+        assert_eq!(BRANCH_REF, format!("refs/heads/{BRANCH}"));
+    }
+
     /// A fresh directory under the system temp dir, removed on drop.
     struct TempDir(PathBuf);
     impl TempDir {
@@ -543,7 +634,14 @@ mod tests {
             self.0.join("repo.git")
         }
         fn commit(&self, message: &str) -> Option<Oid> {
-            commit_dir(&self.work(), &self.git(), message, &[]).unwrap()
+            commit_dir(
+                &self.work(),
+                &self.git(),
+                message,
+                &[],
+                &CommitConfig::for_tests(),
+            )
+            .unwrap()
         }
     }
     impl Drop for TempDir {
@@ -573,7 +671,10 @@ mod tests {
         assert!(tmp.commit("first").is_some());
         let repo = Repository::open(tmp.git()).unwrap();
         assert_eq!(repo.head().unwrap().shorthand().unwrap(), "main");
-        assert_eq!(log(&tmp.git()), vec![("first".into(), AUTHOR_EMAIL.into())]);
+        assert_eq!(
+            log(&tmp.git()),
+            vec![("first".into(), CommitConfig::for_tests().author_email)]
+        );
         // nothing but the files themselves in the working tree
         let entries: Vec<_> = std::fs::read_dir(tmp.work())
             .unwrap()
@@ -723,7 +824,14 @@ mod tests {
         std::fs::write(tmp.work().join("meta.json"), "old").unwrap();
         std::fs::create_dir(tmp.work().join("sub")).unwrap();
         std::fs::write(tmp.work().join("sub/meta.json"), "sub").unwrap();
-        commit_dir(&tmp.work(), &tmp.git(), "first", &[("meta.json", b"v1")]).unwrap();
+        commit_dir(
+            &tmp.work(),
+            &tmp.git(),
+            "first",
+            &[("meta.json", b"v1")],
+            &CommitConfig::for_tests(),
+        )
+        .unwrap();
         assert_eq!(committed(&tmp, "meta.json").unwrap(), b"v1");
         assert_eq!(committed(&tmp, "sub/meta.json").unwrap(), b"sub");
         assert_eq!(committed(&tmp, "a.txt").unwrap(), b"a");
@@ -731,14 +839,26 @@ mod tests {
 
         // unchanged: no commit; changed: a commit with nothing else changed
         assert!(
-            commit_dir(&tmp.work(), &tmp.git(), "same", &[("meta.json", b"v1")])
-                .unwrap()
-                .is_none()
+            commit_dir(
+                &tmp.work(),
+                &tmp.git(),
+                "same",
+                &[("meta.json", b"v1")],
+                &CommitConfig::for_tests()
+            )
+            .unwrap()
+            .is_none()
         );
         assert!(
-            commit_dir(&tmp.work(), &tmp.git(), "next", &[("meta.json", b"v2")])
-                .unwrap()
-                .is_some()
+            commit_dir(
+                &tmp.work(),
+                &tmp.git(),
+                "next",
+                &[("meta.json", b"v2")],
+                &CommitConfig::for_tests()
+            )
+            .unwrap()
+            .is_some()
         );
         assert_eq!(committed(&tmp, "meta.json").unwrap(), b"v2");
     }
@@ -767,7 +887,16 @@ mod tests {
         for lock in ["HEAD.lock", "config.lock", "refs/heads/main.lock"] {
             std::fs::write(tmp.git().join(lock), "").unwrap();
         }
-        assert!(commit_dir(&tmp.work(), &tmp.git(), "blocked", &[]).is_err());
+        assert!(
+            commit_dir(
+                &tmp.work(),
+                &tmp.git(),
+                "blocked",
+                &[],
+                &CommitConfig::for_tests()
+            )
+            .is_err()
+        );
 
         assert!(remove_stale_locks(&tmp.git()));
         assert!(!remove_stale_locks(&tmp.git()));
@@ -779,10 +908,10 @@ mod tests {
     }
 
     /// Caches `oid` for `path` with the file's current stat, as if it had been committed long
-    /// ago (fresh files aren't cached, see [`RACY_WINDOW`]).
+    /// ago (fresh files aren't cached, see [`CommitConfig::racy_window`]).
     #[cfg(unix)]
     fn cache(tmp: &TempDir, path: &str, oid: Oid) {
-        let mut cache = StatCache::load(&tmp.git());
+        let mut cache = StatCache::load(&tmp.git(), CommitConfig::for_tests().racy_window);
         cache.new = std::mem::take(&mut cache.old);
         let stat = FileStat::of(&std::fs::metadata(tmp.work().join(path)).unwrap()).unwrap();
         let oid = oid.to_string();
@@ -832,7 +961,11 @@ mod tests {
         let tmp = TempDir::new();
         std::fs::write(tmp.work().join("a.txt"), "aaaa").unwrap();
         tmp.commit("first");
-        assert!(StatCache::load(&tmp.git()).old.is_empty());
+        assert!(
+            StatCache::load(&tmp.git(), CommitConfig::for_tests().racy_window)
+                .old
+                .is_empty()
+        );
         std::fs::write(tmp.work().join("a.txt"), "bbbb").unwrap();
         assert!(tmp.commit("second").is_some());
         assert_eq!(committed(&tmp, "a.txt").unwrap(), b"bbbb");

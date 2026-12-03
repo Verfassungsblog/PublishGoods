@@ -2,14 +2,17 @@
 
 <div class="container-fluid mt-3">
     <h1 class="mb-4">Create New Template</h1>
+    {{#if error}}
+        <div class="alert alert-danger alert-inline" role="alert">{{error}}</div>
+    {{/if}}
     <form class="page-panel editor-form" action="/templates/create" method="post">
         <div class="form-group">
             <label for="template_name">Name</label>
-            <input type="text" id="template_name" name="name" required>
+            <input type="text" id="template_name" name="name" value="{{name}}" required>
         </div>
         <div class="form-group">
             <label for="template_description">Description</label>
-            <textarea id="template_description" name="description" rows="3" required></textarea>
+            <textarea id="template_description" name="description" rows="3" required>{{description}}</textarea>
         </div>
         <div class="form-group">
             <label for="template_team_id">Team</label>
@@ -20,6 +23,20 @@
             </select>
             <small class="text-muted mt-1">Only members of this team can see and edit the template, and only this team's projects can use it.</small>
         </div>
+        <details class="form-group" {{#if git_url}}open{{/if}}>
+            <summary>Import from a git repository (optional)</summary>
+            <div class="form-group mt-2">
+                <label for="template_git_url">Repository URL</label>
+                <input type="text" id="template_git_url" name="git_url" value="{{git_url}}"
+                       placeholder="git@github.com:owner/repository.git" autocomplete="off">
+                <small class="text-muted mt-1">The SSH URL of the repository (or, for a public repository, its https:// URL). After
+                    creating the template you will get a deploy key to add to the repository, and can then pull the template from it.</small>
+            </div>
+            <div class="form-group">
+                <label for="template_git_branch">Branch</label>
+                <input type="text" id="template_git_branch" name="git_branch" value="{{git_branch}}" placeholder="main" autocomplete="off">
+            </div>
+        </details>
         <button type="submit" class="btn btn-primary">Create Template</button>
     </form>
 </div>

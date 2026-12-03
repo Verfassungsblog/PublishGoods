@@ -175,6 +175,7 @@ async fn rocket() -> _ {
     // Templates that predate git versioning get their initial commit (after the legacy
     // migration above, which may have created template rows). Done before serving requests, so
     // no change commit can create a repository first.
+    templates_editor::remote::init(&db_pool, &settings).await;
     templates_editor::git::import_existing(&db_pool, &settings).await;
 
     info!("Loading Citation Locale Files & Styles...");
@@ -245,6 +246,7 @@ async fn rocket() -> _ {
                 templates_editor::user_interface::get_template,
                 templates_editor::api::get_template,
                 templates_editor::api::update_template,
+                templates_editor::api::update_template_metadata,
                 templates_editor::api::get_assets,
                 templates_editor::api::create_folder_asset,
                 templates_editor::api::create_file_asset,
@@ -265,6 +267,13 @@ async fn rocket() -> _ {
                 templates_editor::api::delete_export_step,
                 templates_editor::api::update_export_step,
                 templates_editor::api::create_export_step,
+                templates_editor::remote_api::get_git_status,
+                templates_editor::remote_api::set_git_remote,
+                templates_editor::remote_api::delete_git_remote,
+                templates_editor::remote_api::regenerate_git_key,
+                templates_editor::remote_api::forget_git_host_key,
+                templates_editor::remote_api::pull_git_remote,
+                templates_editor::remote_api::push_git_remote,
                 templates_editor::api::update_export_format_metadata,
                 templates_editor::api::move_export_step,
                 export::api::add_local_rendering_request,
