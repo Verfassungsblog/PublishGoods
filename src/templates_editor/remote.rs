@@ -1302,7 +1302,8 @@ async fn record<T>(
     }
 }
 
-/// Pushes the template to its remote. Runs to completion even if the caller is dropped.
+/// Pushes the template to its remote and records the result. Runs to completion even if the
+/// caller is dropped.
 pub async fn push(
     pool: &PgPool,
     settings: &Settings,
@@ -1310,58 +1311,46 @@ pub async fn push(
     force: bool,
 ) -> Result<PushOutcome, RemoteError> {
     let (pool, settings) = (pool.clone(), settings.clone());
-    tokio::spawn(async move { push_and_record(&pool, &settings, template_id, force).await }).await?
+    tokio::spawn(async move {
+        let (pool, settings) = (&pool, &settings);
+        let result: Result<PushOutcome, RemoteError> = async {
+            let _guard = lock_remote(template_id).await;
+            let (remote, connection) = checked_remote(pool, settings, template_id).await?;
+            if connection.transport != Transport::Ssh {
+                return Err(RemoteError::Invalid(
+                    "HTTPS remotes can only be pulled from. To push, use the repository's SSH \
+                     URL and the template's deploy key."
+                        .to_string(),
+                ));
+            }
+            let git_dir = settings.template_git_dir(template_id);
+            let branch = remote.branch.clone();
+            let (outcome, host_key) =
+                tokio::task::spawn_blocking(move || push_to(&git_dir, &connection, &branch, force))
+                    .await??;
+            remember_host_key(pool, &remote, host_key).await?;
+            Ok(outcome)
+        }
+        .await;
+        record(
+            pool,
+            template_id,
+            Operation::Push,
+            &result,
+            |outcome| match outcome {
+                PushOutcome::Pushed => None,
+                PushOutcome::Rejected { message } => Some(message.clone()),
+            },
+        )
+        .await;
+        result
+    })
+    .await?
 }
 
-/// Pushes the template to its remote and records the result.
-async fn push_and_record(
-    pool: &PgPool,
-    settings: &Settings,
-    template_id: Uuid,
-    force: bool,
-) -> Result<PushOutcome, RemoteError> {
-    let result = push_inner(pool, settings, template_id, force).await;
-    record(
-        pool,
-        template_id,
-        Operation::Push,
-        &result,
-        |outcome| match outcome {
-            PushOutcome::Pushed => None,
-            PushOutcome::Rejected { message } => Some(message.clone()),
-        },
-    )
-    .await;
-    result
-}
-
-async fn push_inner(
-    pool: &PgPool,
-    settings: &Settings,
-    template_id: Uuid,
-    force: bool,
-) -> Result<PushOutcome, RemoteError> {
-    let _guard = lock_remote(template_id).await;
-    let (remote, connection) = checked_remote(pool, settings, template_id).await?;
-    if connection.transport != Transport::Ssh {
-        return Err(RemoteError::Invalid(
-            "HTTPS remotes can only be pulled from. To push, use the repository's SSH URL and \
-             the template's deploy key."
-                .to_string(),
-        ));
-    }
-    let git_dir = settings.template_git_dir(template_id);
-    let branch = remote.branch.clone();
-    let (outcome, host_key) =
-        tokio::task::spawn_blocking(move || push_to(&git_dir, &connection, &branch, force))
-            .await??;
-    remember_host_key(pool, &remote, host_key).await?;
-    Ok(outcome)
-}
-
-/// Pulls the remote's state into the template, see the module documentation. `replace_local`:
-/// replace the template by the remote's state if the histories diverged. Runs to completion
-/// even if the caller is dropped.
+/// Pulls the remote's state into the template and records the result, see the module
+/// documentation. `replace_local`: replace the template by the remote's state if the histories
+/// diverged. Runs to completion even if the caller is dropped.
 pub async fn pull(
     pool: &PgPool,
     settings: &Settings,
@@ -1370,8 +1359,151 @@ pub async fn pull(
 ) -> Result<PullOutcome, RemoteError> {
     let (pool, settings) = (pool.clone(), settings.clone());
     tokio::spawn(async move {
-        let result = pull_inner(&pool, &settings, template_id, replace_local).await;
-        record(&pool, template_id, Operation::Pull, &result, |outcome| {
+        let (pool, settings) = (&pool, &settings);
+        let result: Result<PullOutcome, RemoteError> = async {
+            let _guard = lock_remote(template_id).await;
+            let (remote, connection) = checked_remote(pool, settings, template_id).await?;
+            let limits = PullLimits::new(settings);
+            let config = CommitConfig::new(settings);
+            let git_dir = settings.template_git_dir(template_id);
+            let branch = remote.branch.clone();
+
+            // make sure the repository exists before fetching into it; uncommitted changes are
+            // committed by `prepare_pull`
+            let lock = git::lock(template_id).await;
+            let init_dir = git_dir.clone();
+            tokio::task::spawn_blocking(move || {
+                let _lock = lock;
+                git::open_or_init(&init_dir).map(drop)
+            })
+            .await??;
+            let fetch_dir = git_dir.clone();
+            let (fetched, host_key) =
+                tokio::task::spawn_blocking(move || fetch(&fetch_dir, &connection, &branch))
+                    .await??;
+            remember_host_key(pool, &remote, host_key).await?;
+            let Some(fetched) = fetched else {
+                return Err(RemoteError::Remote(format!(
+                    "The remote repository has no branch {:?}. Check the branch in the remote \
+                     settings (older repositories often use \"master\"), or push the template to \
+                     create it.",
+                    remote.branch
+                )));
+            };
+
+            let lock = git::lock(template_id).await;
+            let current = templates::get(pool, template_id).await?;
+            let snapshot = git::snapshot(&current)?;
+            let current_slugs: Vec<String> = current.export_formats.into_keys().collect();
+            let workdir = settings.template_dir(template_id);
+            let staging = temporary_dir(&workdir, STAGING_PREFIX);
+            let (prepare_workdir, prepare_git_dir) = (workdir.clone(), git_dir.clone());
+            let prepared = tokio::task::spawn_blocking(move || {
+                prepare_pull(
+                    &prepare_workdir,
+                    &prepare_git_dir,
+                    &snapshot,
+                    &current_slugs,
+                    fetched,
+                    replace_local,
+                    staging,
+                    limits,
+                    &config,
+                )
+            })
+            .await??;
+            let (outcome, local, target, metadata, staging) = match prepared {
+                PreparedPull::Done(outcome) => return Ok(outcome),
+                PreparedPull::Apply {
+                    outcome,
+                    local,
+                    target,
+                    metadata,
+                    staging,
+                } => (outcome, local, target, metadata, staging),
+            };
+
+            // The metadata is only committed to the database once the files and the branch are
+            // in place, and they are put back if that fails: either the whole pull is applied, or
+            // none. The transaction sets a version of its own, so a journal can tell whether it
+            // was committed, see `PullJournal`.
+            let version = Uuid::new_v4();
+            let mut tx = pool.begin().await.map_err(DbError::from)?;
+            let mut updated = match &metadata {
+                Some(metadata) => {
+                    templates::replace(
+                        &mut *tx,
+                        template_id,
+                        metadata.name.trim(),
+                        &metadata.description,
+                        &metadata.export_formats,
+                    )
+                    .await
+                }
+                None => Ok(()),
+            };
+            if updated.is_ok() {
+                updated = templates::set_version(&mut *tx, template_id, version).await;
+            }
+            if let Err(e) = updated {
+                let _ = tokio::fs::remove_dir_all(&staging).await;
+                return Err(e.into());
+            }
+            let journal = PullJournal {
+                template_id,
+                replaced: temporary_dir(&workdir, REPLACED_PREFIX)
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned(),
+                local: local.to_string(),
+                target: target.to_string(),
+                version,
+            };
+            let journal_path = temporary_dir(&workdir, JOURNAL_PREFIX);
+            let (finish_workdir, finish_git_dir, finish_journal_path) =
+                (workdir.clone(), git_dir.clone(), journal_path.clone());
+            let replaced = tokio::task::spawn_blocking(move || {
+                finish_pull(
+                    &finish_workdir,
+                    &finish_git_dir,
+                    &staging,
+                    target,
+                    &journal,
+                    &finish_journal_path,
+                )
+            })
+            .await??;
+            let committed = match tx.commit().await {
+                Ok(()) => Ok(()),
+                // the connection may have been lost after the commit went through
+                Err(e) => match templates::version(pool, template_id).await {
+                    Ok(Some(current)) if current == version => Ok(()),
+                    _ => Err(e),
+                },
+            };
+            if let Err(e) = committed {
+                let (restored, undo_journal_path) = (replaced.clone(), journal_path.clone());
+                tokio::task::spawn_blocking(move || {
+                    undo_pull(&workdir, &git_dir, restored.as_deref(), local);
+                    remove_journal(&undo_journal_path);
+                })
+                .await?;
+                return Err(DbError::from(e).into());
+            }
+            discard_replaced(replaced).await;
+            tokio::task::spawn_blocking(move || remove_journal(&journal_path)).await?;
+            // records whatever the database made of the metadata (e.g. formatting), which pushes
+            // the replacing merge commit if auto-push is on; if nothing changed, that is done here
+            let committed =
+                git::commit(pool, settings, template_id, lock, "Apply pulled state").await;
+            if outcome == PullOutcome::Replaced && !committed {
+                schedule_auto_push(pool, settings, template_id).await;
+            }
+            Ok(outcome)
+        }
+        .await;
+        record(pool, template_id, Operation::Pull, &result, |outcome| {
             (*outcome == PullOutcome::Diverged).then(|| {
                 "The template and the remote both have changes the other doesn't have. Replace \
                  the template with the remote's state, or force a push to overwrite the remote."
@@ -1384,167 +1516,9 @@ pub async fn pull(
     .await?
 }
 
-async fn pull_inner(
-    pool: &PgPool,
-    settings: &Settings,
-    template_id: Uuid,
-    replace_local: bool,
-) -> Result<PullOutcome, RemoteError> {
-    let _guard = lock_remote(template_id).await;
-    let (remote, connection) = checked_remote(pool, settings, template_id).await?;
-    let limits = PullLimits::new(settings);
-    let config = CommitConfig::new(settings);
-    let git_dir = settings.template_git_dir(template_id);
-    let branch = remote.branch.clone();
-
-    // make sure the repository exists before fetching into it; uncommitted changes are committed
-    // by `prepare_pull`
-    let lock = git::lock(template_id).await;
-    let init_dir = git_dir.clone();
-    tokio::task::spawn_blocking(move || {
-        let _lock = lock;
-        git::open_or_init(&init_dir).map(drop)
-    })
-    .await??;
-    let fetch_dir = git_dir.clone();
-    let (fetched, host_key) =
-        tokio::task::spawn_blocking(move || fetch(&fetch_dir, &connection, &branch)).await??;
-    remember_host_key(pool, &remote, host_key).await?;
-    let Some(fetched) = fetched else {
-        return Err(RemoteError::Remote(format!(
-            "The remote repository has no branch {:?}. Check the branch in the remote settings \
-             (older repositories often use \"master\"), or push the template to create it.",
-            remote.branch
-        )));
-    };
-
-    let lock = git::lock(template_id).await;
-    let current = templates::get(pool, template_id).await?;
-    let snapshot = git::snapshot(&current)?;
-    let current_slugs: Vec<String> = current.export_formats.into_keys().collect();
-    let workdir = settings.template_dir(template_id);
-    let staging = temporary_dir(&workdir, STAGING_PREFIX);
-    let (prepare_workdir, prepare_git_dir) = (workdir.clone(), git_dir.clone());
-    let prepared = tokio::task::spawn_blocking(move || {
-        prepare_pull(
-            &prepare_workdir,
-            &prepare_git_dir,
-            &snapshot,
-            &current_slugs,
-            fetched,
-            replace_local,
-            staging,
-            limits,
-            &config,
-        )
-    })
-    .await??;
-    let (outcome, local, target, metadata, staging) = match prepared {
-        PreparedPull::Done(outcome) => return Ok(outcome),
-        PreparedPull::Apply {
-            outcome,
-            local,
-            target,
-            metadata,
-            staging,
-        } => (outcome, local, target, metadata, staging),
-    };
-
-    // The metadata is only committed to the database once the files and the branch are in
-    // place, and they are put back if that fails: either the whole pull is applied, or none.
-    // The transaction sets a version of its own, so a journal can tell whether it was committed,
-    // see `PullJournal`.
-    let version = Uuid::new_v4();
-    let mut tx = pool.begin().await.map_err(DbError::from)?;
-    let mut updated = match &metadata {
-        Some(metadata) => {
-            templates::replace(
-                &mut *tx,
-                template_id,
-                metadata.name.trim(),
-                &metadata.description,
-                &metadata.export_formats,
-            )
-            .await
-        }
-        None => Ok(()),
-    };
-    if updated.is_ok() {
-        updated = templates::set_version(&mut *tx, template_id, version).await;
-    }
-    if let Err(e) = updated {
-        let _ = tokio::fs::remove_dir_all(&staging).await;
-        return Err(e.into());
-    }
-    let journal = PullJournal {
-        template_id,
-        replaced: temporary_dir(&workdir, REPLACED_PREFIX)
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .into_owned(),
-        local: local.to_string(),
-        target: target.to_string(),
-        version,
-    };
-    let journal_path = temporary_dir(&workdir, JOURNAL_PREFIX);
-    let (finish_workdir, finish_git_dir, finish_journal_path) =
-        (workdir.clone(), git_dir.clone(), journal_path.clone());
-    let replaced = tokio::task::spawn_blocking(move || {
-        finish_pull(
-            &finish_workdir,
-            &finish_git_dir,
-            &staging,
-            target,
-            &journal,
-            &finish_journal_path,
-        )
-    })
-    .await??;
-    let committed = match tx.commit().await {
-        Ok(()) => Ok(()),
-        // the connection may have been lost after the commit went through
-        Err(e) => match templates::version(pool, template_id).await {
-            Ok(Some(current)) if current == version => Ok(()),
-            _ => Err(e),
-        },
-    };
-    if let Err(e) = committed {
-        let (restored, undo_journal_path) = (replaced.clone(), journal_path.clone());
-        tokio::task::spawn_blocking(move || {
-            undo_pull(&workdir, &git_dir, restored.as_deref(), local);
-            remove_journal(&undo_journal_path);
-        })
-        .await?;
-        return Err(DbError::from(e).into());
-    }
-    discard_replaced(replaced).await;
-    tokio::task::spawn_blocking(move || remove_journal(&journal_path)).await?;
-    // records whatever the database made of the metadata (e.g. formatting), which pushes the
-    // replacing merge commit if auto-push is on; if nothing changed, that is done here
-    let committed = git::commit(pool, settings, template_id, lock, "Apply pulled state").await;
-    if outcome == PullOutcome::Replaced && !committed {
-        schedule_auto_push(pool, settings, template_id).await;
-    }
-    Ok(outcome)
-}
-
 /// Templates with an auto-push scheduled or running, and whether another one was requested
 /// meanwhile.
 static AUTO_PUSHES: LazyLock<DashMap<Uuid, bool>> = LazyLock::new(DashMap::new);
-
-/// Removes the [`AUTO_PUSHES`] entry of an auto-push task that panics: left behind, it would make
-/// every later [`schedule_auto_push`] think a push is pending, until the server restarts. Only on
-/// a panic: a task that ends normally removes the entry itself, and a later task may own it then.
-struct ForgetAutoPushOnPanic(Uuid);
-
-impl Drop for ForgetAutoPushOnPanic {
-    fn drop(&mut self) {
-        if std::thread::panicking() {
-            AUTO_PUSHES.remove(&self.0);
-        }
-    }
-}
 
 /// Pushes the template in the background if its remote has auto-push enabled. Pushes are
 /// delayed by `git_auto_push_delay` and coalesced: a series of edits ends up in one push, and
@@ -1571,7 +1545,6 @@ pub async fn schedule_auto_push(pool: &PgPool, settings: &Settings, template_id:
     }
     let (pool, settings) = (pool.clone(), settings.clone());
     tokio::spawn(async move {
-        let _guard = ForgetAutoPushOnPanic(template_id);
         loop {
             tokio::time::sleep(Duration::from_secs(settings.git_auto_push_delay)).await;
             // The push takes every change made until now; only later ones need another one.
@@ -1579,8 +1552,7 @@ pub async fn schedule_auto_push(pool: &PgPool, settings: &Settings, template_id:
                 *again = false;
             }
             if auto_push_enabled(&pool, template_id).await {
-                // already detached, so no need for `push`'s own task
-                match push_and_record(&pool, &settings, template_id, false).await {
+                match push(&pool, &settings, template_id, false).await {
                     Ok(PushOutcome::Pushed) => info!("Auto-pushed template {template_id}"),
                     Ok(PushOutcome::Rejected { message }) => {
                         warn!("Auto-push of template {template_id} rejected: {message}")
