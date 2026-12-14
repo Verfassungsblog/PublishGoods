@@ -14,6 +14,15 @@ pub struct TemplateData {
     pub name: String,
     pub description: String,
     pub export_formats: HashMap<String, ExportFormat>,
+    /// Stored separately from the other fields (`project_templates.layout`), which have their own
+    /// columns
+    #[serde(flatten)]
+    pub layout: TemplateLayout,
+}
+
+/// The views of a [`TemplateData`]: everything that defines the structure of its projects
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TemplateLayout {
     /// `name`s of the views on the top level of a project. Each of them exists exactly once per
     /// project and is created together with the project, so they can't be used as `sub_views` or
     /// `addable_views`. The order is the order in the editor.
@@ -456,14 +465,14 @@ impl TemplateData {
         let mut errors = Vec::new();
 
         let mut views = HashMap::new();
-        for view in &self.views {
+        for view in &self.layout.views {
             if views.insert(view.name.as_str(), view).is_some() {
                 errors.push(TemplateError::DuplicateView(view.name.clone()));
             }
         }
 
-        check_view_references(None, &self.root_views, &mut errors);
-        for name in &self.root_views {
+        check_view_references(None, &self.layout.root_views, &mut errors);
+        for name in &self.layout.root_views {
             if !views.contains_key(name.as_str()) {
                 errors.push(TemplateError::UnknownView {
                     referenced_by: None,
@@ -473,7 +482,7 @@ impl TemplateData {
         }
 
         let mut roles = HashMap::new();
-        for view in &self.views {
+        for view in &self.layout.views {
             check_view_references(Some(&view.name), &view.sub_views, &mut errors);
             check_view_references(Some(&view.name), &view.addable_views, &mut errors);
             for name in view.sub_views.iter().chain(&view.addable_views) {
@@ -487,7 +496,7 @@ impl TemplateData {
                     referenced_by: view.name.clone(),
                     view: name.clone(),
                 };
-                if self.root_views.contains(name) && !errors.contains(&error) {
+                if self.layout.root_views.contains(name) && !errors.contains(&error) {
                     errors.push(error);
                 }
             }
@@ -501,7 +510,7 @@ impl TemplateData {
 
         // A section is created together with the sections of its sub views, so a role must be
         // unique across the view and all of its (transitive) sub views
-        for view in &self.views {
+        for view in &self.layout.views {
             check_sub_view_roles(
                 &views,
                 &roles,
@@ -859,7 +868,7 @@ mod tests {
             "name": "chapter",
         }]));
         assert_eq!(template.validate(), Ok(()));
-        let cover = &template.views[1].fields[4];
+        let cover = &template.layout.views[1].fields[4];
         assert!(matches!(
             cover.field_type,
             FieldType::Upload {
@@ -867,7 +876,7 @@ mod tests {
                 multiple: false
             }
         ));
-        let license = &template.views[1].fields[5];
+        let license = &template.layout.views[1].fields[5];
         assert!(matches!(
             license.field_type,
             FieldType::Select {

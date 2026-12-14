@@ -278,6 +278,15 @@ label{
     padding-right: 32px;
     z-index: 10000;
 }
+.alert.alert-inline{
+    /* an alert within the page's content, instead of floating over it */
+    width: auto;
+    position: static;
+    transform: none;
+    margin: 0 0 1rem 0;
+    padding-right: 16px;
+    z-index: auto;
+}
 .alert-close{
     position: absolute;
     opacity: 0.9;
@@ -870,4 +879,9 @@ select{
 .btn-success:hover{
     background-color: var(--green);
     color: white;
+}
+
+/* The template description is plain text: keep its line breaks. */
+#template_description{
+    white-space: pre-wrap;
 }

@@ -81,6 +81,35 @@ pub struct Settings {
     pub zotero_translation_timeout: u64,
     /// Seconds downloading a single media file during import may take before it is aborted.
     pub import_media_download_timeout: u64,
+    /// Seconds a push to or pull from the git remote of a template may take.
+    pub git_remote_timeout: u64,
+    /// Maximum size in MB of what is fetched from the git remote of a template, and of the
+    /// files taken from it.
+    pub git_remote_max_size_mb: u64,
+    /// Hosts (names or IP addresses, exactly as in the remote URL) that template git remotes may
+    /// be on although they resolve to private or local addresses, e.g. an intranet git server.
+    /// Empty by default, so users can't point the server at internal hosts. There is deliberately
+    /// no way to allow all private hosts.
+    pub git_remote_allowed_private_hosts: Vec<String>,
+    /// At most this many files and folders are taken from the git remote of a template.
+    pub git_remote_max_entries: usize,
+    /// Directories nested deeper than this aren't taken from the git remote of a template.
+    pub git_remote_max_depth: usize,
+    /// Maximum size in KB of the metadata file (`template.json`) taken from the git remote of a
+    /// template.
+    pub git_remote_max_metadata_kb: usize,
+    /// Name of the fixed identity all template commits are made with. Never a user's: the
+    /// repositories are pushed to external remotes.
+    pub git_author_name: String,
+    /// E-mail address of the fixed identity all template commits are made with.
+    pub git_author_email: String,
+    /// How many seconds older than a commit a file's timestamps must be for its hash to be
+    /// cached: a file rewritten within the file system's timestamp granularity keeps its
+    /// timestamps, so a younger one could change later without its stat showing it.
+    pub git_racy_window_seconds: u64,
+    /// Seconds after a change of a template before it is auto-pushed; further changes within
+    /// that time are pushed together.
+    pub git_auto_push_delay: u64,
 }
 
 #[derive(Debug, Deserialize, Clone)]

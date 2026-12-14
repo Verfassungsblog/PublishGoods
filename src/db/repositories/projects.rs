@@ -15,6 +15,7 @@ use super::DbError;
 use crate::storage::project_storage::current::{
     PersonUuidOrString, ProjectMetadataV5, license_to_string,
 };
+use crate::templates_editor::template::ProjectViews;
 use sqlx::postgres::PgExecutor;
 use sqlx::types::{Json, JsonValue};
 use sqlx::{PgPool, Postgres, Transaction};
@@ -154,6 +155,46 @@ pub async fn update_template<'e>(
 /// Deletes a project by id. Fails with [`DbError::NotFound`] if no row with that id exists.
 pub async fn delete<'e>(exec: impl PgExecutor<'e>, id: Uuid) -> Result<(), DbError> {
     let result = sqlx::query!("DELETE FROM projects WHERE id = $1", id)
+        .execute(exec)
+        .await?;
+    if result.rows_affected() == 0 {
+        return Err(DbError::NotFound("project"));
+    }
+    Ok(())
+}
+
+/// Ids of all projects.
+pub async fn list_ids<'e>(exec: impl PgExecutor<'e>) -> Result<Vec<Uuid>, DbError> {
+    Ok(sqlx::query_scalar("SELECT id FROM projects")
+        .fetch_all(exec)
+        .await?)
+}
+
+/// Fetches a project's v2 content, `None` if it has none yet (not migrated).
+pub async fn get_views<'e>(
+    exec: impl PgExecutor<'e>,
+    id: Uuid,
+) -> Result<Option<ProjectViews>, DbError> {
+    let views: Option<Option<Json<ProjectViews>>> =
+        sqlx::query_scalar("SELECT views FROM projects WHERE id = $1")
+            .bind(id)
+            .fetch_optional(exec)
+            .await?;
+    match views {
+        Some(views) => Ok(views.map(|Json(views)| views)),
+        None => Err(DbError::NotFound("project")),
+    }
+}
+
+/// Overwrites a project's v2 content.
+pub async fn set_views<'e>(
+    exec: impl PgExecutor<'e>,
+    id: Uuid,
+    views: &ProjectViews,
+) -> Result<(), DbError> {
+    let result = sqlx::query("UPDATE projects SET views = $2 WHERE id = $1")
+        .bind(id)
+        .bind(Json(views))
         .execute(exec)
         .await?;
     if result.rows_affected() == 0 {

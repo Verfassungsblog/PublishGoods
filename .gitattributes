@@ -1,1 +1,2 @@
 static/js/* linguist-vendored
+graphify-out/graph.json merge=graphify

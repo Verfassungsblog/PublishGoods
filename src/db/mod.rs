@@ -15,6 +15,8 @@ pub mod data_migration;
 pub mod repositories;
 /// Filesystem storage for sections' CRDT body content, kept outside Postgres.
 pub mod section_content;
+/// Migration of the old templates and project data to the v2 template types.
+pub mod template_v2_migration;
 
 /// Creates the PostgreSQL connection pool from [`Settings::database_url`].
 ///

@@ -178,15 +178,20 @@ export function apiErrorToString(error: ApiError): string {
     return errorMessage ? `${errorMessage}` : errorType;
 }
 
-/** Unwraps the `{data}`/`{error}` envelope shared by the API endpoints; `action` names the request in error messages. */
+/** Unwraps the `{data}`/`{error}` envelope shared by the API endpoints; `action` names the request in error messages.
+ * Errors carry the server's message if the response has one, also for error statuses. */
 export async function unwrap<T>(response: Response, action: string): Promise<T> {
-    if (!response.ok) {
-        throw new Error(`Failed to ${action}: ${response.status}`);
+    let response_data: ApiResult<T> | null = null;
+    try {
+        response_data = await response.json();
+    } catch (e) {
+        // no JSON body
     }
-    const response_data: ApiResult<T> = await response.json();
-
-    if (response_data.error) {
+    if (response_data && response_data.error) {
         throw new Error(`Failed to ${action}: ${apiErrorToString(response_data.error)}`);
+    }
+    if (!response.ok || !response_data) {
+        throw new Error(`Failed to ${action}: ${response.status}`);
     }
     return response_data.data as T;
 }
@@ -1048,6 +1053,69 @@ export function ExportAPI(){
     return{send_new_rendering_request, get_request_status}
 }
 
+export type GitTransport = "ssh" | "https";
+
+export interface GitRemote {
+    url: string;
+    branch: string;
+    auto_push: boolean;
+    transport: GitTransport | null;
+    public_key: string;
+    host_key_fingerprint: string | null;
+    last_push_at: string | null;
+    last_pull_at: string | null;
+}
+
+export interface GitLogEntry {
+    operation: "push" | "pull";
+    success: boolean;
+    /** Why the operation failed. */
+    message: string | null;
+    created_at: string;
+}
+
+export interface GitStatus {
+    remote: GitRemote | null;
+    head: string | null;
+    ahead: number | null;
+    behind: number | null;
+    /** The last pushes and pulls, newest first. */
+    log: GitLogEntry[];
+}
+
+export interface GitRemoteSettings {
+    url: string;
+    branch: string;
+    auto_push: boolean;
+}
+
+export type GitPullOutcome = { status: "up_to_date" | "local_ahead" | "fast_forwarded" | "replaced" | "diverged" };
+export type GitPushOutcome = { status: "pushed" } | { status: "rejected", message: string };
+
+/** API of a template's git remote. Errors carry the server's message (e.g. why the remote refused). */
+export function TemplateGitAPI() {
+    async function request<T>(action: string, method: string, url: string, body?: object): Promise<T> {
+        const response = await fetch(url, {
+            method: method,
+            headers: {
+                'Content-Type': 'application/json'
+            },
+            body: body === undefined ? undefined : JSON.stringify(body)
+        });
+        return unwrap<T>(response, action);
+    }
+
+    return {
+        status: (template_id: string) => request<GitStatus>('load the git status', 'GET', `/api/templates/${template_id}/git`),
+        set_remote: (template_id: string, settings: GitRemoteSettings) => request<GitRemote>('save the remote', 'PUT', `/api/templates/${template_id}/git/remote`, settings),
+        delete_remote: (template_id: string) => request<null>('remove the remote', 'DELETE', `/api/templates/${template_id}/git/remote`),
+        regenerate_key: (template_id: string) => request<GitRemote>('generate a new key', 'POST', `/api/templates/${template_id}/git/remote/key`),
+        forget_host_key: (template_id: string) => request<null>('reset the host key', 'DELETE', `/api/templates/${template_id}/git/remote/host_key`),
+        pull: (template_id: string, replace_local: boolean) => request<GitPullOutcome>('pull', 'POST', `/api/templates/${template_id}/git/pull`, {replace_local}),
+        push: (template_id: string, force: boolean) => request<GitPushOutcome>('push', 'POST', `/api/templates/${template_id}/git/push`, {force}),
+    }
+}
+
 export function TemplateAPI() {
 
     async function read_template(template_id: string) {
@@ -1063,6 +1131,19 @@ export function TemplateAPI() {
             throw new Error('No data received');
         }
         return data;
+    }
+
+    /** Sets the template's name and description only, see `update_template_metadata` in the API. */
+    async function update_template_metadata(template_id: string, name: string, description: string) {
+        const response = await fetch(`/api/templates/${template_id}/metadata`, {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json'
+            },
+            body: JSON.stringify({name, description})
+        });
+
+        return await unwrap<null>(response, "update template");
     }
 
     async function update_template(template: ProjectTemplateV2) {
@@ -1415,6 +1496,7 @@ export function TemplateAPI() {
     return {
         read_template,
         update_template,
+        update_template_metadata,
         create_folder,
         upload_file,
         list_global_assets,

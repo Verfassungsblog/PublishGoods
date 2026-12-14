@@ -7,10 +7,13 @@
 //! anonymous-struct `query!` macro and assemble the domain structs by hand.
 
 use super::DbError;
+use crate::templates_editor::legacy_template::legacy_layout;
+use crate::templates_editor::template::{TemplateData, TemplateLayout};
 use sqlx::PgConnection;
 use sqlx::PgPool;
 use sqlx::postgres::PgExecutor;
 use sqlx::types::Json;
+use sqlx::{Acquire, Postgres};
 use std::collections::HashMap;
 use uuid::Uuid;
 use vb_exchange::export_formats::{ExportFormat, ExportStep};
@@ -240,28 +243,76 @@ pub async fn insert(
     name: &str,
     description: &str,
 ) -> Result<Uuid, DbError> {
+    let mut tx = pool.begin().await?;
     let id = sqlx::query_scalar!(
         "INSERT INTO project_templates (name, description, owner_team_id) VALUES ($1, $2, $3) RETURNING id",
         name,
         description,
         team_id
     )
-    .fetch_one(pool)
+    .fetch_one(&mut *tx)
     .await?;
+    // Until templates can define their own views, every template has the legacy layout
+    sqlx::query("UPDATE project_templates SET layout = $2 WHERE id = $1")
+        .bind(id)
+        .bind(Json(legacy_layout()))
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
     Ok(id)
+}
+
+/// Sets the legacy layout on every template that has no layout yet, returning their ids.
+pub async fn set_missing_layouts<'e>(exec: impl PgExecutor<'e>) -> Result<Vec<Uuid>, DbError> {
+    Ok(sqlx::query_scalar(
+        "UPDATE project_templates SET layout = $1 WHERE layout IS NULL RETURNING id",
+    )
+    .bind(Json(legacy_layout()))
+    .fetch_all(exec)
+    .await?)
+}
+
+/// Fetches the layout of a template, `None` if it has none yet (not migrated).
+pub async fn get_layout<'e>(
+    exec: impl PgExecutor<'e>,
+    id: Uuid,
+) -> Result<Option<TemplateLayout>, DbError> {
+    let layout: Option<Option<Json<TemplateLayout>>> =
+        sqlx::query_scalar("SELECT layout FROM project_templates WHERE id = $1")
+            .bind(id)
+            .fetch_optional(exec)
+            .await?;
+    match layout {
+        Some(layout) => Ok(layout.map(|Json(layout)| layout)),
+        None => Err(DbError::NotFound("template")),
+    }
+}
+
+/// Fetches a template as [`TemplateData`]. Templates without a layout yet get the legacy
+/// layout, which is what the migration will give them.
+pub async fn get_data(pool: &PgPool, id: Uuid) -> Result<TemplateData, DbError> {
+    let template = get(pool, id).await?;
+    let layout = get_layout(pool, id).await?.unwrap_or_else(legacy_layout);
+    Ok(TemplateData {
+        name: template.name,
+        description: template.description,
+        export_formats: template.export_formats,
+        layout,
+    })
 }
 
 /// Fully replaces a template's name/description and its entire set of export formats
 /// (delete-then-reinsert), bumping `version`. The owning team never changes. Mirrors the old code's whole-struct overwrite
-/// semantics for `PUT /api/templates/<id>`.
-pub async fn replace(
-    pool: &PgPool,
+/// semantics for `PUT /api/templates/<id>`. Runs in a transaction of its own, or a savepoint if
+/// `conn` is in one.
+pub async fn replace<'c>(
+    conn: impl Acquire<'c, Database = Postgres>,
     id: Uuid,
     name: &str,
     description: &str,
     export_formats: &HashMap<String, ExportFormat>,
 ) -> Result<(), DbError> {
-    let mut tx = pool.begin().await?;
+    let mut tx = conn.begin().await?;
 
     let result = sqlx::query!(
         "UPDATE project_templates SET name = $2, description = $3, version = gen_random_uuid() WHERE id = $1",
@@ -296,6 +347,58 @@ pub async fn touch_version<'e>(exec: impl PgExecutor<'e>, id: Uuid) -> Result<()
         "UPDATE project_templates SET version = gen_random_uuid() WHERE id = $1",
         id
     )
+    .execute(exec)
+    .await?;
+    if result.rows_affected() == 0 {
+        return Err(DbError::NotFound("template"));
+    }
+    Ok(())
+}
+
+/// Sets a template's `version` to `version`, so the caller knows which version a change it makes
+/// in a transaction results in. Fails with [`DbError::NotFound`] if no template with that id
+/// exists.
+pub async fn set_version<'e>(
+    exec: impl PgExecutor<'e>,
+    id: Uuid,
+    version: Uuid,
+) -> Result<(), DbError> {
+    let result = sqlx::query("UPDATE project_templates SET version = $2 WHERE id = $1")
+        .bind(id)
+        .bind(version)
+        .execute(exec)
+        .await?;
+    if result.rows_affected() == 0 {
+        return Err(DbError::NotFound("template"));
+    }
+    Ok(())
+}
+
+/// The `version` of a template, `None` if no template with that id exists.
+pub async fn version<'e>(exec: impl PgExecutor<'e>, id: Uuid) -> Result<Option<Uuid>, DbError> {
+    Ok(
+        sqlx::query_scalar("SELECT version FROM project_templates WHERE id = $1")
+            .bind(id)
+            .fetch_optional(exec)
+            .await?,
+    )
+}
+
+/// Sets a template's name and description, bumping `version`; its export formats stay as they
+/// are. Fails with [`DbError::NotFound`] if no template with that id exists.
+pub async fn update_metadata<'e>(
+    exec: impl PgExecutor<'e>,
+    id: Uuid,
+    name: &str,
+    description: &str,
+) -> Result<(), DbError> {
+    let result = sqlx::query(
+        "UPDATE project_templates SET name = $2, description = $3, version = gen_random_uuid()
+         WHERE id = $1",
+    )
+    .bind(id)
+    .bind(name)
+    .bind(description)
     .execute(exec)
     .await?;
     if result.rows_affected() == 0 {
