@@ -1,5 +1,6 @@
 pub mod api;
 pub mod git;
+pub mod template;
 pub mod user_interface;
 
 /// HTTP-level coverage of template ownership: templates are only visible, editable and usable
