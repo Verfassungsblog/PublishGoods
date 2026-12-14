@@ -51,9 +51,11 @@ pub const DOI: &str = "doi";
 pub const COPYRIGHT: &str = "copyright";
 pub const WP_SLUG: &str = "wp_slug";
 pub const WP_TAGS: &str = "wp_tags";
+pub const LAST_CHANGED: &str = "last_changed";
 pub const CONTENT: &str = "content";
 
-/// Fields of an `identifiers` row
+/// Fields of an `identifiers` row. `id` is the id the identifier had in the database.
+pub const IDENTIFIER_ID: &str = "id";
 pub const IDENTIFIER_NAME: &str = "name";
 pub const IDENTIFIER_TYPE: &str = "type";
 pub const IDENTIFIER_VALUE: &str = "value";
@@ -132,6 +134,7 @@ fn identifiers() -> Field {
         "Identifiers",
         FieldType::List {
             fields: vec![
+                text(IDENTIFIER_ID, "Id"),
                 text(IDENTIFIER_NAME, "Name"),
                 field(
                     IDENTIFIER_TYPE,
@@ -195,9 +198,9 @@ fn view(name: &str, label: &str, fields: Vec<Field>, addable_views: &[&str]) -> 
 }
 
 /// The layout every template had before v2. Field names are the `pub const`s of this module.
+/// No field is `required`, as the old data has empty titles etc.
 pub fn legacy_layout() -> TemplateLayout {
-    let mut title = with_role(text(TITLE, "Title"), FieldRole::Title);
-    title.required = true;
+    let title = with_role(text(TITLE, "Title"), FieldRole::Title);
 
     let metadata = view(
         METADATA_VIEW,
@@ -299,6 +302,10 @@ pub fn legacy_layout() -> TemplateLayout {
             with_role(
                 field(PUBLISHED, "Published", FieldType::Date),
                 FieldRole::Published,
+            ),
+            with_role(
+                field(LAST_CHANGED, "Last changed", FieldType::DateTime),
+                FieldRole::LastModified,
             ),
             with_role(
                 field(

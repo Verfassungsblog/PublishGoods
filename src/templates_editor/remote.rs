@@ -21,6 +21,7 @@ use crate::db::repositories::template_remotes::{self, GitLogEntry, Operation, Te
 use crate::db::repositories::{DbError, templates};
 use crate::settings::Settings;
 use crate::templates_editor::git::{self, CommitConfig, GitError};
+use crate::templates_editor::template::{TemplateData, TemplateLayout};
 use crate::utils::api_helpers::{ApiError, ApiErrorType};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD_NO_PAD;
@@ -766,6 +767,9 @@ struct TemplateMetadata {
     description: String,
     #[serde(default)]
     export_formats: HashMap<String, ExportFormat>,
+    /// `None` in snapshots from before v2: the template keeps its layout
+    #[serde(default)]
+    layout: Option<TemplateLayout>,
 }
 
 /// Reads and validates the [`TemplateMetadata`] in `tree`, `None` if it has none.
@@ -804,6 +808,19 @@ fn read_metadata(
         for step in &mut format.export_steps {
             step.id.get_or_insert_with(Uuid::new_v4);
         }
+    }
+    if let Some(layout) = metadata.layout.take() {
+        let template = TemplateData {
+            name: metadata.name.clone(),
+            description: String::new(),
+            export_formats: HashMap::new(),
+            layout,
+        };
+        if let Err(errors) = template.validate() {
+            let errors: Vec<String> = errors.iter().map(ToString::to_string).collect();
+            return Err(invalid(format!("invalid layout: {}", errors.join(", "))));
+        }
+        metadata.layout = Some(template.layout);
     }
     Ok(Some(metadata))
 }
@@ -1470,6 +1487,13 @@ async fn pull_inner(
         }
         None => Ok(()),
     };
+    if updated.is_ok()
+        && let Some(layout) = metadata
+            .as_ref()
+            .and_then(|metadata| metadata.layout.as_ref())
+    {
+        updated = templates::set_layout(&mut *tx, template_id, layout).await;
+    }
     if updated.is_ok() {
         updated = templates::set_version(&mut *tx, template_id, version).await;
     }
@@ -2534,6 +2558,15 @@ mod tests {
         .unwrap();
         assert_eq!(metadata.name, "Book");
         assert!(metadata.export_formats["pdf"].export_steps[0].id.is_some());
+        assert!(metadata.layout.is_none());
+
+        let layout = crate::templates_editor::legacy_template::legacy_layout();
+        let json = serde_json::json!({"name": "Book", "layout": layout});
+        let metadata = read(json.to_string().as_bytes()).unwrap().unwrap();
+        assert_eq!(
+            serde_json::to_value(metadata.layout.unwrap()).unwrap(),
+            serde_json::to_value(&layout).unwrap()
+        );
 
         for json in [
             format!(
@@ -2549,6 +2582,8 @@ mod tests {
                 format(".git")
             ),
             r#"{"name":" "}"#.to_string(),
+            r#"{"name":"x","layout":{"root_views":["missing"],"views":[]}}"#.to_string(),
+            r#"{"name":"x","layout":"not a layout"}"#.to_string(),
             "not json".to_string(),
         ] {
             assert!(

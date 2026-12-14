@@ -126,7 +126,7 @@ pub fn project_views(
         children,
     };
     let mut custom_fields = metadata.custom_fields.clone();
-    let settings_values = settings_values(project_settings, &mut custom_fields);
+    let settings_values = settings_values(project_id, project_settings, &mut custom_fields);
     let metadata_values = metadata_values(metadata, custom_fields);
 
     ProjectViews(HashMap::from([
@@ -232,8 +232,9 @@ fn metadata_values(
 }
 
 /// Values that don't fit their v2 field are put into `custom_fields` (of the metadata, as the
-/// settings view has none), so nothing is lost.
+/// settings view has none) under the name of their old column, so nothing is lost.
 fn settings_values(
+    project_id: Uuid,
     project_settings: &ProjectSettingsV5,
     custom_fields: &mut HashMap<String, JsonValue>,
 ) -> FieldValues {
@@ -253,19 +254,26 @@ fn settings_values(
     {
         match language::Language::from_tag(code) {
             Some(language) => values.set(CSL_LANGUAGE, FieldValue::Languages(vec![language])),
-            None => {
-                custom_fields.insert(CSL_LANGUAGE.to_string(), JsonValue::from(code.as_str()));
-            }
+            None => insert_unique(custom_fields, "csl_language_code", code),
         }
     }
-    for (name, path) in [
-        (COVER_IMAGE, &project_settings.cover_image_path),
-        (BACKCOVER_IMAGE, &project_settings.backcover_image_path),
+    for (name, column, path) in [
+        (
+            COVER_IMAGE,
+            "cover_image_path",
+            &project_settings.cover_image_path,
+        ),
+        (
+            BACKCOVER_IMAGE,
+            "backcover_image_path",
+            &project_settings.backcover_image_path,
+        ),
     ] {
         let Some(path) = path.as_ref().filter(|path| !path.is_empty()) else {
             continue;
         };
-        match upload_id(path) {
+        match upload_id(project_id, path) {
+            // uploads are stored under their id, the original filename isn't kept
             Some(id) => values.set(
                 name,
                 FieldValue::Files(vec![UploadedFile {
@@ -273,9 +281,7 @@ fn settings_values(
                     filename: id.to_string(),
                 }]),
             ),
-            None => {
-                custom_fields.insert(name.to_string(), JsonValue::from(path.as_str()));
-            }
+            None => insert_unique(custom_fields, column, path),
         }
     }
     values.set(
@@ -285,10 +291,27 @@ fn settings_values(
     values.into_field_values()
 }
 
-/// Id of an uploaded file, stored either as the bare id or as its API path
-/// (`/api/projects/<project>/uploads/<id>`)
-fn upload_id(path: &str) -> Option<Uuid> {
-    Uuid::parse_str(path.rsplit('/').next()?).ok()
+/// Inserts `value` as custom field `key`, or `key_2`, `key_3`, … if the project already has a
+/// custom field `key`.
+fn insert_unique(custom_fields: &mut HashMap<String, JsonValue>, key: &str, value: &str) {
+    let key = (1..)
+        .map(|n| match n {
+            1 => key.to_string(),
+            n => format!("{key}_{n}"),
+        })
+        .find(|key| !custom_fields.contains_key(key))
+        .expect("there is a free key");
+    custom_fields.insert(key, JsonValue::from(value));
+}
+
+/// Id of a file uploaded to the project `project_id`, stored either as the bare id or as its API
+/// path (`/api/projects/<project_id>/uploads/<id>`)
+fn upload_id(project_id: Uuid, path: &str) -> Option<Uuid> {
+    let id = match path.strip_prefix(&format!("/api/projects/{project_id}/uploads/")) {
+        Some(id) => id,
+        None => path,
+    };
+    Uuid::parse_str(id).ok()
 }
 
 /// Converts a section and (recursively) its sub sections. Sections without an id (only
@@ -310,6 +333,9 @@ fn section(section: &OldSection) -> Option<Section> {
     values.text(WEB_URL, metadata.web_url.as_deref());
     values.list(IDENTIFIERS, identifier_rows(&metadata.identifiers));
     values.date(PUBLISHED, metadata.published);
+    if let Some(last_changed) = metadata.last_changed {
+        values.set(LAST_CHANGED, FieldValue::DateTime(last_changed));
+    }
     if let Some(language) = &metadata.lang {
         values.set(LANGUAGE, FieldValue::Languages(vec![*language]));
     }
@@ -407,6 +433,9 @@ fn identifier_rows(identifiers: &[Identifier]) -> Vec<FieldValues> {
         .iter()
         .map(|identifier| {
             let mut values = Values::default();
+            if let Some(id) = identifier.id {
+                values.set(IDENTIFIER_ID, FieldValue::Text(id.to_string()));
+            }
             values.text(IDENTIFIER_NAME, Some(&identifier.name));
             values.set(
                 IDENTIFIER_TYPE,
@@ -453,8 +482,8 @@ fn license_choice(license: &License) -> ChoiceValue {
     }
 }
 
-/// One `key`/`value` row per custom field, ordered by key. Strings are stored as they are, other
-/// values as JSON.
+/// One `key`/`value` row per custom field, ordered by key. Strings are stored as they are (empty
+/// ones too, as an empty value is different from none), other values as JSON.
 fn custom_field_rows(custom_fields: HashMap<String, JsonValue>) -> Vec<FieldValues> {
     let mut custom_fields: Vec<_> = custom_fields.into_iter().collect();
     custom_fields.sort_by(|a, b| a.0.cmp(&b.0));
@@ -467,7 +496,7 @@ fn custom_field_rows(custom_fields: HashMap<String, JsonValue>) -> Vec<FieldValu
             };
             let mut values = Values::default();
             values.text(CUSTOM_FIELD_KEY, Some(&key));
-            values.text(CUSTOM_FIELD_VALUE, Some(&value));
+            values.set(CUSTOM_FIELD_VALUE, FieldValue::Text(value));
             values.into_field_values()
         })
         .collect()
@@ -536,6 +565,7 @@ mod tests {
     #[test]
     fn converts_metadata_and_settings() {
         let person = Uuid::new_v4();
+        let identifier_id = Uuid::new_v4();
         let metadata = ProjectMetadataV5 {
             title: "Book".to_string(),
             subtitle: Some(String::new()),
@@ -544,7 +574,7 @@ mod tests {
                 PersonUuidOrString::NameString("Jane".to_string()),
             ]),
             identifiers: Some(vec![Identifier {
-                id: None,
+                id: Some(identifier_id),
                 name: "Local".to_string(),
                 value: "42".to_string(),
                 identifier_type: IdentifierType::Other("local".to_string()),
@@ -553,20 +583,22 @@ mod tests {
             languages: Some(vec![Language::from_tag("de-DE").unwrap()]),
             number_of_pages: Some(120),
             license: Some(License::CC_BY_SA_4),
-            custom_fields: HashMap::from([("test".to_string(), json!("test23"))]),
+            custom_fields: HashMap::from([
+                ("test".to_string(), json!("test23")),
+                ("empty".to_string(), json!("")),
+            ]),
             ..Default::default()
         };
+        let project_id = Uuid::new_v4();
         let settings = ProjectSettingsV5 {
             csl_style: Some("oscola".to_string()),
             csl_language_code: Some("de-DE".to_string()),
             cover_image_path: Some("1762ee02-240b-4d54-ba85-93c9b86d244b".to_string()),
-            backcover_image_path: Some(
-                "/api/projects/be307611-8443-4df5-8041-fb71d6f53b1d/uploads/c63e0792-39bc-4cb2-b36b-e04547723097"
-                    .to_string(),
-            ),
+            backcover_image_path: Some(format!(
+                "/api/projects/{project_id}/uploads/c63e0792-39bc-4cb2-b36b-e04547723097"
+            )),
             ..project_settings()
         };
-        let project_id = Uuid::new_v4();
         let views = project_views(project_id, &metadata, &settings, &[]);
 
         let root = &views.0[METADATA_VIEW];
@@ -582,6 +614,7 @@ mod tests {
         assert_eq!(
             get(values, IDENTIFIERS),
             Some(&FieldValue::List(vec![row([
+                (IDENTIFIER_ID, text(&identifier_id.to_string())),
                 (IDENTIFIER_NAME, text("Local")),
                 (
                     IDENTIFIER_TYPE,
@@ -605,7 +638,10 @@ mod tests {
         );
         assert_eq!(
             get(values, CUSTOM_FIELDS),
-            Some(&FieldValue::List(vec![custom_field("test", "test23")]))
+            Some(&FieldValue::List(vec![
+                custom_field("empty", ""),
+                custom_field("test", "test23"),
+            ]))
         );
 
         let values = &views.0[SETTINGS_VIEW].values;
@@ -642,21 +678,58 @@ mod tests {
 
     #[test]
     fn unparsable_settings_go_to_custom_fields() {
+        // an upload of another project isn't one of this project's files
+        let foreign_upload = format!(
+            "/api/projects/{}/uploads/{}",
+            Uuid::new_v4(),
+            Uuid::new_v4()
+        );
         let settings = ProjectSettingsV5 {
             csl_language_code: Some("not a language!".to_string()),
             cover_image_path: Some("cover.png".to_string()),
+            backcover_image_path: Some(foreign_upload.clone()),
             ..project_settings()
         };
-        let views = project_views(Uuid::new_v4(), &Default::default(), &settings, &[]);
-        assert_eq!(get(&views.0[SETTINGS_VIEW].values, CSL_LANGUAGE), None);
-        assert_eq!(get(&views.0[SETTINGS_VIEW].values, COVER_IMAGE), None);
+        let metadata = ProjectMetadataV5 {
+            custom_fields: HashMap::from([
+                ("cover_image_path".to_string(), json!("own value")),
+                ("cover_image_path_2".to_string(), json!("own value 2")),
+            ]),
+            ..Default::default()
+        };
+        let views = project_views(Uuid::new_v4(), &metadata, &settings, &[]);
+        let values = &views.0[SETTINGS_VIEW].values;
+        assert_eq!(get(values, CSL_LANGUAGE), None);
+        assert_eq!(get(values, COVER_IMAGE), None);
+        assert_eq!(get(values, BACKCOVER_IMAGE), None);
         assert_eq!(
             get(&views.0[METADATA_VIEW].values, CUSTOM_FIELDS),
             Some(&FieldValue::List(vec![
-                custom_field(COVER_IMAGE, "cover.png"),
-                custom_field(CSL_LANGUAGE, "not a language!"),
+                custom_field("backcover_image_path", &foreign_upload),
+                custom_field("cover_image_path", "own value"),
+                custom_field("cover_image_path_2", "own value 2"),
+                custom_field("cover_image_path_3", "cover.png"),
+                custom_field("csl_language_code", "not a language!"),
             ]))
         );
+    }
+
+    #[test]
+    fn upload_ids() {
+        let project = Uuid::new_v4();
+        let id = Uuid::new_v4();
+        assert_eq!(upload_id(project, &id.to_string()), Some(id));
+        assert_eq!(
+            upload_id(project, &format!("/api/projects/{project}/uploads/{id}")),
+            Some(id)
+        );
+        for path in [
+            format!("/api/projects/{}/uploads/{id}", Uuid::new_v4()),
+            format!("https://cdn.example.org/img/{id}"),
+            format!("{id}/x"),
+        ] {
+            assert_eq!(upload_id(project, &path), None, "{path}");
+        }
     }
 
     #[test]
@@ -665,9 +738,12 @@ mod tests {
         child.visible_in_toc = false;
         child.css_classes = vec!["wide".to_string()];
         child.metadata.lang = Language::from_tag("en-US");
+        child.metadata.last_changed = NaiveDate::from_ymd_opt(2026, 3, 4)
+            .unwrap()
+            .and_hms_opt(5, 6, 7);
         let tree = vec![
             old_section("First", vec![child.clone()]),
-            old_section("Second", vec![]),
+            old_section("", vec![]),
         ];
         let views = project_views(
             Uuid::new_v4(),
@@ -680,7 +756,11 @@ mod tests {
         assert_eq!(sections.len(), 2);
         assert_eq!(sections[0].id, tree[0].id.unwrap());
         assert_eq!(sections[0].view, SECTION_VIEW);
-        assert_eq!(get(&sections[1].values, TITLE), Some(&text("Second")));
+        assert_eq!(
+            get(&sections[1].values, TITLE),
+            None,
+            "an empty title is no value, the title isn't required"
+        );
         assert_eq!(
             get(&sections[0].values, CONTENT),
             Some(&FieldValue::Yrs(tree[0].id.unwrap()))
@@ -696,6 +776,10 @@ mod tests {
         assert_eq!(
             get(&converted.values, CSS_CLASSES),
             Some(&FieldValue::List(vec![row([(CSS_CLASS, text("wide"))])]))
+        );
+        assert_eq!(
+            get(&converted.values, LAST_CHANGED),
+            Some(&FieldValue::DateTime(child.metadata.last_changed.unwrap()))
         );
         assert_eq!(
             get(&converted.values, LANGUAGE),
@@ -877,20 +961,16 @@ mod tests {
         let team = users::ensure_default_team(&pool).await.unwrap();
         let template = templates::insert(&pool, team, "New", "").await.unwrap();
         assert!(
-            templates::get_layout(&pool, template)
-                .await
-                .unwrap()
-                .is_some()
-        );
-        assert!(
             templates::set_missing_layouts(&pool)
                 .await
                 .unwrap()
                 .is_empty()
         );
-        let data = templates::get_data(&pool, template).await.unwrap();
-        assert_eq!(data.name, "New");
-        assert_eq!(data.layout.root_views, legacy_layout().root_views);
+        let layout = templates::get_layout(&pool, template)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(layout.root_views, legacy_layout().root_views);
         Ok(())
     }
 }

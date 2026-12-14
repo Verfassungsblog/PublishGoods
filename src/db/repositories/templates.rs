@@ -8,7 +8,7 @@
 
 use super::DbError;
 use crate::templates_editor::legacy_template::legacy_layout;
-use crate::templates_editor::template::{TemplateData, TemplateLayout};
+use crate::templates_editor::template::TemplateLayout;
 use sqlx::PgConnection;
 use sqlx::PgPool;
 use sqlx::postgres::PgExecutor;
@@ -237,29 +237,22 @@ pub async fn list_for_project(pool: &PgPool, project_id: Uuid) -> Result<Vec<Tem
 }
 
 /// Creates a new, empty (no export formats) template owned by `team_id`, returning its new id.
+/// Until templates can define their own views, every template gets the legacy layout.
 pub async fn insert(
     pool: &PgPool,
     team_id: Uuid,
     name: &str,
     description: &str,
 ) -> Result<Uuid, DbError> {
-    let mut tx = pool.begin().await?;
-    let id = sqlx::query_scalar!(
-        "INSERT INTO project_templates (name, description, owner_team_id) VALUES ($1, $2, $3) RETURNING id",
-        name,
-        description,
-        team_id
+    Ok(sqlx::query_scalar(
+        "INSERT INTO project_templates (name, description, owner_team_id, layout) VALUES ($1, $2, $3, $4) RETURNING id",
     )
-    .fetch_one(&mut *tx)
-    .await?;
-    // Until templates can define their own views, every template has the legacy layout
-    sqlx::query("UPDATE project_templates SET layout = $2 WHERE id = $1")
-        .bind(id)
-        .bind(Json(legacy_layout()))
-        .execute(&mut *tx)
-        .await?;
-    tx.commit().await?;
-    Ok(id)
+    .bind(name)
+    .bind(description)
+    .bind(team_id)
+    .bind(Json(legacy_layout()))
+    .fetch_one(pool)
+    .await?)
 }
 
 /// Sets the legacy layout on every template that has no layout yet, returning their ids.
@@ -288,17 +281,21 @@ pub async fn get_layout<'e>(
     }
 }
 
-/// Fetches a template as [`TemplateData`]. Templates without a layout yet get the legacy
-/// layout, which is what the migration will give them.
-pub async fn get_data(pool: &PgPool, id: Uuid) -> Result<TemplateData, DbError> {
-    let template = get(pool, id).await?;
-    let layout = get_layout(pool, id).await?.unwrap_or_else(legacy_layout);
-    Ok(TemplateData {
-        name: template.name,
-        description: template.description,
-        export_formats: template.export_formats,
-        layout,
-    })
+/// Replaces the layout of a template.
+pub async fn set_layout<'e>(
+    exec: impl PgExecutor<'e>,
+    id: Uuid,
+    layout: &TemplateLayout,
+) -> Result<(), DbError> {
+    let result = sqlx::query("UPDATE project_templates SET layout = $2 WHERE id = $1")
+        .bind(id)
+        .bind(Json(layout))
+        .execute(exec)
+        .await?;
+    if result.rows_affected() == 0 {
+        return Err(DbError::NotFound("template"));
+    }
+    Ok(())
 }
 
 /// Fully replaces a template's name/description and its entire set of export formats
