@@ -154,6 +154,9 @@ pub enum ImportError {
     ProjectNotFound,
     /// A database error occurred while persisting imported content
     DatabaseError(String),
+    /// The layout of the project has no section that may contain imported content (a view with
+    /// the `Content` role)
+    NoImportTarget,
     /// The import took longer than the configured `import_timeout`
     Timeout,
 }
@@ -170,6 +173,23 @@ impl From<crate::db::repositories::DbError> for ImportError {
     }
 }
 
+/// Where imported sections are stored: below `parent_section_id` in the project, or below the
+/// default target of its layout (see [`crate::import::v2::import_target`])
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ImportDestination {
+    pub project_id: uuid::Uuid,
+    pub parent_section_id: Option<uuid::Uuid>,
+}
+
+impl From<uuid::Uuid> for ImportDestination {
+    fn from(project_id: uuid::Uuid) -> Self {
+        ImportDestination {
+            project_id,
+            parent_section_id: None,
+        }
+    }
+}
+
 /// Represents a import job with settings and an ['ImportJobData'] variant.
 #[derive(Debug)]
 pub struct ImportJob {
@@ -177,6 +197,8 @@ pub struct ImportJob {
     pub id: uuid::Uuid,
     /// ID of the project to import into
     pub project_id: uuid::Uuid,
+    /// Section to add the imported sections to, the default target of the layout if `None`
+    pub parent_section_id: Option<uuid::Uuid>,
     /// Whether we should convert all footnotes to endnotes
     pub convert_footnotes_to_endnotes: bool,
     /// Whether we should shift all headings up 1 level (h2 becomes h1)
@@ -434,7 +456,10 @@ impl ImportProcessor {
             if let Err(e) = self
                 .import_by_url(
                     link,
-                    job.project_id,
+                    ImportDestination {
+                        project_id: job.project_id,
+                        parent_section_id: job.parent_section_id,
+                    },
                     job.convert_footnotes_to_endnotes,
                     job.shift_headings_up,
                     job.convert_links,
@@ -487,7 +512,10 @@ impl ImportProcessor {
                 .convert_file(
                     file,
                     content_type,
-                    job.project_id,
+                    ImportDestination {
+                        project_id: job.project_id,
+                        parent_section_id: job.parent_section_id,
+                    },
                     job.convert_footnotes_to_endnotes,
                     job.shift_headings_up,
                     job.convert_links,
@@ -600,7 +628,14 @@ impl ImportProcessor {
                 let imported = self
                     .build_wp_post_with_authors(post, &api, &media, options)
                     .await?;
-                self.persist_imported(job.project_id, imported).await
+                self.persist_imported(
+                    ImportDestination {
+                        project_id: job.project_id,
+                        parent_section_id: job.parent_section_id,
+                    },
+                    imported,
+                )
+                .await
             }
             .await;
             if let Err(e) = result {
@@ -662,12 +697,14 @@ impl ImportProcessor {
     pub async fn import_by_url(
         &self,
         url: &str,
-        project_id: uuid::Uuid,
+        destination: impl Into<ImportDestination>,
         endnotes: bool,
         shift_headings_up: bool,
         convert_links: bool,
         import_author_names: bool,
     ) -> Result<(), ImportError> {
+        let destination: ImportDestination = destination.into();
+        let project_id = destination.project_id;
         let media = MediaStore::for_project(&self.settings, project_id);
         let imported = self
             .fetch_by_url(
@@ -683,7 +720,7 @@ impl ImportProcessor {
             )
             .await?;
         for section in imported {
-            self.persist_imported(project_id, section).await?;
+            self.persist_imported(destination, section).await?;
         }
         Ok(())
     }
@@ -838,22 +875,67 @@ impl ImportProcessor {
         .await
     }
 
-    /// Persists an [`ImportedSection`] (and the bibliography entries it cites) into a project.
+    /// Persists an [`ImportedSection`] (and the bibliography entries it cites) into a project:
+    /// its values are stored in the fields with the matching roles of the target view (see
+    /// [`crate::import::v2`]), what the layout has no field for is dropped and logged.
     async fn persist_imported(
         &self,
-        project_id: uuid::Uuid,
+        destination: ImportDestination,
         imported: ImportedSection,
     ) -> Result<(), ImportError> {
+        use crate::db::repositories::project_sections;
+        let project_id = destination.project_id;
+        let layout = project_sections::layout_for(&self.pool, project_id).await?;
+        let tree = project_sections::reconcile(&self.pool, project_id, &layout).await?;
+        let parent = match destination.parent_section_id {
+            Some(parent_id) => {
+                Some(project_sections::get(&self.pool, project_id, parent_id).await?)
+            }
+            None => None,
+        };
+        let target = crate::import::v2::import_target(
+            &layout,
+            &tree,
+            parent
+                .as_ref()
+                .map(|parent| (parent.id, parent.view.as_str())),
+        )?;
+        let converted = crate::import::v2::import_into(&layout, &target.view, &imported.section);
+        if !converted.dropped.is_empty() {
+            info!(
+                "Import into project {project_id}: the layout has no field for {} of `{}`, dropped.",
+                converted.dropped.join(", "),
+                imported.section.metadata.title
+            );
+        }
+
         self.persist_bib_entries(project_id, imported.bib_entries)
             .await;
-        crate::db::repositories::sections::insert_at_end(
-            &self.pool,
-            &self.settings,
+        // the documents are written before their section exists, a failed insert leaves unused
+        // files behind instead of sections without content
+        for (doc, state) in &converted.docs {
+            if !state.is_empty() {
+                crate::db::section_content::write(&self.settings, *doc, state)
+                    .await
+                    .map_err(crate::db::repositories::DbError::from)?;
+            }
+        }
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(crate::db::repositories::DbError::from)?;
+        project_sections::add_child(
+            &mut tx,
             project_id,
+            target.parent_id,
             None,
-            &imported.section,
+            &converted.section,
         )
         .await?;
+        tx.commit()
+            .await
+            .map_err(crate::db::repositories::DbError::from)?;
         Ok(())
     }
 
@@ -1106,12 +1188,14 @@ impl ImportProcessor {
     async fn import_wp_post(
         &self,
         post: Post,
-        project_id: uuid::Uuid,
+        destination: impl Into<ImportDestination>,
         endnotes: bool,
         shift_headings_up: bool,
         convert_links: bool,
         imported_authors: Vec<PersonUuidOrString>,
     ) -> Result<(), ImportError> {
+        let destination: ImportDestination = destination.into();
+        let project_id = destination.project_id;
         let media = MediaStore::for_project(&self.settings, project_id);
         let imported = self
             .build_wp_post(
@@ -1124,7 +1208,7 @@ impl ImportProcessor {
                 vec![],
             )
             .await?;
-        self.persist_imported(project_id, imported).await
+        self.persist_imported(destination, imported).await
     }
 
     /// Converts a WordPress post into a section in memory, without persisting it.
@@ -1272,11 +1356,12 @@ impl ImportProcessor {
         &self,
         file_path: &str,
         content_type: &ContentType,
-        project_id: uuid::Uuid,
+        destination: impl Into<ImportDestination>,
         endnotes: bool,
         shift_headings_up: bool,
         convert_links: bool,
     ) -> Result<(), ImportError> {
+        let destination: ImportDestination = destination.into();
         let mut file = match tokio::fs::File::open(file_path).await {
             Ok(file) => file,
             Err(e) => {
@@ -1327,7 +1412,7 @@ impl ImportProcessor {
 
         self.import_html_from_pandoc(
             file_content,
-            project_id,
+            destination,
             endnotes,
             shift_headings_up,
             convert_links,
@@ -1384,11 +1469,13 @@ impl ImportProcessor {
         &self,
         section: Section,
         input: String,
-        project_id: uuid::Uuid,
+        destination: impl Into<ImportDestination>,
         endnotes: bool,
         shift_headings: bool,
         convert_links: bool,
     ) -> Result<(), ImportError> {
+        let destination: ImportDestination = destination.into();
+        let project_id = destination.project_id;
         let media = MediaStore::for_project(&self.settings, project_id);
         let imported = self
             .build_section_from_html(
@@ -1402,7 +1489,7 @@ impl ImportProcessor {
             )
             .await?;
         debug!("Saving imported section");
-        self.persist_imported(project_id, imported).await
+        self.persist_imported(destination, imported).await
     }
 
     /// Sanitizes HTML into editor content blocks of `section` and returns it together with the
@@ -1492,11 +1579,13 @@ impl ImportProcessor {
     async fn import_html_from_pandoc(
         &self,
         input: String,
-        project_id: uuid::Uuid,
+        destination: impl Into<ImportDestination>,
         endnotes: bool,
         shift_headings: bool,
         convert_links: bool,
     ) -> Result<(), ImportError> {
+        let destination: ImportDestination = destination.into();
+        let project_id = destination.project_id;
         // Reject full HTML documents; pandoc is expected to emit a fragment.
         if looks_like_document(&input) {
             return Err(ImportError::HtmlConversionFailed);
@@ -1535,7 +1624,7 @@ impl ImportProcessor {
                 convert_links,
             )
             .await?;
-        self.persist_imported(project_id, imported).await
+        self.persist_imported(destination, imported).await
     }
 
     /// Downloads all referenced external media into the project's uploads directory.
@@ -2988,7 +3077,7 @@ fn html_to_plain_text(html: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::repositories::{sections as sections_repo, users};
+    use crate::db::repositories::users;
     use crate::settings::{ExportServer, Settings};
     use crate::storage::project_storage::current::Bibliography;
     use crate::storage::project_storage::sections::content::current::decode_yjs_content;
@@ -3034,17 +3123,25 @@ mod tests {
         .unwrap()
     }
 
-    /// Fetches the (single) section written for `project_id` and returns its decoded content.
+    /// Fetches the (single) section imported into `project_id` (a child of the `contents` root
+    /// section of the legacy layout) and returns the decoded content of its document.
     async fn imported_blocks(
         pool: &PgPool,
         settings: &Settings,
         project_id: Uuid,
     ) -> Vec<NewContentBlock> {
-        let tree = sections_repo::get_tree_for_project_with_content(pool, settings, project_id)
+        use crate::templates_editor::legacy_template::{CONTENT, CONTENTS_VIEW};
+        use crate::templates_editor::template::FieldValue;
+        let tree = crate::db::repositories::project_sections::get_tree(pool, project_id)
             .await
             .unwrap();
-        assert_eq!(tree.len(), 1);
-        decode_yjs_content(&tree[0].content).unwrap()
+        let children = &tree.0[CONTENTS_VIEW].children;
+        assert_eq!(children.len(), 1);
+        let FieldValue::Yrs(doc) = children[0].values.0[CONTENT] else {
+            panic!("content document expected")
+        };
+        let state = crate::db::section_content::read(settings, doc).await.unwrap();
+        decode_yjs_content(&state).unwrap()
     }
 
     fn empty_section() -> Section {
@@ -3214,6 +3311,7 @@ mod tests {
         ImportJob {
             id: Uuid::new_v4(),
             project_id,
+            parent_section_id: None,
             convert_footnotes_to_endnotes: false,
             shift_headings_up: false,
             convert_links: false,
@@ -3382,7 +3480,7 @@ mod tests {
         assert!(!imported.section.content.is_empty());
         let decoded = decode_yjs_content(&imported.section.content).unwrap();
         assert_eq!(first_paragraph_text(&decoded), "Hello");
-        let sections = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM sections")
+        let sections = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM project_sections")
             .fetch_one(&pool)
             .await?;
         assert_eq!(sections, 0);

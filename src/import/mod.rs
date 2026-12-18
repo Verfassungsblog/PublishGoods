@@ -3,6 +3,7 @@ pub mod api;
 pub mod language_detection;
 pub mod link_converter;
 pub mod processing;
+pub mod v2;
 pub mod wordpress;
 
 /// Returns a process-wide shared HTTP client for requests made while importing (media
