@@ -1,6 +1,6 @@
 use crate::db::repositories::persons;
 use crate::storage::project_storage::ProjectData;
-use crate::storage::project_storage::current::PersonUuidOrString;
+use crate::storage::project_storage::current::{Bibliography, PersonUuidOrString};
 use crate::storage::project_storage::sections::Section;
 use crate::storage::project_storage::sections::content::current::{
     BlockData, NewContentBlock, decode_yjs_content,
@@ -237,14 +237,31 @@ pub async fn prepare_project(
 /// # Panics
 /// - Panics if no CSL style is available in `csl_data`.
 pub fn render_citations(project: &ProjectData, csl_data: Arc<CslData>) -> HashMap<String, String> {
+    let settings = project.settings.as_ref();
+    render_citations_with(
+        &project.bibliography,
+        settings.and_then(|s| s.csl_style.as_deref()),
+        settings.and_then(|s| s.csl_language_code.as_deref()),
+        &csl_data,
+    )
+}
+
+/// Like [`render_citations`], for a bibliography with the CSL style `style` (the first available
+/// style if `None` or unknown) and the locale `locale` (`en-us` if `None`).
+pub fn render_citations_with(
+    bibliography: &Bibliography,
+    style: Option<&str>,
+    locale: Option<&str>,
+    csl_data: &CslData,
+) -> HashMap<String, String> {
     //TODO: remove unused citation entrys to avoid bibliography entries with no citations
     let mut driver: BibliographyDriver<hayagriva::Entry> = BibliographyDriver::new();
     let mut res = HashMap::new();
 
     let mut keys = Vec::new();
     let mut library = hayagriva::Library::new();
-    for (key, _) in project.bibliography.entries.iter() {
-        if let Some(entry) = project.bibliography.get_entry_as_hayagriva(key) {
+    for (key, _) in bibliography.entries.iter() {
+        if let Some(entry) = bibliography.get_entry_as_hayagriva(key) {
             library.push(&entry);
             keys.push(key.to_string());
         }
@@ -255,39 +272,25 @@ pub fn render_citations(project: &ProjectData, csl_data: Arc<CslData>) -> HashMa
         items.push(CitationItem::with_entry(entry));
     }
 
-    let style = match &project.settings {
-        None => {
-            csl_data
-                .styles
-                .iter()
-                .next()
-                .expect("No CSL styles found")
-                .1
-        }
-        Some(settings) => match &settings.csl_style {
+    let first_style = || {
+        csl_data
+            .styles
+            .iter()
+            .next()
+            .expect("No CSL styles found")
+            .1
+    };
+    let style = match style {
+        None => first_style(),
+        Some(style) => match csl_data.styles.get(style) {
             None => {
-                csl_data
-                    .styles
-                    .iter()
-                    .next()
-                    .expect("No CSL styles found")
-                    .1
+                eprintln!(
+                    "Couldn't find CSL style with id {}, using first csl style",
+                    style
+                );
+                first_style()
             }
-            Some(style) => match csl_data.styles.get(style) {
-                None => {
-                    eprintln!(
-                        "Couldn't find CSL style with id {}, using first csl style",
-                        style
-                    );
-                    csl_data
-                        .styles
-                        .iter()
-                        .next()
-                        .expect("No CSL styles found")
-                        .1
-                }
-                Some(style) => style,
-            },
+            Some(style) => style,
         },
     };
 
@@ -299,13 +302,7 @@ pub fn render_citations(project: &ProjectData, csl_data: Arc<CslData>) -> HashMa
         ));
     }
 
-    let csl_locale = match &project.settings {
-        Some(settings) => match &settings.csl_language_code {
-            Some(str) => LocaleCode(str.clone()),
-            None => LocaleCode("en-us".to_string()),
-        },
-        None => LocaleCode("en-us".to_string()),
-    };
+    let csl_locale = LocaleCode(locale.unwrap_or("en-us").to_string());
 
     let result = driver.finish(BibliographyRequest {
         style,
@@ -509,7 +506,7 @@ pub async fn render_section(
 /// An `Option<Standard>` instance containing the hyphenation dictionary if available,
 /// or `None` if the language has no hyphenation support.
 ///
-fn get_hyphenation_dict(language: &Language) -> Option<Standard> {
+pub(crate) fn get_hyphenation_dict(language: &Language) -> Option<Standard> {
     let lang = match language {
         Language::AfZa => Some(hyphenation::Language::Afrikaans),
         Language::SqAl => Some(hyphenation::Language::Albanian),
@@ -1364,7 +1361,7 @@ fn escape_html(text: &str) -> String {
 /// - `&quot;` to `"`
 ///
 /// Returns a new `String` with the replacements applied.
-fn unescape_html(text: &str) -> String {
+pub(crate) fn unescape_html(text: &str) -> String {
     text.replace("&amp;", "&")
         .replace("&lt;", "<")
         .replace("&gt;", ">")

@@ -16,6 +16,7 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 mod inner {
+    use crate::export::prepare_v2::{DocSource, ExportProject};
     use crate::export::rendering_manager::{RenderingJob, RenderingManager};
     use crate::import::processing::{
         ContentImportOptions, ImportError, ImportProcessor, ImportedSection, MediaStore,
@@ -521,16 +522,15 @@ mod inner {
                 Arc::clone(&self.rendering_manager),
                 RenderingJob {
                     request_id: render_request_id,
-                    project_data: build_project_data(
-                        imported,
-                        rendering,
-                        job.project_metadata.clone(),
-                    ),
                     uploads_dir: media.dir.clone(),
                     sections: None,
                     export_formats: rendering.export_formats.clone(),
                     result_dir: Some(result_dir.clone()),
                     persons,
+                    ..export_job(
+                        job_id,
+                        build_project_data(imported, rendering, job.project_metadata.clone()),
+                    )
                 },
             )
             .await;
@@ -719,6 +719,55 @@ mod inner {
             bibliography: Bibliography {
                 entries: bibliography,
             },
+        }
+    }
+
+    /// The rendering job of an in-memory project: its data converted to the legacy layout, the
+    /// contents of its sections kept in memory.
+    // TODO(v2 import): import straight into the layout of the selected template
+    fn export_job(job_id: Uuid, project_data: ProjectData) -> RenderingJob {
+        let metadata = project_data.metadata.clone().unwrap_or_default();
+        let settings = project_data.settings.clone().unwrap_or_default();
+        let views = crate::db::template_v2_migration::project_views(
+            job_id,
+            &metadata,
+            &settings,
+            &project_data.sections,
+        );
+        let mut docs = HashMap::new();
+        collect_contents(&project_data.sections, &mut docs);
+        RenderingJob {
+            request_id: job_id,
+            project: ExportProject {
+                info: vb_exchange::projects::PreparedProjectInfo {
+                    id: job_id,
+                    title: project_data.name,
+                    description: project_data.description,
+                    template_id: project_data.template_id,
+                },
+                layout: crate::templates_editor::legacy_template::legacy_layout(),
+                views,
+                bibliography: project_data.bibliography,
+            },
+            docs: DocSource::Memory(docs),
+            uploads_dir: PathBuf::new(),
+            sections: None,
+            export_formats: vec![],
+            result_dir: None,
+            persons: HashMap::new(),
+        }
+    }
+
+    /// The contents of the sections by section id, which is the id of their documents
+    fn collect_contents(
+        sections: &[crate::storage::project_storage::sections::Section],
+        docs: &mut HashMap<Uuid, Vec<u8>>,
+    ) {
+        for section in sections {
+            if let Some(id) = section.id {
+                docs.insert(id, section.content.clone());
+            }
+            collect_contents(&section.sub_sections, docs);
         }
     }
 
