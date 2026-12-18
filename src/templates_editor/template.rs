@@ -104,6 +104,10 @@ pub enum FieldRole {
     /// `GndTag` with `multiple` and `allow_non_gnd`, or `Select` with `multiple` and `allow_other`
     /// (imported tags are stored as [`ChoiceValue::Other`])
     WpTags,
+    /// `LanguageSelect` without `multiple`, the language of the citations in exports
+    CitationLanguage,
+    /// `Checkbox`, whether exports add soft hyphens
+    SoftHyphens,
 }
 
 impl FieldRole {
@@ -133,6 +137,10 @@ impl FieldRole {
                     ..
                 }
             ),
+            FieldRole::CitationLanguage => {
+                matches!(field_type, FieldType::LanguageSelect { multiple: false })
+            }
+            FieldRole::SoftHyphens => matches!(field_type, FieldType::Checkbox),
         }
     }
 }
@@ -364,7 +372,21 @@ pub enum TemplateError {
         view: String,
         field: String,
     },
+    /// The name of a field on the top level of a view is one of [`RESERVED_FIELD_NAMES`]
+    ReservedFieldName {
+        view: String,
+        field: String,
+    },
+    /// A `BlockEditor` can't be used inside a `List`, its document is created with the section
+    BlockEditorInList {
+        view: String,
+        field: String,
+    },
 }
+
+/// Keys the export context and the editor API put next to the values of a section, so the fields
+/// on the top level of a view can't use them as names
+pub const RESERVED_FIELD_NAMES: [&str; 5] = ["id", "view", "sub", "children", "orphaned"];
 
 impl fmt::Display for TemplateError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -453,6 +475,15 @@ impl fmt::Display for TemplateError {
                 f,
                 "field `{field}` in view `{view}` can't have a role inside a list"
             ),
+            TemplateError::ReservedFieldName { view, field } => write!(
+                f,
+                "field name `{field}` in view `{view}` is reserved ({})",
+                RESERVED_FIELD_NAMES.join(", ")
+            ),
+            TemplateError::BlockEditorInList { view, field } => write!(
+                f,
+                "block editor `{field}` in view `{view}` can't be used inside a list"
+            ),
         }
     }
 }
@@ -502,6 +533,14 @@ impl TemplateData {
             }
             if sub_views_contain(&views, view, &view.name, &mut HashSet::new()) {
                 errors.push(TemplateError::SubViewCycle(view.name.clone()));
+            }
+            for field in &view.fields {
+                if RESERVED_FIELD_NAMES.contains(&field.name.as_str()) {
+                    errors.push(TemplateError::ReservedFieldName {
+                        view: view.name.clone(),
+                        field: field.name.clone(),
+                    });
+                }
             }
             let mut view_roles = Vec::new();
             validate_fields(&view.name, &view.fields, Some(&mut view_roles), &mut errors);
@@ -632,6 +671,13 @@ fn validate_fields(
                 Some(roles) => roles.push((role, field.name.clone())),
                 None => errors.push(err(|view, field| TemplateError::RoleInList { view, field })),
             }
+        }
+
+        if roles.is_none() && matches!(field.field_type, FieldType::BlockEditor) {
+            errors.push(err(|view, field| TemplateError::BlockEditorInList {
+                view,
+                field,
+            }));
         }
 
         if field.required && matches!(field.field_type, FieldType::Label) {
@@ -972,6 +1018,11 @@ mod tests {
                 {"name": "select", "type": "select", "options": [{"name": "a"}, {"name": "a"}, {"name": "b"}]},
                 {"name": "group", "type": "field_group", "fields": []},
                 {"name": "list", "type": "list", "fields": []},
+                {"name": "children", "type": "text"},
+                {"name": "rows", "type": "list", "fields": [
+                    {"name": "id", "type": "text"},
+                    {"name": "editor", "type": "block_editor"},
+                ]},
             ],
         }, {
             "name": "meta",
@@ -1018,6 +1069,14 @@ mod tests {
                 view: view(),
                 field: field("list"),
             },
+            TemplateError::ReservedFieldName {
+                view: view(),
+                field: field("children"),
+            },
+            TemplateError::BlockEditorInList {
+                view: view(),
+                field: field("editor"),
+            },
             TemplateError::DuplicateRole {
                 view: "meta".to_string(),
                 field: field("title"),
@@ -1028,7 +1087,7 @@ mod tests {
                 "missing {expected:?} in {errors:?}"
             );
         }
-        assert_eq!(errors.len(), 9, "{errors:?}");
+        assert_eq!(errors.len(), 11, "{errors:?}");
     }
 
     #[test]

@@ -5,6 +5,7 @@ pub mod remote;
 pub mod remote_api;
 pub mod template;
 pub mod user_interface;
+pub mod values;
 
 /// HTTP-level coverage of template ownership: templates are only visible, editable and usable
 /// within the team that owns them.

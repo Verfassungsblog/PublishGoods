@@ -271,14 +271,20 @@ pub fn legacy_layout() -> TemplateLayout {
         vec![
             field(TOC_ENABLED, "Table of contents", FieldType::Checkbox),
             field(CSL_STYLE, "Citation style", FieldType::CslStyle),
-            field(
-                CSL_LANGUAGE,
-                "Citation language",
-                FieldType::LanguageSelect { multiple: false },
+            with_role(
+                field(
+                    CSL_LANGUAGE,
+                    "Citation language",
+                    FieldType::LanguageSelect { multiple: false },
+                ),
+                FieldRole::CitationLanguage,
             ),
             upload(COVER_IMAGE, "Cover image"),
             upload(BACKCOVER_IMAGE, "Back cover image"),
-            field(ADD_SOFT_HYPHENS, "Add soft hyphens", FieldType::Checkbox),
+            with_role(
+                field(ADD_SOFT_HYPHENS, "Add soft hyphens", FieldType::Checkbox),
+                FieldRole::SoftHyphens,
+            ),
         ],
         &[],
     );
