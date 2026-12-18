@@ -4,6 +4,7 @@ import * as Tools from "./tools";
 
 import {basicSetup, EditorView} from "codemirror"
 import {html} from "@codemirror/lang-html"
+import {javascript} from "@codemirror/lang-javascript"
 
 let typing_timer: any | null = null;
 let template_api = TemplateAPI();
@@ -70,6 +71,7 @@ async function load_template(): Promise<boolean> {
     document.getElementById("template_editor_sidebar_new_export_format_btn").addEventListener("click", add_export_format_handler);
     document.getElementById("template_editor_global_assets_btn").addEventListener("click", show_global_assets);
     document.getElementById("template_editor_git_btn").addEventListener("click", () => show_git());
+    document.getElementById("template_editor_layout_btn").addEventListener("click", () => show_layout());
     let export_format_entries = Array.from(document.getElementsByClassName("template_editor_sidebar_export_format"));
     for (let entry of export_format_entries) {
         entry.addEventListener("click", export_format_list_click_lstn)
@@ -856,6 +858,67 @@ async function save_export_steps() {
         }
     }
 
+}
+
+/** Shows the layout of the template as JSON, validated by the server on save */
+async function show_layout() {
+    main_panel_generation++;
+    current_export_format = null;
+    clear_git_hash();
+    const main = document.getElementById("template_editor_main_panel");
+    let layout: any;
+    try {
+        const response = await fetch(`/api/templates/${template_data.id}/layout`);
+        layout = (await response.json()).data;
+    } catch (e) {
+        console.error(e);
+        Tools.show_alert("Couldn't load the layout.", "danger");
+        return;
+    }
+    // @ts-ignore
+    main.innerHTML = Handlebars.templates.template_editor_layout({});
+    const save_btn = document.getElementById("template_editor_layout_save_btn") as HTMLButtonElement;
+    const errors = document.getElementById("template_editor_layout_errors") as HTMLElement;
+    const layout_editor = new EditorView({
+        doc: JSON.stringify(layout, null, 2),
+        extensions: [basicSetup, javascript(), EditorView.updateListener.of(function (e) {
+            if (e.docChanged) save_btn.removeAttribute("disabled");
+        })],
+        parent: document.getElementById("template_editor_layout_editor"),
+    });
+    save_btn.addEventListener("click", async () => {
+        save_btn.disabled = true;
+        errors.classList.add("hide");
+        const response = await fetch(`/api/templates/${template_data.id}/layout`, {
+            method: "PUT",
+            headers: {"Content-Type": "application/json"},
+            body: layout_editor.state.doc.toString(),
+        });
+        if (response.ok) {
+            Tools.show_alert("Layout saved.", "success");
+            return;
+        }
+        save_btn.disabled = false;
+        let body: any = null;
+        try {
+            body = await response.json();
+        } catch (e) {
+            // no JSON body
+        }
+        const messages: string[] = response.status === 422 && body?.errors
+            ? body.errors
+            : [body?.error_description || `Couldn't save the layout (${response.status}).`];
+        errors.innerHTML = "";
+        const list = document.createElement("ul");
+        list.className = "mb-0";
+        for (const message of messages) {
+            const item = document.createElement("li");
+            item.textContent = message;
+            list.append(item);
+        }
+        errors.append(list);
+        errors.classList.remove("hide");
+    });
 }
 
 function show_metadata() {

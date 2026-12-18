@@ -80,6 +80,8 @@ mod integration_tests {
                     super::api::get_template,
                     super::api::update_template,
                     super::api::update_template_metadata,
+                    super::api::get_layout,
+                    super::api::put_layout,
                     super::api::get_assets,
                     super::api::get_assets_for_export_format,
                     super::api::get_asset_file,
@@ -522,6 +524,57 @@ mod integration_tests {
         let entry = tree.get_path(std::path::Path::new(path)).ok()?;
         let blob = repo.find_blob(entry.id()).unwrap();
         Some(String::from_utf8(blob.content().to_vec()).unwrap())
+    }
+
+    #[sqlx::test]
+    async fn layouts_are_validated_and_committed(pool: PgPool) -> sqlx::Result<()> {
+        let w = world(pool).await;
+        let uri = format!("/api/templates/{}/layout", w.template);
+        let put = |body: &str| {
+            w.alice
+                .put(uri.clone())
+                .header(ContentType::JSON)
+                .body(body.to_string())
+                .dispatch()
+        };
+
+        // not a layout
+        let response = put(r#"{"root_views": ["a"], "views": [}"#).await;
+        assert_eq!(response.status(), Status::BadRequest);
+        let body = response.into_string().await.unwrap();
+        assert!(body.contains("line 1, column"), "{body}");
+
+        // a layout violating constraints
+        let response = put(r#"{"root_views": ["a", "missing"], "views": [{"name": "a", "fields": [{"name": "id", "type": "text"}]}]}"#).await;
+        assert_eq!(response.status(), Status::UnprocessableEntity);
+        let body: serde_json::Value = response.into_json().await.unwrap();
+        assert_eq!(body["errors"].as_array().unwrap().len(), 2, "{body}");
+
+        let version_before = version(&w, w.template).await;
+        let layout = r#"{"root_views": ["article"], "views": [{"name": "article", "fields": [{"name": "headline", "type": "text", "role": "title"}]}]}"#;
+        assert_eq!(put(layout).await.status(), Status::Ok);
+        let stored: serde_json::Value = w
+            .alice
+            .get(uri.clone())
+            .dispatch()
+            .await
+            .into_json()
+            .await
+            .unwrap();
+        assert_eq!(stored["data"]["root_views"], serde_json::json!(["article"]));
+        assert_ne!(version(&w, w.template).await, version_before);
+        assert_eq!(commit_messages(&w, w.template)[0], "Update layout");
+
+        // templates of other teams are refused
+        let response = w
+            .alice
+            .put(format!("/api/templates/{}/layout", w.foreign_template))
+            .header(ContentType::JSON)
+            .body(layout)
+            .dispatch()
+            .await;
+        assert_eq!(response.status(), Status::NotFound);
+        Ok(())
     }
 
     #[sqlx::test]

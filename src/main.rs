@@ -267,6 +267,8 @@ fn app_routes() -> Vec<rocket::Route> {
         templates_editor::api::get_template,
         templates_editor::api::update_template,
         templates_editor::api::update_template_metadata,
+        templates_editor::api::get_layout,
+        templates_editor::api::put_layout,
         templates_editor::api::get_assets,
         templates_editor::api::create_folder_asset,
         templates_editor::api::create_file_asset,

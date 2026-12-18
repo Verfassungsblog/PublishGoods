@@ -885,3 +885,10 @@ select{
 #template_description{
     white-space: pre-wrap;
 }
+
+/* Layout tab of the template editor */
+.template_editor_layout_editor{
+    border: 1px solid #ddd;
+    max-height: 70vh;
+    overflow: auto;
+}

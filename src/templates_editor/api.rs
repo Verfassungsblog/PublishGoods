@@ -3,6 +3,8 @@ use crate::permissions::AuthorizedTemplate;
 use crate::settings::Settings;
 use crate::storage::ProjectTemplateV2;
 use crate::templates_editor::git;
+use crate::templates_editor::legacy_template::legacy_layout;
+use crate::templates_editor::template::{TemplateData, TemplateLayout};
 use crate::utils::api_helpers::{APIResult, ApiError, ApiErrorType};
 use rocket::State;
 use rocket::form::Form;
@@ -500,6 +502,94 @@ async fn delete_and_record(
         }
     }
     result.map_err(Into::into)
+}
+
+/// Error of a layout update: 400 if the body isn't a layout, 422 with the list of violated
+/// constraints if it is one but invalid
+#[derive(Debug)]
+pub enum LayoutError {
+    Api(ApiError),
+    Invalid(Vec<String>),
+}
+
+impl From<ApiError> for LayoutError {
+    fn from(error: ApiError) -> Self {
+        LayoutError::Api(error)
+    }
+}
+
+impl From<crate::db::repositories::DbError> for LayoutError {
+    fn from(error: crate::db::repositories::DbError) -> Self {
+        LayoutError::Api(error.into())
+    }
+}
+
+impl<'r> rocket::response::Responder<'r, 'static> for LayoutError {
+    fn respond_to(self, request: &'r rocket::Request<'_>) -> rocket::response::Result<'static> {
+        match self {
+            LayoutError::Api(error) => error.respond_to(request),
+            LayoutError::Invalid(errors) => {
+                let body = serde_json::json!({ "errors": errors }).to_string();
+                rocket::Response::build()
+                    .status(Status::UnprocessableEntity)
+                    .header(rocket::http::ContentType::JSON)
+                    .sized_body(body.len(), std::io::Cursor::new(body))
+                    .ok()
+            }
+        }
+    }
+}
+
+/// GET /api/templates/<_>/layout
+/// The layout of the template (the views of its projects), the legacy layout if it has none yet
+#[get("/api/templates/<_>/layout")]
+pub async fn get_layout(
+    auth: AuthorizedTemplate,
+    pool: &State<PgPool>,
+) -> APIResult<TemplateLayout> {
+    Ok(templates::get_layout(pool.inner(), auth.id)
+        .await?
+        .unwrap_or_else(legacy_layout)
+        .into())
+}
+
+/// PUT /api/templates/<_>/layout
+/// Replaces the layout with the JSON body. A body that isn't a layout is rejected with 400 (with
+/// line and column), an invalid layout with 422 and the list of errors. Projects pick the change
+/// up when they are opened: missing sections are created, values of removed fields are kept but
+/// hidden.
+#[put("/api/templates/<_>/layout", data = "<body>")]
+pub async fn put_layout(
+    auth: AuthorizedTemplate,
+    body: String,
+    pool: &State<PgPool>,
+    settings: &State<Settings>,
+) -> Result<crate::utils::api_helpers::APIResponse<()>, LayoutError> {
+    let template_id = auth.id;
+    let layout: TemplateLayout = serde_json::from_str(&body).map_err(|e| {
+        ApiError::from(ApiErrorType::BadRequest(format!(
+            "line {}, column {}: {e}",
+            e.line(),
+            e.column()
+        )))
+    })?;
+    let template = templates::get(pool.inner(), template_id).await?;
+    let data = TemplateData {
+        name: template.name,
+        description: template.description,
+        export_formats: template.export_formats,
+        layout,
+    };
+    if let Err(errors) = data.validate() {
+        return Err(LayoutError::Invalid(
+            errors.iter().map(ToString::to_string).collect(),
+        ));
+    }
+
+    let lock = git::lock(template_id).await;
+    templates::set_layout(pool.inner(), template_id, &data.layout).await?;
+    record_change(pool.inner(), settings, template_id, lock, "Update layout").await?;
+    Ok(().into())
 }
 
 #[cfg(test)]
