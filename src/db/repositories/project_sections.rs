@@ -1048,6 +1048,50 @@ mod tests {
         Ok(())
     }
 
+    #[sqlx::test]
+    async fn deleting_a_team_with_linked_persons_works(pool: PgPool) -> sqlx::Result<()> {
+        let team: Uuid =
+            sqlx::query_scalar("INSERT INTO teams (name) VALUES ('Gone') RETURNING id")
+                .fetch_one(&pool)
+                .await?;
+        let project = Uuid::new_v4();
+        projects::insert(&pool, project, "Book", None, None, None, team)
+            .await
+            .unwrap();
+        let layout = legacy_layout();
+        let tree = reconcile(&pool, project, &layout).await.unwrap();
+        let person: Uuid = sqlx::query_scalar(
+            "INSERT INTO persons (last_names, owner_team_id) VALUES ('Team person', $1) RETURNING id",
+        )
+        .bind(team)
+        .fetch_one(&pool)
+        .await?;
+        let mut tx = pool.begin().await?;
+        write_values(
+            &mut tx,
+            project,
+            tree.0[METADATA_VIEW].id,
+            &FieldValues(HashMap::from([(
+                AUTHORS.to_string(),
+                FieldValue::Persons(vec![PersonUuidOrString::PersonUuid(person)]),
+            )])),
+            &[],
+            &layout,
+        )
+        .await
+        .unwrap();
+        tx.commit().await?;
+
+        crate::db::repositories::teams::delete(&pool, team)
+            .await
+            .unwrap();
+        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM project_section_persons")
+            .fetch_one(&pool)
+            .await?;
+        assert_eq!(rows, 0);
+        Ok(())
+    }
+
     #[test]
     fn replaces_missing_persons() {
         let layout = legacy_layout();

@@ -547,9 +547,8 @@ mod tests {
         let cover = Uuid::new_v4();
         let metadata = ProjectMetadataV5 {
             title: "Book".to_string(),
-            authors: Some(vec![PersonUuidOrString::NameString(
-                "Ada Lovelace".to_string(),
-            )]),
+            // inserted first, sorted last
+            authors: Some(vec![PersonUuidOrString::NameString("Zed Zulu".to_string())]),
             ..Default::default()
         };
         let settings = ProjectSettingsV5 {
@@ -625,10 +624,10 @@ mod tests {
         assert_eq!(
             json["aggregated"]["authors"],
             json!([
-                {"NameString": "Ada Lovelace"},
                 {"NameString": "Author of One"},
                 {"NameString": "Author of One.A"},
-                {"NameString": "Author of Two"}
+                {"NameString": "Author of Two"},
+                {"NameString": "Zed Zulu"}
             ])
         );
         assert_eq!(json["warnings"], json!([]));

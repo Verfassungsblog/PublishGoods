@@ -3140,7 +3140,9 @@ mod tests {
         let FieldValue::Yrs(doc) = children[0].values.0[CONTENT] else {
             panic!("content document expected")
         };
-        let state = crate::db::section_content::read(settings, doc).await.unwrap();
+        let state = crate::db::section_content::read(settings, doc)
+            .await
+            .unwrap();
         decode_yjs_content(&state).unwrap()
     }
 
