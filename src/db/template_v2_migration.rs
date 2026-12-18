@@ -8,27 +8,29 @@
 //! [`ProjectViews`] of that layout. Section contents stay where they are: a section keeps its id,
 //! and its `content` field references the existing CRDT file (see `db::section_content`).
 //!
-//! Runs at startup (see `main.rs`) and is idempotent. Until the editors write v2 data
-//! themselves, the old columns are the source of truth, so the views of every project are
-//! rebuilt on each run.
+//! Runs at startup (see `main.rs`) and is idempotent: a project is converted once, when it has
+//! no `project_sections` yet. Since then the old tables are read only.
 
-use crate::db::repositories::{DbError, projects, sections, templates};
+use crate::db::repositories::{DbError, project_sections, projects, sections, templates};
 use crate::settings::Settings;
 use crate::storage::project_storage::current::{PersonUuidOrString, ProjectMetadataV5};
 use crate::storage::project_storage::sections::Section as OldSection;
 use crate::templates_editor::git;
 use crate::templates_editor::legacy_template::*;
 use crate::templates_editor::template::{
-    ChoiceValue, FieldValue, FieldValues, ProjectViews, Section, TemplateData, UploadedFile,
+    ChoiceValue, FieldRole, FieldValue, FieldValues, ProjectViews, Section, TemplateData,
+    TemplateLayout, UploadedFile,
 };
+use crate::templates_editor::values;
 use serde_json::Value as JsonValue;
 use sqlx::PgPool;
 use std::collections::HashMap;
 use uuid::Uuid;
 use vb_exchange::projects::{Identifier, IdentifierType, Keyword, License, ProjectSettingsV5};
 
-/// Gives every template without a layout the legacy layout, and (re)builds the views of every
-/// project from its old data.
+/// Gives every template without a layout the legacy layout, adds the roles introduced later to
+/// stored legacy layouts, and converts the old data of every project that has no v2 sections
+/// yet.
 pub async fn migrate_to_v2(pool: &PgPool, settings: &Settings) -> Result<(), DbError> {
     let template = TemplateData {
         name: String::new(),
@@ -62,34 +64,115 @@ pub async fn migrate_to_v2(pool: &PgPool, settings: &Settings) -> Result<(), DbE
         .await;
     }
 
-    // TODO(v2 cutover): only fill projects without views once the editors write views
-    let mut updated = 0;
-    for project_id in projects::list_ids(pool).await? {
-        match sync_project(pool, project_id).await {
-            Ok(true) => updated += 1,
+    add_legacy_roles(pool, settings).await?;
+
+    let mut migrated = 0;
+    for project_id in projects::list_ids_without_sections(pool).await? {
+        match migrate_project(pool, project_id).await {
+            Ok(true) => migrated += 1,
             Ok(false) => {}
             Err(e) => error!("Couldn't migrate project {project_id} to v2: {e:?}"),
         }
     }
-    if updated > 0 {
-        info!("Updated the v2 views of {updated} projects.");
+    info!("Migrated {migrated} projects to v2 sections.");
+    Ok(())
+}
+
+/// Gives the citation language and soft hyphens fields of stored legacy layouts their roles
+/// (added after the first templates were migrated). Layouts are recognized by their root views and
+/// the role-less fields, layouts edited in a way that makes the roles invalid are left alone.
+async fn add_legacy_roles(pool: &PgPool, settings: &Settings) -> Result<(), DbError> {
+    for template_id in templates::list_ids(pool).await? {
+        let lock = git::lock(template_id).await;
+        let Some(mut layout) = templates::get_layout(pool, template_id).await? else {
+            continue;
+        };
+        if !add_legacy_roles_to(&mut layout) {
+            continue;
+        }
+        templates::set_layout(pool, template_id, &layout).await?;
+        info!("Added the citation language and soft hyphens roles to template {template_id}.");
+        git::commit(
+            pool,
+            settings,
+            template_id,
+            lock,
+            "Add citation language and soft hyphens roles",
+        )
+        .await;
     }
     Ok(())
 }
 
-/// Rebuilds the views of one project, returns whether they changed.
-async fn sync_project(pool: &PgPool, project_id: Uuid) -> Result<bool, DbError> {
-    let views = build_project_views(pool, project_id).await?;
+/// See [`add_legacy_roles`], returns whether the layout changed
+fn add_legacy_roles_to(layout: &mut TemplateLayout) -> bool {
+    if layout.root_views != [METADATA_VIEW, SETTINGS_VIEW, CONTENTS_VIEW] {
+        return false;
+    }
+    let mut patched = layout.clone();
+    let Some(view) = patched.views.iter_mut().find(|v| v.name == SETTINGS_VIEW) else {
+        return false;
+    };
+    let mut changed = false;
+    for (name, role) in [
+        (CSL_LANGUAGE, FieldRole::CitationLanguage),
+        (ADD_SOFT_HYPHENS, FieldRole::SoftHyphens),
+    ] {
+        if let Some(field) = view.fields.iter_mut().find(|f| f.name == name)
+            && field.role.is_none()
+            && role.accepts(&field.field_type)
+        {
+            field.role = Some(role);
+            changed = true;
+        }
+    }
+    let valid = TemplateData {
+        name: String::new(),
+        description: String::new(),
+        export_formats: HashMap::new(),
+        layout: patched.clone(),
+    }
+    .validate()
+    .is_ok();
+    if changed && valid {
+        *layout = patched;
+        true
+    } else {
+        false
+    }
+}
+
+/// Converts the old data of a project into v2 sections, returns `false` if it already has
+/// sections (e.g. migrated by another instance in the meantime).
+async fn migrate_project(pool: &PgPool, project_id: Uuid) -> Result<bool, DbError> {
+    let mut views = build_project_views(pool, project_id).await?;
+
     let mut tx = pool.begin().await?;
     // lock the row, so a concurrent migration (another instance) can't interleave
-    sqlx::query("SELECT 1 FROM projects WHERE id = $1 FOR UPDATE")
-        .bind(project_id)
-        .execute(&mut *tx)
-        .await?;
-    if projects::get_views(&mut *tx, project_id).await?.as_ref() == Some(&views) {
+    project_sections::lock_project(&mut tx, project_id).await?;
+    if project_sections::has_sections(&mut *tx, project_id).await? {
         return Ok(false);
     }
-    projects::set_views(&mut *tx, project_id, &views).await?;
+
+    let ids: Vec<Uuid> = views
+        .0
+        .values()
+        .flat_map(project_sections::tree_person_ids)
+        .collect();
+    let existing = project_sections::existing_persons(&mut *tx, &ids).await?;
+    for section in views.0.values_mut() {
+        for id in project_sections::replace_missing_persons(section, &existing) {
+            error!(
+                "Project {project_id} references the missing person {id}, it is kept as name only."
+            );
+        }
+    }
+
+    let layout = project_sections::layout_for(&mut *tx, project_id).await?;
+    values::reconcile(&layout, &mut views);
+    for (slot, section) in &views.0 {
+        project_sections::insert_tree(&mut tx, project_id, None, Some(slot), 0.0, section).await?;
+    }
     tx.commit().await?;
     Ok(true)
 }
@@ -906,7 +989,7 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
-        let views = projects::get_views(&pool, project).await.unwrap().unwrap();
+        let views = project_sections::get_tree(&pool, project).await.unwrap();
         assert_eq!(
             get(&views.0[METADATA_VIEW].values, TITLE),
             Some(&text("Book"))
@@ -918,34 +1001,35 @@ mod tests {
             Some(&FieldValue::Persons(root.metadata.authors.clone()))
         );
         assert_eq!(chapter.children[0].id, child.id.unwrap());
+        assert_eq!(
+            project_sections::project_of_doc(&pool, child.id.unwrap())
+                .await
+                .unwrap(),
+            Some(project),
+            "the content document keeps the id of the old section"
+        );
         assert!(
-            projects::get_views(&pool, without_template)
+            project_sections::has_sections(&pool, without_template)
                 .await
                 .unwrap()
-                .is_some()
         );
 
-        // a second run changes nothing
-        assert!(!sync_project(&pool, project).await.unwrap());
-        migrate_to_v2(&pool, &settings).await.unwrap();
-        assert_eq!(
-            projects::get_views(&pool, project).await.unwrap().unwrap(),
-            views
+        // a second run migrates nothing and changes nothing
+        assert!(
+            projects::list_ids_without_sections(&pool)
+                .await
+                .unwrap()
+                .is_empty()
         );
-
-        // edits of the old data are picked up by the next run
+        assert!(!migrate_project(&pool, project).await.unwrap());
         child.metadata.title = "Renamed".to_string();
         sections::update_metadata(&pool, child.id.unwrap(), &child)
             .await
             .unwrap();
         migrate_to_v2(&pool, &settings).await.unwrap();
-        let views = projects::get_views(&pool, project).await.unwrap().unwrap();
         assert_eq!(
-            get(
-                &views.0[CONTENTS_VIEW].children[0].children[0].values,
-                TITLE
-            ),
-            Some(&text("Renamed"))
+            project_sections::get_tree(&pool, project).await.unwrap(),
+            views
         );
 
         // the layout is committed to the template's repository
@@ -954,6 +1038,71 @@ mod tests {
         assert_eq!(head.message(), Ok("Migrate to v2 template layout"));
         let _ = std::fs::remove_dir_all(&settings.data_path);
         Ok(())
+    }
+
+    #[sqlx::test]
+    async fn missing_persons_become_names(pool: PgPool) -> sqlx::Result<()> {
+        let team = users::ensure_default_team(&pool).await.unwrap();
+        let project = Uuid::new_v4();
+        projects::insert(&pool, project, "Book", None, None, None, team)
+            .await
+            .unwrap();
+        let missing = Uuid::new_v4();
+        // a link from before the foreign keys, to a person that doesn't exist (any more)
+        sqlx::query("ALTER TABLE persons_projects DISABLE TRIGGER ALL")
+            .execute(&pool)
+            .await?;
+        sqlx::query(
+            "INSERT INTO persons_projects (project_id, person_id, role, position) VALUES ($1, $2, 'author', 0)",
+        )
+        .bind(project)
+        .bind(missing)
+        .execute(&pool)
+        .await?;
+        sqlx::query("ALTER TABLE persons_projects ENABLE TRIGGER ALL")
+            .execute(&pool)
+            .await?;
+
+        assert!(migrate_project(&pool, project).await.unwrap());
+        let views = project_sections::get_tree(&pool, project).await.unwrap();
+        assert_eq!(
+            get(&views.0[METADATA_VIEW].values, AUTHORS),
+            Some(&FieldValue::Persons(vec![PersonUuidOrString::NameString(
+                format!("Unknown person ({missing})")
+            )]))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn adds_roles_to_stored_legacy_layouts() {
+        let mut layout = legacy_layout();
+        let settings = layout
+            .views
+            .iter_mut()
+            .find(|view| view.name == SETTINGS_VIEW)
+            .unwrap();
+        for field in &mut settings.fields {
+            field.role = None;
+        }
+        assert!(add_legacy_roles_to(&mut layout));
+        assert_eq!(
+            serde_json::to_value(&layout).unwrap(),
+            serde_json::to_value(legacy_layout()).unwrap()
+        );
+        assert!(!add_legacy_roles_to(&mut layout), "already patched");
+
+        let mut other = legacy_layout();
+        other.root_views.pop();
+        let settings = other
+            .views
+            .iter_mut()
+            .find(|view| view.name == SETTINGS_VIEW)
+            .unwrap();
+        for field in &mut settings.fields {
+            field.role = None;
+        }
+        assert!(!add_legacy_roles_to(&mut other), "not a legacy layout");
     }
 
     #[sqlx::test]
