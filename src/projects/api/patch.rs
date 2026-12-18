@@ -1,5 +1,5 @@
 use crate::db::repositories::DbError;
-use crate::db::repositories::projects;
+use crate::db::repositories::{project_sections, projects};
 use crate::permissions::AuthorizedProject;
 use crate::persons::ensure_linkable;
 use crate::projects::api::Patch;
@@ -402,6 +402,7 @@ pub async fn patch_project(
         projects::update_description(&mut *tx, id, description.as_deref()).await?;
     }
 
+    let template_changed = patch.template_id.is_some();
     if let Some(template_id) = patch.template_id {
         projects::update_template(&mut *tx, id, Some(template_id)).await?;
     }
@@ -419,6 +420,12 @@ pub async fn patch_project(
     }
 
     tx.commit().await.map_err(DbError::from)?;
+
+    // Sections the new layout requires are created, the ones it doesn't know are kept as orphans
+    if template_changed {
+        let layout = project_sections::layout_for(pool, id).await?;
+        project_sections::reconcile(pool, id, &layout).await?;
+    }
 
     Ok(().into())
 }

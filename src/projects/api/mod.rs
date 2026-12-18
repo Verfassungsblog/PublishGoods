@@ -1,5 +1,6 @@
-use crate::db::repositories::templates;
+use crate::db::repositories::{project_sections, templates};
 use crate::permissions::AuthorizedProject;
+use crate::projects::websocket::WebsocketManager;
 use crate::session::session_guard::Session;
 use crate::settings::Settings;
 use crate::storage::project_storage::sections::Section;
@@ -16,34 +17,27 @@ pub mod bibliography;
 pub mod get;
 pub mod patch;
 pub mod sections;
+pub mod views;
 
 /// Delete project
 /// DELETE /api/projects/<project_id>
-#[delete("/api/projects/<project_id>")]
+#[delete("/api/projects/<_>")]
 pub async fn delete_project(
-    project_id: String,
-    _session: Session,
+    auth: AuthorizedProject,
     settings: &State<Settings>,
+    websocket_manager: &State<std::sync::Arc<WebsocketManager>>,
     pool: &State<sqlx::PgPool>,
 ) -> APIResult<()> {
-    let project_id = uuid::Uuid::parse_str(&project_id)?;
+    let project_id = auth.id;
     let pool = pool.inner();
 
-    // Section CRDT content lives in a flat directory keyed by section id, untouched by the
+    // Document contents live in a flat directory keyed by document id, untouched by the
     // cascading SQL delete below — enumerate and remove those files first. If the lookup
     // fails we bail out here rather than deleting the project anyway: doing so with an
     // (incorrectly) empty id list would orphan the on-disk content files with no DB row left
     // to ever reference them again for cleanup.
-    let section_ids =
-        crate::db::repositories::sections::get_all_ids_for_project(pool, project_id).await?;
-    for section_id in section_ids {
-        if let Err(e) = crate::db::section_content::delete(settings.inner(), section_id).await {
-            warn!(
-                "Couldn't delete CRDT content file for section {}: {}",
-                section_id, e
-            );
-        }
-    }
+    let docs = project_sections::all_doc_ids(pool, project_id).await?;
+    views::delete_docs(settings.inner(), websocket_manager.inner(), &docs).await;
 
     crate::db::repositories::projects::delete(pool, project_id).await?;
 
@@ -336,8 +330,11 @@ pub async fn set_project_template(
 ) -> APIResult<()> {
     let template_id = template_id.into_inner();
     let project_id = auth.id;
-    crate::db::repositories::projects::update_template(pool.inner(), project_id, Some(template_id))
-        .await?;
+    let pool = pool.inner();
+    crate::db::repositories::projects::update_template(pool, project_id, Some(template_id)).await?;
+    // Sections the new layout requires are created, the ones it doesn't know are kept as orphans
+    let layout = project_sections::layout_for(pool, project_id).await?;
+    project_sections::reconcile(pool, project_id, &layout).await?;
     Ok(().into())
 }
 

@@ -310,6 +310,9 @@ mod integration_tests {
                     promote_person,
                     list_project_persons,
                     patch_project,
+                    crate::projects::api::views::get_tree,
+                    crate::projects::api::views::get_section,
+                    crate::projects::api::views::patch_sections,
                 ],
             );
         let client = Client::tracked(rocket).await.unwrap();
@@ -604,12 +607,32 @@ mod integration_tests {
         let (_, body) = create(&w.alice, json!({"Team": w.team})).await;
         let id: Uuid = body["data"]["id"].as_str().unwrap().parse().unwrap();
 
-        // link the person to the project through the real endpoint
+        // link the person to the project through the real endpoints
+        let tree: Value = w
+            .alice
+            .get(format!("/api/projects/{}/tree", w.project))
+            .dispatch()
+            .await
+            .into_json()
+            .await
+            .unwrap();
+        let metadata = tree["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|node| node["view"] == "metadata")
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
         let response = w
             .alice
-            .patch(format!("/api/projects/{}", w.project))
+            .patch(format!("/api/projects/{}/sections", w.project))
             .header(ContentType::JSON)
-            .body(json!({"metadata": {"authors": [{"PersonUuid": id}]}}).to_string())
+            .body(
+                json!({metadata.clone(): {"authors": {"type": "persons", "value": [{"PersonUuid": id}]}}})
+                    .to_string(),
+            )
             .dispatch()
             .await;
         assert_eq!(response.status(), Status::Ok);
@@ -646,17 +669,17 @@ mod integration_tests {
             Status::Ok
         );
         assert!(!persons::exists(&w.pool, id).await.unwrap());
-        let authors = projects::get_metadata(&w.pool, w.project)
+        let section: Value = w
+            .alice
+            .get(format!("/api/projects/{}/sections/{metadata}", w.project))
+            .dispatch()
             .await
-            .unwrap()
-            .authors;
+            .into_json()
+            .await
+            .unwrap();
         assert_eq!(
-            authors,
-            Some(vec![
-                crate::storage::project_storage::current::PersonUuidOrString::NameString(
-                    "Ada Lovelace".to_string()
-                )
-            ])
+            section["data"]["values"]["authors"],
+            json!({"type": "persons", "value": [{"NameString": "Ada Lovelace"}]})
         );
         Ok(())
     }

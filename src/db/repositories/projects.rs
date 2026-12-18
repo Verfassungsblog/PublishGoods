@@ -37,8 +37,8 @@ pub async fn exists<'e>(exec: impl PgExecutor<'e>, id: Uuid) -> Result<bool, DbE
 /// A project can only use templates of its own team: fails with
 /// [`DbError::NotFound`]`("template")` if `template_id` isn't owned by `owner_team_id`.
 #[allow(clippy::too_many_arguments)]
-pub async fn insert(
-    pool: &PgPool,
+pub async fn insert<'e>(
+    exec: impl PgExecutor<'e>,
     id: Uuid,
     title: &str,
     description: Option<&str>,
@@ -58,7 +58,7 @@ pub async fn insert(
         folder,
         owner_team_id
     )
-    .execute(pool)
+    .execute(exec)
     .await?;
     if result.rows_affected() == 0 {
         return Err(DbError::NotFound("template"));

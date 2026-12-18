@@ -319,6 +319,54 @@ pub fn compatible_values(fields: &[Field], values: &FieldValues) -> FieldValues 
     )
 }
 
+/// Whether a field of `field_type` holds yrs documents (itself or inside its field groups)
+pub fn holds_docs(field_type: &FieldType) -> bool {
+    match field_type {
+        FieldType::BlockEditor => true,
+        FieldType::FieldGroup { fields } => fields.iter().any(|f| holds_docs(&f.field_type)),
+        _ => false,
+    }
+}
+
+/// Yrs document ids are assigned by the server: removes the `BlockEditor` values in `values`
+/// (recursively in field groups) and puts back the ones from `stored`. Used for field groups sent
+/// by clients, which can't change or drop the documents inside them; with `stored` = `None` it only
+/// strips them, before validating.
+pub fn restore_docs(fields: &[Field], values: &mut FieldValues, stored: Option<&FieldValues>) {
+    for field in fields {
+        let stored_value = stored.and_then(|stored| stored.0.get(&field.name));
+        match &field.field_type {
+            FieldType::BlockEditor => {
+                values.0.remove(&field.name);
+                if let Some(value @ FieldValue::Yrs(_)) = stored_value {
+                    values.0.insert(field.name.clone(), value.clone());
+                }
+            }
+            FieldType::FieldGroup { fields } => {
+                let stored_group = match stored_value {
+                    Some(FieldValue::Group(group)) => Some(group),
+                    _ => None,
+                };
+                match values.0.get_mut(&field.name) {
+                    Some(FieldValue::Group(group)) => restore_docs(fields, group, stored_group),
+                    // not a group, rejected by the validation
+                    Some(_) => {}
+                    None => {
+                        let mut group = FieldValues::default();
+                        restore_docs(fields, &mut group, stored_group);
+                        if !group.0.is_empty() {
+                            values
+                                .0
+                                .insert(field.name.clone(), FieldValue::Group(group));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 /// A `required` field without a (compatible) value
 #[derive(Debug, Clone, PartialEq)]
 pub struct MissingField {
@@ -1194,6 +1242,43 @@ mod tests {
         let legacy = legacy_layout();
         let csl = role_field(&legacy, SETTINGS_VIEW, FieldRole::CitationLanguage).unwrap();
         assert_eq!(csl.field_path, vec![CSL_LANGUAGE]);
+    }
+
+    #[test]
+    fn keeps_the_documents_of_field_groups() {
+        let fields: Vec<Field> = serde_json::from_value(json!([
+            {"name": "g", "type": "field_group", "fields": [
+                {"name": "text", "type": "text"},
+                {"name": "doc", "type": "block_editor"}
+            ]}
+        ]))
+        .unwrap();
+        assert!(holds_docs(&fields[0].field_type));
+        let doc = Uuid::new_v4();
+        let stored: FieldValues = serde_json::from_value(json!({
+            "g": {"type": "group", "value": {"doc": {"type": "yrs", "value": doc}}}
+        }))
+        .unwrap();
+        let mut sent: FieldValues = serde_json::from_value(json!({
+            "g": {"type": "group", "value": {
+                "text": {"type": "text", "value": "x"},
+                "doc": {"type": "yrs", "value": Uuid::new_v4()}
+            }}
+        }))
+        .unwrap();
+        restore_docs(&fields, &mut sent, None);
+        assert_eq!(validate_value(&fields[0], &sent.0["g"]), Ok(()));
+        restore_docs(&fields, &mut sent, Some(&stored));
+        let FieldValue::Group(group) = &sent.0["g"] else {
+            panic!("group expected")
+        };
+        assert_eq!(group.0["doc"], FieldValue::Yrs(doc));
+        assert_eq!(group.0["text"], FieldValue::Text("x".into()));
+
+        // removing the group keeps the document
+        let mut removed = FieldValues::default();
+        restore_docs(&fields, &mut removed, Some(&stored));
+        assert_eq!(removed, stored);
     }
 
     #[test]

@@ -19,7 +19,7 @@ use crate::templates_editor::values::{self, Reconciled};
 use serde::Serialize;
 use sqlx::postgres::PgExecutor;
 use sqlx::types::Json;
-use sqlx::{FromRow, PgPool, Postgres, Transaction};
+use sqlx::{FromRow, PgConnection, PgPool};
 use std::collections::HashMap;
 use uuid::Uuid;
 
@@ -164,7 +164,7 @@ pub fn build_tree(rows: Vec<StoredSection>) -> ProjectViews {
 /// Inserts `section` with its whole subtree. `slot` must be set for root and sub sections,
 /// `position` is only used for children.
 pub async fn insert_tree(
-    tx: &mut Transaction<'_, Postgres>,
+    conn: &mut PgConnection,
     project_id: Uuid,
     parent_id: Option<Uuid>,
     slot: Option<&str>,
@@ -185,9 +185,9 @@ pub async fn insert_tree(
         .bind(&section.view)
         .bind(position)
         .bind(Json(&section.values))
-        .execute(&mut **tx)
+        .execute(&mut *conn)
         .await?;
-        sync_refs(tx, project_id, section.id, &section.values).await?;
+        sync_refs(conn, project_id, section.id, &section.values).await?;
 
         for (slot, sub_section) in &section.sub_sections {
             stack.push((Some(section.id), Some(slot.clone()), 0.0, sub_section));
@@ -204,9 +204,35 @@ pub async fn insert_tree(
     Ok(())
 }
 
+/// Creates the sections of a new project: one per root view of `layout` (with their sub views),
+/// the `title` stored in the field with the `Title` role of the first root view that has one.
+pub async fn create_for_project(
+    conn: &mut PgConnection,
+    project_id: Uuid,
+    layout: &TemplateLayout,
+    title: &str,
+) -> Result<ProjectViews, DbError> {
+    let mut tree = ProjectViews::default();
+    values::reconcile(layout, &mut tree);
+    if let Some(root) = layout
+        .root_views
+        .iter()
+        .find(|root| values::role_field(layout, root, FieldRole::Title).is_some())
+    {
+        let field = values::role_field(layout, root, FieldRole::Title).expect("found above");
+        if let Some(section) = tree.0.get_mut(root) {
+            field.set(section, FieldValue::Text(title.to_string()));
+        }
+    }
+    for (slot, section) in &tree.0 {
+        insert_tree(conn, project_id, None, Some(slot), 0.0, section).await?;
+    }
+    Ok(tree)
+}
+
 /// Rewrites the side tables of a section from its values
 async fn sync_refs(
-    tx: &mut Transaction<'_, Postgres>,
+    conn: &mut PgConnection,
     project_id: Uuid,
     section_id: Uuid,
     values: &FieldValues,
@@ -214,7 +240,7 @@ async fn sync_refs(
     let refs = values::collect_refs(values);
     sqlx::query("DELETE FROM project_section_persons WHERE section_id = $1")
         .bind(section_id)
-        .execute(&mut **tx)
+        .execute(&mut *conn)
         .await?;
     if !refs.persons.is_empty() {
         let (ids, paths): (Vec<Uuid>, Vec<String>) = refs.persons.into_iter().unzip();
@@ -225,13 +251,13 @@ async fn sync_refs(
         .bind(section_id)
         .bind(&ids)
         .bind(&paths)
-        .execute(&mut **tx)
+        .execute(&mut *conn)
         .await?;
     }
 
     sqlx::query("DELETE FROM project_section_docs WHERE section_id = $1")
         .bind(section_id)
-        .execute(&mut **tx)
+        .execute(&mut *conn)
         .await?;
     if !refs.docs.is_empty() {
         let (ids, paths): (Vec<Uuid>, Vec<String>) = refs.docs.into_iter().unzip();
@@ -243,7 +269,7 @@ async fn sync_refs(
         .bind(project_id)
         .bind(&ids)
         .bind(&paths)
-        .execute(&mut **tx)
+        .execute(&mut *conn)
         .await?;
     }
     Ok(())
@@ -257,7 +283,7 @@ async fn sync_refs(
 /// `projects.title` is updated as well (it is a cache for the dashboard, person usage and export
 /// file names).
 pub async fn write_values(
-    tx: &mut Transaction<'_, Postgres>,
+    conn: &mut PgConnection,
     project_id: Uuid,
     id: Uuid,
     set: &FieldValues,
@@ -273,18 +299,18 @@ pub async fn write_values(
     .bind(id)
     .bind(Json(set))
     .bind(remove)
-    .fetch_optional(&mut **tx)
+    .fetch_optional(&mut *conn)
     .await?;
     let Some((Json(values), view)) = row else {
         return Err(DbError::NotFound("section"));
     };
-    sync_refs(tx, project_id, id, &values).await?;
+    sync_refs(conn, project_id, id, &values).await?;
 
     if let Some((title_view, title)) = title_field(layout) {
         let top = &title.field_path[0];
         if view == title_view
             && (set.0.contains_key(top) || remove.contains(top))
-            && title_section(tx, project_id, layout).await? == Some(id)
+            && title_section(conn, project_id, layout).await? == Some(id)
         {
             let section = Section {
                 id,
@@ -302,7 +328,7 @@ pub async fn write_values(
             sqlx::query("UPDATE projects SET title = $2 WHERE id = $1")
                 .bind(project_id)
                 .bind(text)
-                .execute(&mut **tx)
+                .execute(&mut *conn)
                 .await?;
         }
     }
@@ -321,7 +347,7 @@ fn title_field(layout: &TemplateLayout) -> Option<(String, values::RoleField<'_>
 
 /// Id of the section holding the project title, see [`title_field`]
 async fn title_section(
-    tx: &mut Transaction<'_, Postgres>,
+    conn: &mut PgConnection,
     project_id: Uuid,
     layout: &TemplateLayout,
 ) -> Result<Option<Uuid>, DbError> {
@@ -338,7 +364,7 @@ async fn title_section(
     )
     .bind(project_id)
     .bind(root)
-    .fetch_optional(&mut **tx)
+    .fetch_optional(&mut *conn)
     .await?;
     for slot in &field.sub_path {
         let Some(parent) = id else { break };
@@ -348,7 +374,7 @@ async fn title_section(
         .bind(project_id)
         .bind(parent)
         .bind(slot)
-        .fetch_optional(&mut **tx)
+        .fetch_optional(&mut *conn)
         .await?;
     }
     Ok(id)
@@ -356,10 +382,10 @@ async fn title_section(
 
 /// Serializes changes of the children of `parent_id`, so positions computed from MAX(position)
 /// don't race. Released at the end of the transaction.
-async fn lock_children(tx: &mut Transaction<'_, Postgres>, parent_id: Uuid) -> Result<(), DbError> {
+async fn lock_children(conn: &mut PgConnection, parent_id: Uuid) -> Result<(), DbError> {
     sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1)::bigint)")
         .bind(format!("project_sections:children:{parent_id}"))
-        .execute(&mut **tx)
+        .execute(&mut *conn)
         .await?;
     Ok(())
 }
@@ -368,7 +394,7 @@ async fn lock_children(tx: &mut Transaction<'_, Postgres>, parent_id: Uuid) -> R
 /// the siblings if the gap ran out. `moving` is left out of the siblings (when moving a child
 /// within its parent).
 async fn position_after(
-    tx: &mut Transaction<'_, Postgres>,
+    conn: &mut PgConnection,
     project_id: Uuid,
     parent_id: Uuid,
     after: Uuid,
@@ -382,7 +408,7 @@ async fn position_after(
         .bind(project_id)
         .bind(parent_id)
         .bind(after)
-        .fetch_optional(&mut **tx)
+        .fetch_optional(&mut *conn)
         .await?
         .ok_or(DbError::NotFound("section"))?;
         let next: Option<f64> = sqlx::query_scalar(
@@ -393,24 +419,21 @@ async fn position_after(
         .bind(parent_id)
         .bind(after_position)
         .bind(moving)
-        .fetch_optional(&mut **tx)
+        .fetch_optional(&mut *conn)
         .await?;
         match next {
             None => return Ok(after_position + POSITION_GAP),
             Some(next) if next - after_position >= 1e-6 || attempt == 1 => {
                 return Ok((after_position + next) / 2.0);
             }
-            Some(_) => renormalize_children(tx, parent_id).await?,
+            Some(_) => renormalize_children(conn, parent_id).await?,
         }
     }
     unreachable!("returns in the second attempt")
 }
 
 /// Re-spaces the children of `parent_id` to `1000, 2000, …`
-async fn renormalize_children(
-    tx: &mut Transaction<'_, Postgres>,
-    parent_id: Uuid,
-) -> Result<(), DbError> {
+async fn renormalize_children(conn: &mut PgConnection, parent_id: Uuid) -> Result<(), DbError> {
     sqlx::query(
         "UPDATE project_sections s SET position = t.rn * $2
          FROM (SELECT id, row_number() OVER (ORDER BY position, created_at, id) AS rn
@@ -419,49 +442,46 @@ async fn renormalize_children(
     )
     .bind(parent_id)
     .bind(POSITION_GAP)
-    .execute(&mut **tx)
+    .execute(&mut *conn)
     .await?;
     Ok(())
 }
 
 /// Position after the last child of `parent_id`
-async fn position_at_end(
-    tx: &mut Transaction<'_, Postgres>,
-    parent_id: Uuid,
-) -> Result<f64, DbError> {
+async fn position_at_end(conn: &mut PgConnection, parent_id: Uuid) -> Result<f64, DbError> {
     Ok(sqlx::query_scalar(
         "SELECT COALESCE(MAX(position), 0) + $2 FROM project_sections
          WHERE parent_id = $1 AND slot IS NULL",
     )
     .bind(parent_id)
     .bind(POSITION_GAP)
-    .fetch_one(&mut **tx)
+    .fetch_one(&mut *conn)
     .await?)
 }
 
 /// Adds `section` (with its subtree) as child of `parent_id`, directly after the child `after`
 /// or at the end.
 pub async fn add_child(
-    tx: &mut Transaction<'_, Postgres>,
+    conn: &mut PgConnection,
     project_id: Uuid,
     parent_id: Uuid,
     after: Option<Uuid>,
     section: &Section,
 ) -> Result<(), DbError> {
     // the parent must belong to the project
-    get(&mut **tx, project_id, parent_id).await?;
-    lock_children(tx, parent_id).await?;
+    get(&mut *conn, project_id, parent_id).await?;
+    lock_children(conn, parent_id).await?;
     let position = match after {
-        Some(after) => position_after(tx, project_id, parent_id, after, None).await?,
-        None => position_at_end(tx, parent_id).await?,
+        Some(after) => position_after(conn, project_id, parent_id, after, None).await?,
+        None => position_at_end(conn, parent_id).await?,
     };
-    insert_tree(tx, project_id, Some(parent_id), None, position, section).await
+    insert_tree(conn, project_id, Some(parent_id), None, position, section).await
 }
 
 /// Deletes a section with its subtree, returns the ids of the deleted yrs documents, whose files
 /// the caller has to delete.
 pub async fn delete_subtree(
-    tx: &mut Transaction<'_, Postgres>,
+    conn: &mut PgConnection,
     project_id: Uuid,
     id: Uuid,
 ) -> Result<Vec<Uuid>, DbError> {
@@ -475,12 +495,12 @@ pub async fn delete_subtree(
     )
     .bind(id)
     .bind(project_id)
-    .fetch_all(&mut **tx)
+    .fetch_all(&mut *conn)
     .await?;
     let result = sqlx::query("DELETE FROM project_sections WHERE id = $1 AND project_id = $2")
         .bind(id)
         .bind(project_id)
-        .execute(&mut **tx)
+        .execute(&mut *conn)
         .await?;
     if result.rows_affected() == 0 {
         return Err(DbError::NotFound("section"));
@@ -489,11 +509,7 @@ pub async fn delete_subtree(
 }
 
 /// Whether `id` is `ancestor` or below it
-async fn is_in_subtree(
-    tx: &mut Transaction<'_, Postgres>,
-    ancestor: Uuid,
-    id: Uuid,
-) -> Result<bool, DbError> {
+async fn is_in_subtree(conn: &mut PgConnection, ancestor: Uuid, id: Uuid) -> Result<bool, DbError> {
     Ok(sqlx::query_scalar(
         "WITH RECURSIVE ancestors AS (
              SELECT id, parent_id FROM project_sections WHERE id = $2
@@ -504,19 +520,19 @@ async fn is_in_subtree(
     )
     .bind(ancestor)
     .bind(id)
-    .fetch_one(&mut **tx)
+    .fetch_one(&mut *conn)
     .await?)
 }
 
 /// Moves the child `id` to `new_parent` at `position`, rejecting moves into its own subtree
 async fn move_to(
-    tx: &mut Transaction<'_, Postgres>,
+    conn: &mut PgConnection,
     project_id: Uuid,
     id: Uuid,
     new_parent: Uuid,
     position: f64,
 ) -> Result<(), DbError> {
-    if is_in_subtree(tx, id, new_parent).await? {
+    if is_in_subtree(conn, id, new_parent).await? {
         return Err(DbError::Conflict(
             "a section can't be moved into itself".to_string(),
         ));
@@ -529,7 +545,7 @@ async fn move_to(
     .bind(id)
     .bind(new_parent)
     .bind(position)
-    .execute(&mut **tx)
+    .execute(&mut *conn)
     .await?;
     if result.rows_affected() == 0 {
         return Err(DbError::NotFound("section"));
@@ -540,12 +556,12 @@ async fn move_to(
 /// Moves the child `id` directly after the child `after` (into `after`'s parent). The caller
 /// checks that the parent accepts the view.
 pub async fn move_after(
-    tx: &mut Transaction<'_, Postgres>,
+    conn: &mut PgConnection,
     project_id: Uuid,
     id: Uuid,
     after: Uuid,
 ) -> Result<(), DbError> {
-    let after_row = get(&mut **tx, project_id, after).await?;
+    let after_row = get(&mut *conn, project_id, after).await?;
     let (Some(parent_id), None) = (after_row.parent_id, &after_row.slot) else {
         return Err(DbError::Conflict(
             "sections can only be moved next to children".to_string(),
@@ -554,30 +570,30 @@ pub async fn move_after(
     if id == after {
         return Ok(());
     }
-    lock_children(tx, parent_id).await?;
-    let position = position_after(tx, project_id, parent_id, after, Some(id)).await?;
-    move_to(tx, project_id, id, parent_id, position).await
+    lock_children(conn, parent_id).await?;
+    let position = position_after(conn, project_id, parent_id, after, Some(id)).await?;
+    move_to(conn, project_id, id, parent_id, position).await
 }
 
 /// Moves the child `id` to become the first child of `parent_id`. The caller checks that the
 /// parent accepts the view.
 pub async fn move_child_of(
-    tx: &mut Transaction<'_, Postgres>,
+    conn: &mut PgConnection,
     project_id: Uuid,
     id: Uuid,
     parent_id: Uuid,
 ) -> Result<(), DbError> {
-    get(&mut **tx, project_id, parent_id).await?;
-    lock_children(tx, parent_id).await?;
+    get(&mut *conn, project_id, parent_id).await?;
+    lock_children(conn, parent_id).await?;
     let min: Option<f64> = sqlx::query_scalar(
         "SELECT MIN(position) FROM project_sections WHERE parent_id = $1 AND slot IS NULL AND id != $2",
     )
     .bind(parent_id)
     .bind(id)
-    .fetch_one(&mut **tx)
+    .fetch_one(&mut *conn)
     .await?;
     let position = min.map_or(POSITION_GAP, |min| min - POSITION_GAP);
-    move_to(tx, project_id, id, parent_id, position).await
+    move_to(conn, project_id, id, parent_id, position).await
 }
 
 /// The project a yrs document belongs to
@@ -628,13 +644,10 @@ pub async fn reconcile(
 }
 
 /// Locks the project row until the end of the transaction, `NotFound` if it doesn't exist
-pub async fn lock_project(
-    tx: &mut Transaction<'_, Postgres>,
-    project_id: Uuid,
-) -> Result<(), DbError> {
+pub async fn lock_project(conn: &mut PgConnection, project_id: Uuid) -> Result<(), DbError> {
     sqlx::query("SELECT 1 FROM projects WHERE id = $1 FOR UPDATE")
         .bind(project_id)
-        .fetch_optional(&mut **tx)
+        .fetch_optional(&mut *conn)
         .await?
         .ok_or(DbError::NotFound("project"))?;
     Ok(())
@@ -642,7 +655,7 @@ pub async fn lock_project(
 
 /// Writes the changes of [`values::reconcile`]
 pub async fn apply_reconciled(
-    tx: &mut Transaction<'_, Postgres>,
+    conn: &mut PgConnection,
     project_id: Uuid,
     changes: &[Reconciled],
     layout: &TemplateLayout,
@@ -653,14 +666,14 @@ pub async fn apply_reconciled(
                 parent_id,
                 slot,
                 section,
-            } => insert_tree(tx, project_id, *parent_id, Some(slot), 0.0, section).await?,
+            } => insert_tree(conn, project_id, *parent_id, Some(slot), 0.0, section).await?,
             Reconciled::Field {
                 section_id,
                 field,
                 value,
             } => {
                 let set = FieldValues(HashMap::from([(field.clone(), value.clone())]));
-                write_values(tx, project_id, *section_id, &set, &[], layout).await?;
+                write_values(conn, project_id, *section_id, &set, &[], layout).await?;
             }
         }
     }
