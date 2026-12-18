@@ -1,0 +1,69 @@
+import {FieldValues} from "../../../api_requests";
+import {el, value_of, WidgetFactory} from "./types";
+import {render_fields} from "./fields";
+
+/** Fields shown together, sent as one value (the server keeps the documents of block editors) */
+export const field_group: WidgetFactory = (field, value, on_change, ctx) => {
+    const wrapper = el("div", "view-group");
+    const values: FieldValues = {...(value_of(value, "group") ?? {})};
+    render_fields(wrapper, field.fields || [], values, (sub_field, sub_value) => {
+        if (sub_value === null) {
+            delete values[sub_field.name];
+        } else {
+            values[sub_field.name] = sub_value;
+        }
+        on_change(Object.keys(values).length ? {type: "group", value: {...values}} : null);
+    }, ctx);
+    return wrapper;
+};
+
+/** Rows of the same fields, sent as one value */
+export const list: WidgetFactory = (field, value, on_change, ctx) => {
+    const wrapper = el("div", "view-list");
+    const rows: FieldValues[] = (value_of(value, "list") ?? []).map(row => ({...row}));
+    const send = () => on_change(rows.length ? {type: "list", value: rows.map(row => ({...row}))} : null);
+    const rows_element = el("div", "view-list-rows");
+    const add = el("button", "btn btn-sm btn-outline-primary", {type: "button"}, "Add row");
+
+    const render = () => {
+        rows_element.innerHTML = "";
+        rows.forEach((row, index) => {
+            const row_element = el("div", "view-list-row");
+            const fields_element = el("div", "view-list-row-fields");
+            render_fields(fields_element, field.fields || [], row, (sub_field, sub_value) => {
+                if (sub_value === null) {
+                    delete row[sub_field.name];
+                } else {
+                    row[sub_field.name] = sub_value;
+                }
+                send();
+            }, ctx);
+            const actions = el("div", "view-list-row-actions");
+            const button = (text: string, title: string, action: () => void, disabled: boolean) => {
+                const b = el("button", "btn btn-sm btn-outline-secondary", {type: "button", title}, text);
+                b.disabled = disabled;
+                b.addEventListener("click", () => {
+                    action();
+                    render();
+                    send();
+                });
+                actions.append(b);
+            };
+            button("↑", "Move up", () => rows.splice(index - 1, 0, ...rows.splice(index, 1)), index === 0);
+            button("↓", "Move down", () => rows.splice(index + 1, 0, ...rows.splice(index, 1)), index === rows.length - 1);
+            button("×", "Remove row", () => rows.splice(index, 1), false);
+            row_element.append(fields_element, actions);
+            rows_element.append(row_element);
+        });
+        add.disabled = field.max_rows !== undefined && field.max_rows !== null && rows.length >= field.max_rows;
+    };
+
+    add.addEventListener("click", () => {
+        rows.push({});
+        render();
+        // an empty row has no values to store yet
+    });
+    wrapper.append(rows_element, add);
+    render();
+    return wrapper;
+};

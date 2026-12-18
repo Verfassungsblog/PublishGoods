@@ -1,0 +1,10 @@
+{{!-- Wrapper of a field in a view form: label, required marker, description and the place for
+  its widget (.view-field-widget) and validation errors (.view-field-error). --}}
+<div class="view-field view-field-{{type}}" data-field="{{name}}" style="flex: 0 0 calc({{width}}% - 1rem)">
+    {{#if show_label}}
+        <label class="view-field-label">{{label}}{{#if required}} <span class="view-field-required" title="Required for the export">*</span>{{/if}}</label>
+    {{/if}}
+    <div class="view-field-widget"></div>
+    {{#if description}}<small class="view-field-description text-muted">{{description}}</small>{{/if}}
+    <div class="view-field-error text-danger hide"></div>
+</div>

@@ -25,15 +25,17 @@
         </label>
     </div>
     <div id="export-wizard-selected-chapters" class="ms-4 hide">
-        {{#each sections}}
-        {{#if Section}}
+        {{!-- the children of the root sections, grouped by root --}}
+        {{#each groups}}
+        <div class="mt-2"><strong>{{title}}</strong></div>
+        {{#each children}}
         <div class="form-check">
-            <input class="form-check-input export-wizard-selected-chapter" type="checkbox" value="{{Section.id}}" id="export-wizard-selected-chapter-{{Section.id}}">
-            <label class="form-check-label" for="export-wizard-selected-chapter-{{Section.id}}">
-                {{Section.metadata.title}}
+            <input class="form-check-input export-wizard-selected-chapter" type="checkbox" value="{{id}}" id="export-wizard-selected-chapter-{{id}}">
+            <label class="form-check-label" for="export-wizard-selected-chapter-{{id}}">
+                {{title}}
             </label>
         </div>
-        {{/if}}
+        {{/each}}
         {{/each}}
     </div>
     <div class="overlay-bottom-row">

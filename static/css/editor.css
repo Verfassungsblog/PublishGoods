@@ -1050,3 +1050,148 @@ customstyle{
     opacity: 0.7;
     cursor: default;
 }
+
+/* ===== v2 editor: layout-driven views (typescript/Editor/Views) ===== */
+.tree-node-actions{
+    display: flex;
+    gap: 2px;
+    position: relative;
+    visibility: hidden;
+}
+.sidebar-contents-section-body:hover > .tree-node-actions,
+.sidebar-contents-section-body.active > .tree-node-actions{
+    visibility: visible;
+}
+.tree-node-add-menu{
+    position: absolute;
+    right: 0;
+    top: 100%;
+    z-index: 10;
+    list-style: none;
+    margin: 0;
+    padding: 4px 0;
+    background: white;
+    border: 1px solid #ddd;
+    border-radius: 4px;
+    box-shadow: 0 2px 6px rgba(0,0,0,0.15);
+    min-width: 140px;
+    font-weight: normal;
+}
+.tree-node-add-menu li{
+    padding: 4px 12px;
+    white-space: nowrap;
+}
+.tree-node-add-menu li:hover{
+    background-color: #f0f0f0;
+}
+.sidebar-contents-section-orphaned > .sidebar-contents-section-body{
+    color: #999;
+    font-style: italic;
+}
+.view-form{
+    padding: 1rem 1.5rem;
+}
+.view-form-title{
+    font-size: 1.5rem;
+    margin-bottom: 0.5rem;
+}
+.view-row{
+    display: flex;
+    flex-wrap: wrap;
+    gap: 1rem;
+    margin-bottom: 0.75rem;
+}
+.view-field{
+    min-width: 0;
+}
+.view-field-label{
+    font-weight: 600;
+    margin-bottom: 0.25rem;
+    display: block;
+}
+.view-field-required{
+    color: #c0392b;
+}
+.view-field-description{
+    display: block;
+    margin-top: 0.2rem;
+}
+.view-field-error{
+    font-size: 0.875rem;
+    margin-top: 0.2rem;
+}
+.view-html-input{
+    overflow-y: auto;
+}
+.view-chips{
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+    margin-bottom: 4px;
+}
+.view-chip{
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 8px;
+    border-radius: 12px;
+    background-color: #eef0f7;
+    border: 1px solid #d6daea;
+}
+.view-chip-person .view-chip-text{
+    cursor: pointer;
+}
+.view-chip-gnd{
+    background-color: #e8f3ea;
+    border-color: #c9e3cf;
+}
+.view-chip-remove{
+    border: none;
+    background: none;
+    color: #c0392b;
+    padding: 0 2px;
+    line-height: 1;
+}
+.view-group{
+    border-left: 3px solid #eef0f7;
+    padding-left: 0.75rem;
+}
+.view-list-row{
+    display: flex;
+    gap: 0.5rem;
+    align-items: flex-start;
+    border-bottom: 1px solid #f0f0f0;
+    padding-bottom: 0.5rem;
+    margin-bottom: 0.5rem;
+}
+.view-list-row-fields{
+    flex: 1 1 auto;
+}
+.view-list-row-actions{
+    display: flex;
+    gap: 2px;
+}
+.view-upload-item{
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    margin-bottom: 0.5rem;
+}
+.view-upload-preview{
+    max-height: 80px;
+    max-width: 120px;
+    border: 1px solid #ddd;
+}
+.view-block-editor{
+    border: 1px solid #e3e3e3;
+    border-radius: 4px;
+    padding: 0.5rem 1rem;
+    min-height: 120px;
+}
+.view-ddc .ddc_select{
+    margin-right: 0.5rem;
+    margin-bottom: 0.25rem;
+}
+.view-persons-search, .view-gnd .position-relative{
+    position: relative;
+}

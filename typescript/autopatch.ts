@@ -20,6 +20,8 @@ export class AutoPatch {
     private patch_data: any = {};
     private last_patch: number | null = null;
     private save_timeout: ReturnType<typeof setTimeout> | null = null;
+    /** A request is in flight: later changes wait for it, so requests can't overtake each other */
+    private sending = false;
 
     constructor(private readonly send: PatchSender, private readonly error_message: string = "Couldn't save changes. Trying again!") {
     }
@@ -101,6 +103,10 @@ export class AutoPatch {
      */
     async request_patch() {
         if (this.save_timeout) return;
+        if (this.sending) {
+            this.save_timeout = setTimeout(() => this.send_patch(), 1000);
+            return;
+        }
         if (this.last_patch) {
             if (Date.now() - this.last_patch < 1000) { // Do not set a new save timeout if there already is one waiting
                 this.save_timeout = setTimeout(() => this.send_patch(), 1000);
@@ -114,6 +120,11 @@ export class AutoPatch {
 
     private async send_patch() {
         this.save_timeout = null;
+        if (this.sending) {
+            // still waiting for the previous request, try again later
+            this.save_timeout = setTimeout(() => this.send_patch(), 1000);
+            return;
+        }
 
         // Move data to local scope and clear immediately to prevent data loss
         // if the user keeps typing while the request is in flight.
@@ -123,10 +134,13 @@ export class AutoPatch {
         // Don't send empty objects
         if (Object.keys(data_to_send).length === 0) return;
 
+        this.sending = true;
         try {
             await this.send(data_to_send);
             this.last_patch = Date.now();
+            this.sending = false;
         } catch (e) {
+            this.sending = false;
             console.error("Failed to save patch data", e);
             // Merge failed data back into patch_data, but allow current patch_data to take precedence (newer changes)
             for (const scope in data_to_send) {

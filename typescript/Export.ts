@@ -3,7 +3,8 @@ import {
     NewLocalRenderingRequest,
     ProjectAPI,
     ProjectTemplateV2,
-    SectionOrToc,
+    TreeNode,
+    ViewsAPI,
     send_get_template_id_for_project,
     TemplateAPI
 } from "./api_requests";
@@ -249,16 +250,18 @@ export async function export_project_listener(){
     // Get template and project
     let get_template_req = template_api.read_template(template_id);
     // @ts-ignore
-    let get_project_req = project_api.read_project_contents(globalThis.project_id);
+    let get_project_req = ViewsAPI().get_tree(globalThis.project_id);
     let data = {
         template: null as ProjectTemplateV2 | null,
-        sections: null as SectionOrToc[] | null,
+        // root sections with children that can be exported
+        groups: null as TreeNode[] | null,
     };
 
     try {
         await Promise.all([get_template_req, get_project_req]).then((values) => {
             data.template = values[0];
-            data.sections = values[1];
+            data.groups = values[1].filter(root => !root.orphaned && root.children.some(child => !child.orphaned))
+                .map(root => ({...root, children: root.children.filter(child => !child.orphaned)}));
         })
     }catch(e){
         console.error(e);
