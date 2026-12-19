@@ -534,7 +534,7 @@ mod integration_tests {
             w.alice
                 .put(uri.clone())
                 .header(ContentType::JSON)
-                .body(body.to_string())
+                .body(body)
                 .dispatch()
         };
 

@@ -12,15 +12,22 @@
 //! `ProjectMetadata.title` (which could previously diverge) — every write keeps them equal.
 
 use super::DbError;
-use crate::storage::project_storage::current::{
-    PersonUuidOrString, ProjectMetadataV5, license_to_string,
-};
+use crate::storage::project_storage::current::{PersonUuidOrString, ProjectMetadataV5};
 use sqlx::postgres::PgExecutor;
-use sqlx::types::{Json, JsonValue};
-use sqlx::{PgPool, Postgres, Transaction};
-use std::collections::HashMap;
+use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
-use vb_exchange::projects::{Identifier, Keyword, ProjectSettingsV5};
+use vb_exchange::projects::ProjectSettingsV5;
+// used by the writers of the legacy tables, which only tests need
+#[cfg(test)]
+use crate::storage::project_storage::current::license_to_string;
+#[cfg(test)]
+use sqlx::PgPool;
+#[cfg(test)]
+use sqlx::types::{Json, JsonValue};
+#[cfg(test)]
+use std::collections::HashMap;
+#[cfg(test)]
+use vb_exchange::projects::{Identifier, Keyword};
 
 /// Checks whether a project with the given id exists.
 pub async fn exists<'e>(exec: impl PgExecutor<'e>, id: Uuid) -> Result<bool, DbError> {
@@ -72,21 +79,6 @@ pub async fn get_title<'e>(exec: impl PgExecutor<'e>, id: Uuid) -> Result<String
         .fetch_optional(exec)
         .await?
         .ok_or(DbError::NotFound("project"))
-}
-
-/// Updates a project's title. Fails with [`DbError::NotFound`] if no project with that id exists.
-pub async fn update_title<'e>(
-    exec: impl PgExecutor<'e>,
-    id: Uuid,
-    title: &str,
-) -> Result<(), DbError> {
-    let result = sqlx::query!("UPDATE projects SET title = $2 WHERE id = $1", id, title)
-        .execute(exec)
-        .await?;
-    if result.rows_affected() == 0 {
-        return Err(DbError::NotFound("project"));
-    }
-    Ok(())
 }
 
 /// Fetches a project's assigned template id, if any.
@@ -233,6 +225,8 @@ async fn fetch_persons<'e>(
     Ok((authors, editors))
 }
 
+/// Only used by tests seeding projects in the legacy tables (read only since the v2 cutover)
+#[cfg(test)]
 /// Replaces a project's author/editor links (delete-then-reinsert), preserving list order
 /// via the `position` column.
 async fn replace_persons(
@@ -268,6 +262,8 @@ async fn replace_persons(
     Ok(())
 }
 
+/// Only used by tests seeding projects in the legacy tables (read only since the v2 cutover)
+#[cfg(test)]
 /// Fetches a project's metadata, including its authors/editors.
 pub async fn get_metadata(pool: &PgPool, id: Uuid) -> Result<ProjectMetadataV5, DbError> {
     let mut tx = pool.begin().await?;
@@ -299,6 +295,8 @@ pub(crate) async fn get_metadata_in_tx(
     Ok(metadata)
 }
 
+/// Only used by tests seeding projects in the legacy tables (read only since the v2 cutover)
+#[cfg(test)]
 /// Fetches a project's settings.
 pub async fn get_settings(pool: &PgPool, id: Uuid) -> Result<ProjectSettingsV5, DbError> {
     let mut tx = pool.begin().await?;
@@ -326,8 +324,9 @@ pub(crate) async fn get_settings_in_tx(
     Ok(settings)
 }
 
-/// Overwrites every metadata column (title is handled separately via [`update_title`], since
-/// it's shared with the old `ProjectData.name` field) plus the author/editor link rows.
+/// Only used by tests seeding projects in the legacy tables (read only since the v2 cutover)
+#[cfg(test)]
+/// Overwrites every metadata column plus the author/editor link rows.
 pub async fn update_metadata(
     pool: &PgPool,
     id: Uuid,
@@ -339,6 +338,8 @@ pub async fn update_metadata(
     Ok(())
 }
 
+/// Only used by tests seeding projects in the legacy tables (read only since the v2 cutover)
+#[cfg(test)]
 /// Transaction-scoped variant of [`update_metadata`], see [`get_metadata_in_tx`].
 pub(crate) async fn update_metadata_in_tx(
     tx: &mut Transaction<'_, Postgres>,
@@ -393,6 +394,8 @@ pub(crate) async fn update_metadata_in_tx(
     Ok(())
 }
 
+/// Only used by tests seeding projects in the legacy tables (read only since the v2 cutover)
+#[cfg(test)]
 /// Overwrites every settings column for a project.
 pub async fn update_settings<'e>(
     exec: impl PgExecutor<'e>,

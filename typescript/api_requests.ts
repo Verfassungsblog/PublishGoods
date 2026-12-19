@@ -29,17 +29,6 @@ export async function send_set_project_template(project_id: string, template_id:
     return await unwrap<any>(response, "set project template");
 }
 
-export async function send_update_content_blocks(project_id: string, section_path: string, data: any) {
-    const response = await fetch(`/api/projects/` + project_id + `/sections/` + section_path + "/content_blocks/", {
-        method: 'PUT',
-        headers: {
-            'Content-Type': 'application/json'
-        },
-        body: JSON.stringify(data)
-    });
-    return await unwrap<any>(response, "update content block");
-}
-
 export async function send_get_content_blocks(project_id: string, section_path: string) {
     const response = await fetch(`/api/projects/` + project_id + `/sections/` + section_path + "/content_blocks/", {
         method: 'GET',
@@ -805,85 +794,6 @@ export function BibliographyAPI() {
     };
 }
 
-export function ProjectAPI() {
-    async function read_project_contents(project_id: string) {
-        const response = await fetch(`/api/projects/${project_id}/contents`, {
-            method: 'GET',
-            headers: {
-                'Content-Type': 'application/json'
-            }
-        });
-
-        const data = await unwrap<SectionOrToc[]>(response, "get project contents");
-        if (!data) {
-            throw new Error('No data received');
-        }
-        return data;
-    }
-
-    async function create_section(project_id: string, section: ProjectContentsSection) {
-        const response = await fetch(`/api/projects/${project_id}/contents`, {
-            method: 'POST',
-            headers: {
-                'Content-Type': 'application/json'
-            },
-            // Backend expects a `Section` JSON body (not `{Section: ...}`)
-            body: JSON.stringify(section)
-        });
-
-        if (!response.ok) {
-            let details = '';
-            try{
-                details = await response.text();
-            }catch(_e){
-                details = '';
-            }
-            throw new Error(`Failed to create section: ${response.status}${details ? ` (${details})` : ''}`);
-        }
-
-        const response_data: ApiResult<ProjectContentsSection> = await response.json();
-
-        if (response_data.error) {
-            throw new Error(`Failed to create section: ${apiErrorToString(response_data.error)}`);
-        }
-        if (!response_data.data) {
-            throw new Error('No data received');
-        }
-
-        return response_data.data;
-    }
-
-    async function create_default_section(project_id: string, title: string = 'New Section') {
-        const section: ProjectContentsSection = {
-            css_classes: [],
-            sub_sections: [],
-            content: [],
-            visible_in_toc: true,
-            metadata: {
-                title,
-                toc_title_subtitle_override: null,
-                subtitle: null,
-                authors: [],
-                editors: [],
-                web_url: null,
-                identifiers: [],
-                published: null,
-                last_changed: null,
-                lang: null,
-                custom_fields: {}
-            }
-        };
-
-        return create_section(project_id, section);
-    }
-
-    return {
-        read_project_contents,
-        create_section,
-        create_default_section
-    }
-}
-
 export type NewLocalRenderingRequest = {
     // id of the project to render
     project_id: string,
@@ -1522,87 +1432,6 @@ export function TemplateAPI() {
     }
 }
 
-export function SectionAPI(){
-    /**
-     * Requests the data for a section
-     *
-     * @param project_id
-     * @param section_id
-     * @param expand_authors boolean, if true also adds details for authors
-     * @param expand_editors boolean, if true also adds details for editors
-     */
-    async function read_section(project_id: string, section_id: string, expand_authors: boolean, expand_editors: boolean) {
-        let expand_query = "expand=";
-
-        if(expand_authors){
-            expand_query += "authors,"
-        }
-        if(expand_editors){
-            expand_query += "editors,"
-        }
-        expand_query = expand_query.substring(0, expand_query.length -1);
-
-        const response = await fetch(`/api/projects/${project_id}/sections/${section_id}?${expand_query}`, {
-            method: 'GET',
-            headers: {
-                'Content-Type': 'application/json'
-            }
-        });
-
-        const data = await unwrap<APISectionResult>(response, "get template");
-        if (!data) {
-            throw new Error('No data received');
-        }
-        return data;
-    }
-    async function patch_section(project_id: string, section_id: string, data: PatchSection){
-        const response = await fetch(`/api/projects/${project_id}/sections/${section_id}`, {
-            method: 'PATCH',
-            headers: {
-                'Content-Type': 'application/json'
-            },
-            body: JSON.stringify(data)
-        });
-
-        return await unwrap<any>(response, "update section");
-    }
-    async function delete_section(project_id: string, section_id: string){
-        const response = await fetch(`/api/projects/${project_id}/sections/${section_id}`, {
-            method: 'DELETE',
-            headers: {
-                'Content-Type': 'application/json'
-            }
-        });
-
-        return await unwrap<any>(response, "delete section");
-    }
-    async function move_section_after(project_id: string, section_id: string, after_id: string){
-        const response = await fetch(`/api/projects/${project_id}/sections/${section_id}/move/after/${after_id}` ,{
-            method: 'PUT',
-            headers: {
-                'Content-Type': 'application/json'
-            }
-        });
-        return await unwrap<any>(response, "move section after");
-    }
-    async function move_section_child_of(project_id: string, section_id: string, parent_id: string){
-        const response = await fetch(`/api/projects/${project_id}/sections/${section_id}/move/child_of/${parent_id}` ,{
-            method: 'PUT',
-            headers: {
-                'Content-Type': 'application/json'
-            }
-        });
-        return await unwrap<any>(response, "move section as child");
-    }
-    return{
-        read_section,
-        patch_section,
-        delete_section,
-        move_section_after,
-        move_section_child_of
-    }
-}
-
 function slugify(text: string): string {
     return text
         .trim() // trim leading and trailing spaces
@@ -1908,27 +1737,6 @@ export function EditorAPI(){
         return await unwrap<APIProjectData>(response, "get project");
     }
 
-    /**
-     * Patch parts of a project.
-     *
-     * PATCH /api/projects/<project_id>
-     * Body matches the backend's PatchProjectData (fields are optional/nullable).
-     *
-     * Note: The backend returns an APIResponse<()> (no payload). We return null on success.
-     */
-    async function patchProject(
-        project_id: string,
-        patch: any
-    ): Promise<null> {
-        const response = await fetch(`/api/projects/${project_id}`, {
-            method: 'PATCH',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(patch)
-        });
-
-        return await unwrap<null>(response, "patch project") ?? null;
-    }
-
     async function getCslStyles(): Promise<string[]> {
         const response = await fetch(`/api/csl/styles`, {
             method: 'GET',
@@ -2003,7 +1811,6 @@ export function EditorAPI(){
 
     return {
         getProject,
-        patchProject,
         getCslStyles,
         searchGnd,
         uploadToProject,

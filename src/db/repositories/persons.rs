@@ -356,7 +356,8 @@ pub async fn promote_to_team(pool: &PgPool, id: Uuid) -> Result<(), DbError> {
 /// Lists every project (and, for sections below the root sections, section) that links to the
 /// person. `role` is the path of the field holding the link (e.g. `authors`).
 pub async fn usage(pool: &PgPool, id: Uuid) -> Result<Vec<PersonUsage>, DbError> {
-    let rows: Vec<(
+    /// project id and title, section id, parent id, view and values, field path
+    type UsageRow = (
         Uuid,
         String,
         Uuid,
@@ -364,7 +365,8 @@ pub async fn usage(pool: &PgPool, id: Uuid) -> Result<Vec<PersonUsage>, DbError>
         String,
         Json<FieldValues>,
         String,
-    )> = sqlx::query_as(
+    );
+    let rows: Vec<UsageRow> = sqlx::query_as(
         "SELECT pr.id, pr.title, s.id, s.parent_id, s.view, s.field_values, l.field_path
              FROM project_section_persons l
              JOIN project_sections s ON s.id = l.section_id
@@ -379,9 +381,8 @@ pub async fn usage(pool: &PgPool, id: Uuid) -> Result<Vec<PersonUsage>, DbError>
     let mut layouts: HashMap<Uuid, TemplateLayout> = HashMap::new();
     let mut usages = Vec::with_capacity(rows.len());
     for (project_id, project_title, section_id, parent_id, view, Json(values), field_path) in rows {
-        if !layouts.contains_key(&project_id) {
-            let layout = project_sections::layout_for(pool, project_id).await?;
-            layouts.insert(project_id, layout);
+        if let std::collections::hash_map::Entry::Vacant(entry) = layouts.entry(project_id) {
+            entry.insert(project_sections::layout_for(pool, project_id).await?);
         }
         let section = Section {
             id: section_id,

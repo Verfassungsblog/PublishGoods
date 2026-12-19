@@ -150,7 +150,7 @@ pub async fn prepare_project_v2(
     let citations = render_citations_with(
         &project.bibliography,
         csl_style.as_deref(),
-        citation_language.map(|l| l.as_tag()).as_deref(),
+        citation_language.map(|l| l.as_tag()),
         ctx.csl_data,
     );
 

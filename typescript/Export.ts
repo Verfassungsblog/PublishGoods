@@ -1,7 +1,6 @@
 import {
     ExportAPI,
     NewLocalRenderingRequest,
-    ProjectAPI,
     ProjectTemplateV2,
     TreeNode,
     ViewsAPI,
@@ -16,7 +15,6 @@ pdfjs.GlobalWorkerOptions.workerSrc =
     '/js/pdf.worker.mjs';
 
 let template_api = TemplateAPI();
-let project_api = ProjectAPI();
 let export_api = ExportAPI();
 let checker_timer: string | number | NodeJS.Timeout = null;
 

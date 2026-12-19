@@ -3,7 +3,6 @@ use crate::permissions::AuthorizedProject;
 use crate::projects::websocket::WebsocketManager;
 use crate::session::session_guard::Session;
 use crate::settings::Settings;
-use crate::storage::project_storage::sections::Section;
 use crate::utils::api_helpers::APIResult;
 use bincode::{Decode, Encode};
 use rocket::State;
@@ -16,7 +15,6 @@ use serde::{Deserialize, Serialize};
 pub mod bibliography;
 pub mod get;
 pub mod patch;
-pub mod sections;
 pub mod views;
 
 /// Delete project
@@ -74,96 +72,6 @@ where
             },
         }
     }
-}
-
-/// GET /api/projects/<project_id>/contents
-/// Returns a list of all contents (sections or toc placeholder) in the project
-/// Strips out the inner content of ContentBlocks
-#[get("/api/projects/<project_id>/contents")]
-pub async fn get_project_contents(
-    project_id: String,
-    _session: Session,
-    pool: &State<sqlx::PgPool>,
-) -> APIResult<Vec<Section>> {
-    let project_id = uuid::Uuid::parse_str(&project_id)?;
-    let contents =
-        crate::db::repositories::sections::get_tree_for_project(pool.inner(), project_id).await?;
-    Ok(contents.into())
-}
-
-/// POST /api/projects/<project_id>/contents
-/// Add a new section to the project
-#[post("/api/projects/<project_id>/contents", data = "<content>")]
-pub async fn add_content(
-    project_id: String,
-    _session: Session,
-    settings: &State<Settings>,
-    pool: &State<sqlx::PgPool>,
-    content: Json<Section>,
-) -> APIResult<Section> {
-    let project_id = uuid::Uuid::parse_str(&project_id)?;
-
-    // Check if Section or Toc, generate uuid if section
-    let mut content = content.into_inner();
-    if content.id.is_none() {
-        content.id = Some(uuid::Uuid::new_v4());
-    }
-
-    // Insert new content block at the end
-    crate::db::repositories::sections::insert_at_end(
-        pool.inner(),
-        settings.inner(),
-        project_id,
-        None,
-        &content,
-    )
-    .await?;
-
-    //Return inserted content block
-    Ok(content.into())
-}
-
-/// PUT /api/projects/<project_id>/contents/<content_id>/move/after/<after_id>
-/// Move a section or toc after another section or toc
-#[put("/api/projects/<project_id>/contents/<content_id>/move/after/<after_id>")]
-pub async fn move_content_after(
-    project_id: String,
-    content_id: String,
-    after_id: String,
-    _session: Session,
-    pool: &State<sqlx::PgPool>,
-) -> APIResult<()> {
-    let content_id = uuid::Uuid::parse_str(&content_id)?;
-    let after_id = uuid::Uuid::parse_str(&after_id)?;
-    let project_id = uuid::Uuid::parse_str(&project_id)?;
-
-    crate::db::repositories::sections::move_after(pool.inner(), project_id, content_id, after_id)
-        .await?;
-    Ok(().into())
-}
-
-/// PUT /api/projects/<project_id>/contents/<content_id>/move/child_of/<parent_id>
-/// Move a section or toc to be a child of another section or toc. It will be the first child.
-#[put("/api/projects/<project_id>/contents/<content_id>/move/child_of/<parent_id>")]
-pub async fn move_content_child_of(
-    project_id: String,
-    content_id: String,
-    parent_id: String,
-    _session: Session,
-    pool: &State<sqlx::PgPool>,
-) -> APIResult<()> {
-    let content_id = uuid::Uuid::parse_str(&content_id)?;
-    let parent_id = uuid::Uuid::parse_str(&parent_id)?;
-    let project_id = uuid::Uuid::parse_str(&project_id)?;
-
-    crate::db::repositories::sections::move_child_of(
-        pool.inner(),
-        project_id,
-        content_id,
-        parent_id,
-    )
-    .await?;
-    Ok(().into())
 }
 
 #[derive(FromForm)]

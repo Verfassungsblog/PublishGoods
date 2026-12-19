@@ -487,13 +487,11 @@ fn add_missing_docs(fields: &[Field], values: &mut FieldValues) -> bool {
     let mut changed = false;
     for field in fields {
         match &field.field_type {
-            FieldType::BlockEditor => {
-                if !values.0.contains_key(&field.name) {
-                    values
-                        .0
-                        .insert(field.name.clone(), FieldValue::Yrs(Uuid::new_v4()));
-                    changed = true;
-                }
+            FieldType::BlockEditor if !values.0.contains_key(&field.name) => {
+                values
+                    .0
+                    .insert(field.name.clone(), FieldValue::Yrs(Uuid::new_v4()));
+                changed = true;
             }
             FieldType::FieldGroup { fields } => {
                 let group = values

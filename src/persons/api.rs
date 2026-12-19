@@ -599,6 +599,26 @@ mod integration_tests {
         Ok(())
     }
 
+    /// The id of the `metadata` root section of the project
+    async fn metadata_section(client: &Client, project: Uuid) -> String {
+        let tree: Value = client
+            .get(format!("/api/projects/{project}/tree"))
+            .dispatch()
+            .await
+            .into_json()
+            .await
+            .unwrap();
+        tree["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|node| node["view"] == "metadata")
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
     #[sqlx::test]
     async fn deleting_a_used_person_needs_confirmation_and_keeps_the_credit(
         pool: PgPool,
@@ -608,23 +628,7 @@ mod integration_tests {
         let id: Uuid = body["data"]["id"].as_str().unwrap().parse().unwrap();
 
         // link the person to the project through the real endpoints
-        let tree: Value = w
-            .alice
-            .get(format!("/api/projects/{}/tree", w.project))
-            .dispatch()
-            .await
-            .into_json()
-            .await
-            .unwrap();
-        let metadata = tree["data"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|node| node["view"] == "metadata")
-            .unwrap()["id"]
-            .as_str()
-            .unwrap()
-            .to_string();
+        let metadata = metadata_section(&w.alice, w.project).await;
         let response = w
             .alice
             .patch(format!("/api/projects/{}/sections", w.project))
@@ -766,39 +770,40 @@ mod integration_tests {
         let (_, theirs) = create(&w.bob, json!({"Team": w.other_team})).await;
         let (_, private_to_other) = create(&w.bob, json!({"Project": w.other_project})).await;
 
-        let patch = |author: &Value| {
-            w.alice
-                .patch(format!("/api/projects/{}", w.project))
+        let metadata = metadata_section(&w.alice, w.project).await;
+        async fn patch(client: &Client, project: Uuid, section: &str, values: Value) -> Status {
+            client
+                .patch(format!("/api/projects/{project}/sections"))
                 .header(ContentType::JSON)
-                .body(
-                    json!({"metadata": {"authors": [{"PersonUuid": author["data"]["id"]}]}})
-                        .to_string(),
-                )
+                .body(json!({section: values}).to_string())
                 .dispatch()
-        };
-        assert_eq!(patch(&mine).await.status(), Status::Ok);
-        assert_eq!(patch(&theirs).await.status(), Status::NotFound);
-        assert_eq!(patch(&private_to_other).await.status(), Status::NotFound);
+                .await
+                .status()
+        }
+        let authors = |author: &Value| json!({"authors": {"type": "persons", "value": [{"PersonUuid": author["data"]["id"]}]}});
+        let p = w.project;
+        assert_eq!(
+            patch(&w.alice, p, &metadata, authors(&mine)).await,
+            Status::Ok
+        );
+        assert_eq!(
+            patch(&w.alice, p, &metadata, authors(&theirs)).await,
+            Status::NotFound
+        );
+        assert_eq!(
+            patch(&w.alice, p, &metadata, authors(&private_to_other)).await,
+            Status::NotFound
+        );
 
         // free-text names are always fine
-        let response = w
-            .alice
-            .patch(format!("/api/projects/{}", w.project))
-            .header(ContentType::JSON)
-            .body(json!({"metadata": {"editors": [{"NameString": "Guest"}]}}).to_string())
-            .dispatch()
-            .await;
-        assert_eq!(response.status(), Status::Ok);
+        let editors = json!({"editors": {"type": "persons", "value": [{"NameString": "Guest"}]}});
+        assert_eq!(
+            patch(&w.alice, p, &metadata, editors.clone()).await,
+            Status::Ok
+        );
 
         // and a user outside the project's team can't patch it at all
-        let response = w
-            .bob
-            .patch(format!("/api/projects/{}", w.project))
-            .header(ContentType::JSON)
-            .body(json!({"name": "Hijacked"}).to_string())
-            .dispatch()
-            .await;
-        assert_eq!(response.status(), Status::NotFound);
+        assert_eq!(patch(&w.bob, p, &metadata, editors).await, Status::NotFound);
         Ok(())
     }
 }

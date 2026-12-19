@@ -254,8 +254,8 @@ pub async fn get_section(
     let persons = if expand.is_some_and(|expand| expand.split(',').any(|e| e == "persons")) {
         let mut persons = HashMap::new();
         for id in project_sections::person_ids(&values) {
-            if !persons.contains_key(&id) {
-                persons.insert(id, persons_repo::get(pool, id).await?);
+            if let std::collections::hash_map::Entry::Vacant(entry) = persons.entry(id) {
+                entry.insert(persons_repo::get(pool, id).await?);
             }
         }
         Some(persons)
