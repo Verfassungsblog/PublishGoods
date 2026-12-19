@@ -1,8 +1,8 @@
-use crate::db::repositories::templates;
+use crate::db::repositories::{project_sections, templates};
 use crate::permissions::AuthorizedProject;
+use crate::projects::websocket::WebsocketManager;
 use crate::session::session_guard::Session;
 use crate::settings::Settings;
-use crate::storage::project_storage::sections::Section;
 use crate::utils::api_helpers::APIResult;
 use bincode::{Decode, Encode};
 use rocket::State;
@@ -15,35 +15,27 @@ use serde::{Deserialize, Serialize};
 pub mod bibliography;
 pub mod get;
 pub mod patch;
-pub mod sections;
+pub mod views;
 
 /// Delete project
 /// DELETE /api/projects/<project_id>
-#[delete("/api/projects/<project_id>")]
+#[delete("/api/projects/<_>")]
 pub async fn delete_project(
-    project_id: String,
-    _session: Session,
+    auth: AuthorizedProject,
     settings: &State<Settings>,
+    websocket_manager: &State<std::sync::Arc<WebsocketManager>>,
     pool: &State<sqlx::PgPool>,
 ) -> APIResult<()> {
-    let project_id = uuid::Uuid::parse_str(&project_id)?;
+    let project_id = auth.id;
     let pool = pool.inner();
 
-    // Section CRDT content lives in a flat directory keyed by section id, untouched by the
+    // Document contents live in a flat directory keyed by document id, untouched by the
     // cascading SQL delete below — enumerate and remove those files first. If the lookup
     // fails we bail out here rather than deleting the project anyway: doing so with an
     // (incorrectly) empty id list would orphan the on-disk content files with no DB row left
     // to ever reference them again for cleanup.
-    let section_ids =
-        crate::db::repositories::sections::get_all_ids_for_project(pool, project_id).await?;
-    for section_id in section_ids {
-        if let Err(e) = crate::db::section_content::delete(settings.inner(), section_id).await {
-            warn!(
-                "Couldn't delete CRDT content file for section {}: {}",
-                section_id, e
-            );
-        }
-    }
+    let docs = project_sections::all_doc_ids(pool, project_id).await?;
+    views::delete_docs(settings.inner(), websocket_manager.inner(), &docs).await;
 
     crate::db::repositories::projects::delete(pool, project_id).await?;
 
@@ -80,96 +72,6 @@ where
             },
         }
     }
-}
-
-/// GET /api/projects/<project_id>/contents
-/// Returns a list of all contents (sections or toc placeholder) in the project
-/// Strips out the inner content of ContentBlocks
-#[get("/api/projects/<project_id>/contents")]
-pub async fn get_project_contents(
-    project_id: String,
-    _session: Session,
-    pool: &State<sqlx::PgPool>,
-) -> APIResult<Vec<Section>> {
-    let project_id = uuid::Uuid::parse_str(&project_id)?;
-    let contents =
-        crate::db::repositories::sections::get_tree_for_project(pool.inner(), project_id).await?;
-    Ok(contents.into())
-}
-
-/// POST /api/projects/<project_id>/contents
-/// Add a new section to the project
-#[post("/api/projects/<project_id>/contents", data = "<content>")]
-pub async fn add_content(
-    project_id: String,
-    _session: Session,
-    settings: &State<Settings>,
-    pool: &State<sqlx::PgPool>,
-    content: Json<Section>,
-) -> APIResult<Section> {
-    let project_id = uuid::Uuid::parse_str(&project_id)?;
-
-    // Check if Section or Toc, generate uuid if section
-    let mut content = content.into_inner();
-    if content.id.is_none() {
-        content.id = Some(uuid::Uuid::new_v4());
-    }
-
-    // Insert new content block at the end
-    crate::db::repositories::sections::insert_at_end(
-        pool.inner(),
-        settings.inner(),
-        project_id,
-        None,
-        &content,
-    )
-    .await?;
-
-    //Return inserted content block
-    Ok(content.into())
-}
-
-/// PUT /api/projects/<project_id>/contents/<content_id>/move/after/<after_id>
-/// Move a section or toc after another section or toc
-#[put("/api/projects/<project_id>/contents/<content_id>/move/after/<after_id>")]
-pub async fn move_content_after(
-    project_id: String,
-    content_id: String,
-    after_id: String,
-    _session: Session,
-    pool: &State<sqlx::PgPool>,
-) -> APIResult<()> {
-    let content_id = uuid::Uuid::parse_str(&content_id)?;
-    let after_id = uuid::Uuid::parse_str(&after_id)?;
-    let project_id = uuid::Uuid::parse_str(&project_id)?;
-
-    crate::db::repositories::sections::move_after(pool.inner(), project_id, content_id, after_id)
-        .await?;
-    Ok(().into())
-}
-
-/// PUT /api/projects/<project_id>/contents/<content_id>/move/child_of/<parent_id>
-/// Move a section or toc to be a child of another section or toc. It will be the first child.
-#[put("/api/projects/<project_id>/contents/<content_id>/move/child_of/<parent_id>")]
-pub async fn move_content_child_of(
-    project_id: String,
-    content_id: String,
-    parent_id: String,
-    _session: Session,
-    pool: &State<sqlx::PgPool>,
-) -> APIResult<()> {
-    let content_id = uuid::Uuid::parse_str(&content_id)?;
-    let parent_id = uuid::Uuid::parse_str(&parent_id)?;
-    let project_id = uuid::Uuid::parse_str(&project_id)?;
-
-    crate::db::repositories::sections::move_child_of(
-        pool.inner(),
-        project_id,
-        content_id,
-        parent_id,
-    )
-    .await?;
-    Ok(().into())
 }
 
 #[derive(FromForm)]
@@ -336,8 +238,11 @@ pub async fn set_project_template(
 ) -> APIResult<()> {
     let template_id = template_id.into_inner();
     let project_id = auth.id;
-    crate::db::repositories::projects::update_template(pool.inner(), project_id, Some(template_id))
-        .await?;
+    let pool = pool.inner();
+    crate::db::repositories::projects::update_template(pool, project_id, Some(template_id)).await?;
+    // Sections the new layout requires are created, the ones it doesn't know are kept as orphans
+    let layout = project_sections::layout_for(pool, project_id).await?;
+    project_sections::reconcile(pool, project_id, &layout).await?;
     Ok(().into())
 }
 

@@ -1,0 +1,11 @@
+{{!-- The form of a section (see typescript/Editor/Views/ViewForm.ts). Expects `title`, `description`
+  and `orphaned`; the field rows are added by ViewForm.ts into .view-form-fields. --}}
+<div class="view-form" data-section-id="{{id}}">
+    <h2 class="view-form-title">{{title}}</h2>
+    {{#if description}}<p class="view-form-description text-muted">{{description}}</p>{{/if}}
+    {{#if orphaned}}
+        <div class="alert alert-warning">This section doesn't fit the template of the project any more.
+            Its values are kept, switching back to the previous template shows them again.</div>
+    {{/if}}
+    <div class="view-form-fields"></div>
+</div>

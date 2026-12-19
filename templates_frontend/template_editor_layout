@@ -1,0 +1,13 @@
+{{!-- Layout of the template: the views of its projects as JSON (see typescript/TemplateEditor.ts show_layout) --}}
+<div class="template_editor_layout">
+    <h2>Layout</h2>
+    <p class="text-muted">
+        The views of the template's projects: <code>root_views</code> are the sections every project has,
+        <code>views</code> define their fields, <code>sub_views</code> and the sections users may add
+        (<code>addable_views</code>). Projects pick up changes when they are opened: missing sections are
+        created, values of removed fields are hidden but kept, switching back shows them again.
+    </p>
+    <div id="template_editor_layout_editor" class="template_editor_layout_editor"></div>
+    <div id="template_editor_layout_errors" class="alert alert-danger mt-2 hide"></div>
+    <button class="btn btn-primary mt-2" id="template_editor_layout_save_btn" disabled>Save layout</button>
+</div>

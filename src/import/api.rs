@@ -26,6 +26,8 @@ pub struct FileUpload<'r> {
     bib_file: Option<TempFile<'r>>,
     /// Unique identifier for the project
     project_id: String,
+    /// Section to add the imported sections to, the default target of the layout if missing
+    parent_section_id: Option<String>,
     /// Whether footnotes should be converted to endnotes during processing
     convert_footnotes_to_endnotes: bool,
     shift_headings_up: bool,
@@ -46,6 +48,9 @@ pub enum WordpressImportData {
 pub struct WordpressImportRequest {
     /// The unique identifier of the target project
     project_id: Uuid,
+    /// Section to add the imported sections to, the default target of the layout if missing
+    #[serde(default)]
+    parent_section_id: Option<Uuid>,
     /// Data to be imported
     data: WordpressImportData,
     /// Whether to convert footnotes to endnotes in final output
@@ -110,11 +115,18 @@ pub async fn import_from_upload(
     };
 
     let project_id = Uuid::parse_str(&upload.project_id)?;
+    let parent_section_id = upload
+        .parent_section_id
+        .as_deref()
+        .filter(|id| !id.is_empty())
+        .map(Uuid::parse_str)
+        .transpose()?;
 
     let id = Uuid::new_v4();
     let import_job = ImportJob {
         id,
         project_id,
+        parent_section_id,
         convert_footnotes_to_endnotes: upload.convert_footnotes_to_endnotes,
         shift_headings_up: upload.shift_headings_up,
         convert_links: upload.convert_links,
@@ -165,6 +177,7 @@ pub async fn import_from_wordpress(
     let import_job = ImportJob {
         id,
         project_id: job.project_id,
+        parent_section_id: job.parent_section_id,
         convert_footnotes_to_endnotes: job.endnotes,
         shift_headings_up: job.shift_headings,
         convert_links: job.convert_links,

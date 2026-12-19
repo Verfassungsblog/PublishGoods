@@ -8,8 +8,10 @@ pub mod api_keys;
 pub mod bibliography;
 pub mod folders;
 pub mod persons;
+pub mod project_sections;
 pub mod projects;
 pub mod sections;
+pub mod template_remotes;
 pub mod templates;
 pub mod users;
 
@@ -46,6 +48,9 @@ impl From<sqlx::Error> for DbError {
                 Some("person_id_or_name") | Some("person_scope") => {
                     DbError::Conflict(db_err.message().to_string())
                 }
+                Some("project_section_persons_person_id_fkey") => DbError::Conflict(
+                    "the person doesn't exist or is still referenced by sections".to_string(),
+                ),
                 Some(c) if db_err.is_unique_violation() => {
                     DbError::Conflict(format!("{} already in use", c))
                 }

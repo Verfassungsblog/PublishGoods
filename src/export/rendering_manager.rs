@@ -1,8 +1,7 @@
-use crate::db::repositories::{bibliography, projects, sections, templates};
-use crate::export::preprocessing::prepare_project;
+use crate::db::repositories::{bibliography, project_sections, projects, templates};
+use crate::export::prepare_v2::{DocSource, ExportProject, PrepareContext, prepare_project_v2};
 use crate::export::zip::create_zip_from_bytes;
 use crate::settings::{ExportServer, Settings};
-use crate::storage::project_storage::ProjectData;
 use crate::utils::csl::CslData;
 use crate::utils::timeout::{limit_from_seconds, with_timeout};
 use serde::{Deserialize, Serialize};
@@ -17,13 +16,13 @@ use tokio_rustls::rustls::pki_types::ServerName;
 use tokio_rustls::{TlsConnector, TlsStream};
 use vb_exchange::export_formats::ExportFormat;
 use vb_exchange::{
-    CommunicationError, FilesOnMemoryOrHarddrive, Message, RenderingError, RenderingRequest,
+    CommunicationError, FilesOnMemoryOrHarddrive, Message, RenderingError, RenderingRequestV2,
     RenderingStatus, TemplateContents, TemplateDataResult, read_message, send_message,
 };
 
 #[derive(Default, Serialize, Deserialize)]
 /// Unprepared Rendering Request, send by User.
-/// Gets prepared & converted to a [vb_exchange::RenderingRequest]
+/// Gets prepared & converted to a [vb_exchange::RenderingRequestV2]
 pub struct LocalRenderingRequest {
     /// Randomly generated uuid
     pub request_id: uuid::Uuid,
@@ -42,8 +41,10 @@ pub struct LocalRenderingRequest {
 pub struct RenderingJob {
     /// Id under which status updates are stored in [`RenderingManager::requests_archive`]
     pub request_id: uuid::Uuid,
-    /// The project to render. `template_id` must reference an existing template.
-    pub project_data: ProjectData,
+    /// The project to render. `info.template_id` must reference an existing template.
+    pub project: ExportProject,
+    /// The contents of the project's block editors
+    pub docs: DocSource,
     /// Directory containing the files uploaded to the project
     pub uploads_dir: PathBuf,
     /// list of section ids to be prepared, or None if all should be prepared
@@ -222,43 +223,40 @@ impl RenderingManager {
             .await
             .map_err(|_| RenderingError::ProjectNotFound)?
             .ok_or(RenderingError::TemplateNotFound)?;
-        let metadata = projects::get_metadata(pool, request.project_id)
+        let layout = project_sections::layout_for(pool, request.project_id)
             .await
             .map_err(|_| RenderingError::ProjectNotFound)?;
-        let settings = projects::get_settings(pool, request.project_id)
+        // sections the layout requires but the project lacks yet are created first
+        let views = project_sections::reconcile(pool, request.project_id, &layout)
             .await
             .map_err(|_| RenderingError::ProjectNotFound)?;
-        let project_sections = sections::get_tree_for_project_with_content(
-            pool,
-            &rendering_manager.settings,
-            request.project_id,
-        )
-        .await
-        .map_err(|_| RenderingError::ProjectNotFound)?;
-        let bib = bibliography::get_all_for_project(pool, request.project_id)
+        let bibliography = bibliography::get_all_for_project(pool, request.project_id)
             .await
             .map_err(|_| RenderingError::ProjectNotFound)?;
 
-        let project_data: ProjectData = ProjectData {
-            name: title,
-            description,
-            template_id,
-            last_interaction: 0,
-            metadata: Some(metadata),
-            settings: Some(settings),
-            sections: project_sections,
-            bibliography: bib,
+        let project = ExportProject {
+            info: vb_exchange::projects::PreparedProjectInfo {
+                id: request.project_id,
+                title,
+                description,
+                template_id,
+            },
+            layout,
+            views,
+            bibliography,
         };
 
         let uploads_dir = PathBuf::from(format!(
             "{}/projects/{}/uploads",
             rendering_manager.settings.data_path, request.project_id
         ));
+        let data_path = rendering_manager.settings.data_path.clone();
         Self::prepare_and_send(
             rendering_manager,
             RenderingJob {
                 request_id: request.request_id,
-                project_data,
+                project,
+                docs: DocSource::Files { data_path },
                 uploads_dir,
                 sections: request.sections,
                 export_formats: request.export_formats,
@@ -269,7 +267,7 @@ impl RenderingManager {
         .await
     }
 
-    /// Prepares `job.project_data` for rendering, packs its uploads, sends everything to the next
+    /// Prepares `job.project` for rendering, packs its uploads, sends everything to the next
     /// available rendering server and waits until the rendering finished or failed.
     ///
     /// Status updates and the final result are stored in `requests_archive` under `job.request_id`.
@@ -277,8 +275,7 @@ impl RenderingManager {
         rendering_manager: Arc<RenderingManager>,
         job: RenderingJob,
     ) -> Result<(), RenderingError> {
-        let template_id = job.project_data.template_id;
-        let project_data = job.project_data;
+        let template_id = job.project.info.template_id;
 
         // Get current version id of the template
         let template_version_id = match templates::get(&rendering_manager.pool, template_id).await {
@@ -288,6 +285,8 @@ impl RenderingManager {
 
         let RenderingJob {
             request_id,
+            project,
+            docs,
             uploads_dir,
             sections,
             export_formats,
@@ -299,15 +298,24 @@ impl RenderingManager {
         // Prepare project and pack uploaded files
         let preprocessing_timeout = rendering_manager.settings.rendering_preprocessing_timeout;
         let preprocessing = async {
-            let prepared_project = prepare_project(
-                project_data,
-                rendering_manager.pool.clone(),
-                rendering_manager.csl_data.clone(),
-                sections,
-                &uploads_dir,
-                &persons,
+            let prepared_project = prepare_project_v2(
+                project,
+                &PrepareContext {
+                    pool: &rendering_manager.pool,
+                    csl_data: &rendering_manager.csl_data,
+                    docs: &docs,
+                    uploads_dir: &uploads_dir,
+                    in_memory_persons: &persons,
+                    filter: sections.as_deref(),
+                },
             )
-            .await?;
+            .await;
+            for warning in &prepared_project.warnings {
+                debug!("Rendering request {request_id}: {warning}");
+            }
+            let context = serde_json::to_string(&prepared_project).map_err(|e| {
+                RenderingError::Other(format!("Couldn't serialize the project: {e}"))
+            })?;
 
             // Check if upload directory exists:
             let uploads = if uploads_dir.exists() {
@@ -319,9 +327,9 @@ impl RenderingManager {
             } else {
                 Vec::new()
             };
-            Ok::<_, RenderingError>((prepared_project, uploads))
+            Ok::<_, RenderingError>((context, uploads))
         };
-        let (prepared_project, uploads) =
+        let (context, uploads) =
             with_timeout(limit_from_seconds(preprocessing_timeout), preprocessing)
                 .await
                 .map_err(|_| {
@@ -335,9 +343,9 @@ impl RenderingManager {
                     ))
                 })??;
 
-        let request = RenderingRequest {
+        let request = RenderingRequestV2 {
             request_id,
-            prepared_project,
+            context,
             project_uploaded_files: FilesOnMemoryOrHarddrive::Memory(uploads),
             template_id,
             template_version_id,
@@ -491,12 +499,12 @@ impl RenderingManager {
     }
     async fn send_to_server(
         mut tls_stream: TlsStream<TcpStream>,
-        request: RenderingRequest,
+        request: RenderingRequestV2,
         rendering_manager: Arc<RenderingManager>,
         result_dir: Option<PathBuf>,
     ) -> Result<(), RenderingError> {
         let request_id = request.request_id;
-        if let Err(_) = send_message(&mut tls_stream, Message::RenderingRequest(request)).await {
+        if let Err(_) = send_message(&mut tls_stream, Message::RenderingRequestV2(request)).await {
             return Err(RenderingError::CommunicationError);
         }
         debug!("Request sent to server.");

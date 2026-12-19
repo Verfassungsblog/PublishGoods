@@ -29,17 +29,6 @@ export async function send_set_project_template(project_id: string, template_id:
     return await unwrap<any>(response, "set project template");
 }
 
-export async function send_update_content_blocks(project_id: string, section_path: string, data: any) {
-    const response = await fetch(`/api/projects/` + project_id + `/sections/` + section_path + "/content_blocks/", {
-        method: 'PUT',
-        headers: {
-            'Content-Type': 'application/json'
-        },
-        body: JSON.stringify(data)
-    });
-    return await unwrap<any>(response, "update content block");
-}
-
 export async function send_get_content_blocks(project_id: string, section_path: string) {
     const response = await fetch(`/api/projects/` + project_id + `/sections/` + section_path + "/content_blocks/", {
         method: 'GET',
@@ -178,15 +167,20 @@ export function apiErrorToString(error: ApiError): string {
     return errorMessage ? `${errorMessage}` : errorType;
 }
 
-/** Unwraps the `{data}`/`{error}` envelope shared by the API endpoints; `action` names the request in error messages. */
+/** Unwraps the `{data}`/`{error}` envelope shared by the API endpoints; `action` names the request in error messages.
+ * Errors carry the server's message if the response has one, also for error statuses. */
 export async function unwrap<T>(response: Response, action: string): Promise<T> {
-    if (!response.ok) {
-        throw new Error(`Failed to ${action}: ${response.status}`);
+    let response_data: ApiResult<T> | null = null;
+    try {
+        response_data = await response.json();
+    } catch (e) {
+        // no JSON body
     }
-    const response_data: ApiResult<T> = await response.json();
-
-    if (response_data.error) {
+    if (response_data && response_data.error) {
         throw new Error(`Failed to ${action}: ${apiErrorToString(response_data.error)}`);
+    }
+    if (!response.ok || !response_data) {
+        throw new Error(`Failed to ${action}: ${response.status}`);
     }
     return response_data.data as T;
 }
@@ -800,85 +794,6 @@ export function BibliographyAPI() {
     };
 }
 
-export function ProjectAPI() {
-    async function read_project_contents(project_id: string) {
-        const response = await fetch(`/api/projects/${project_id}/contents`, {
-            method: 'GET',
-            headers: {
-                'Content-Type': 'application/json'
-            }
-        });
-
-        const data = await unwrap<SectionOrToc[]>(response, "get project contents");
-        if (!data) {
-            throw new Error('No data received');
-        }
-        return data;
-    }
-
-    async function create_section(project_id: string, section: ProjectContentsSection) {
-        const response = await fetch(`/api/projects/${project_id}/contents`, {
-            method: 'POST',
-            headers: {
-                'Content-Type': 'application/json'
-            },
-            // Backend expects a `Section` JSON body (not `{Section: ...}`)
-            body: JSON.stringify(section)
-        });
-
-        if (!response.ok) {
-            let details = '';
-            try{
-                details = await response.text();
-            }catch(_e){
-                details = '';
-            }
-            throw new Error(`Failed to create section: ${response.status}${details ? ` (${details})` : ''}`);
-        }
-
-        const response_data: ApiResult<ProjectContentsSection> = await response.json();
-
-        if (response_data.error) {
-            throw new Error(`Failed to create section: ${apiErrorToString(response_data.error)}`);
-        }
-        if (!response_data.data) {
-            throw new Error('No data received');
-        }
-
-        return response_data.data;
-    }
-
-    async function create_default_section(project_id: string, title: string = 'New Section') {
-        const section: ProjectContentsSection = {
-            css_classes: [],
-            sub_sections: [],
-            content: [],
-            visible_in_toc: true,
-            metadata: {
-                title,
-                toc_title_subtitle_override: null,
-                subtitle: null,
-                authors: [],
-                editors: [],
-                web_url: null,
-                identifiers: [],
-                published: null,
-                last_changed: null,
-                lang: null,
-                custom_fields: {}
-            }
-        };
-
-        return create_section(project_id, section);
-    }
-
-    return {
-        read_project_contents,
-        create_section,
-        create_default_section
-    }
-}
-
 export type NewLocalRenderingRequest = {
     // id of the project to render
     project_id: string,
@@ -1048,6 +963,69 @@ export function ExportAPI(){
     return{send_new_rendering_request, get_request_status}
 }
 
+export type GitTransport = "ssh" | "https";
+
+export interface GitRemote {
+    url: string;
+    branch: string;
+    auto_push: boolean;
+    transport: GitTransport | null;
+    public_key: string;
+    host_key_fingerprint: string | null;
+    last_push_at: string | null;
+    last_pull_at: string | null;
+}
+
+export interface GitLogEntry {
+    operation: "push" | "pull";
+    success: boolean;
+    /** Why the operation failed. */
+    message: string | null;
+    created_at: string;
+}
+
+export interface GitStatus {
+    remote: GitRemote | null;
+    head: string | null;
+    ahead: number | null;
+    behind: number | null;
+    /** The last pushes and pulls, newest first. */
+    log: GitLogEntry[];
+}
+
+export interface GitRemoteSettings {
+    url: string;
+    branch: string;
+    auto_push: boolean;
+}
+
+export type GitPullOutcome = { status: "up_to_date" | "local_ahead" | "fast_forwarded" | "replaced" | "diverged" };
+export type GitPushOutcome = { status: "pushed" } | { status: "rejected", message: string };
+
+/** API of a template's git remote. Errors carry the server's message (e.g. why the remote refused). */
+export function TemplateGitAPI() {
+    async function request<T>(action: string, method: string, url: string, body?: object): Promise<T> {
+        const response = await fetch(url, {
+            method: method,
+            headers: {
+                'Content-Type': 'application/json'
+            },
+            body: body === undefined ? undefined : JSON.stringify(body)
+        });
+        return unwrap<T>(response, action);
+    }
+
+    return {
+        status: (template_id: string) => request<GitStatus>('load the git status', 'GET', `/api/templates/${template_id}/git`),
+        set_remote: (template_id: string, settings: GitRemoteSettings) => request<GitRemote>('save the remote', 'PUT', `/api/templates/${template_id}/git/remote`, settings),
+        delete_remote: (template_id: string) => request<null>('remove the remote', 'DELETE', `/api/templates/${template_id}/git/remote`),
+        regenerate_key: (template_id: string) => request<GitRemote>('generate a new key', 'POST', `/api/templates/${template_id}/git/remote/key`),
+        forget_host_key: (template_id: string) => request<null>('reset the host key', 'DELETE', `/api/templates/${template_id}/git/remote/host_key`),
+        pull: (template_id: string, replace_local: boolean) => request<GitPullOutcome>('pull', 'POST', `/api/templates/${template_id}/git/pull`, {replace_local}),
+        push: (template_id: string, force: boolean) => request<GitPushOutcome>('push', 'POST', `/api/templates/${template_id}/git/push`, {force}),
+    }
+}
+
 export function TemplateAPI() {
 
     async function read_template(template_id: string) {
@@ -1063,6 +1041,19 @@ export function TemplateAPI() {
             throw new Error('No data received');
         }
         return data;
+    }
+
+    /** Sets the template's name and description only, see `update_template_metadata` in the API. */
+    async function update_template_metadata(template_id: string, name: string, description: string) {
+        const response = await fetch(`/api/templates/${template_id}/metadata`, {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json'
+            },
+            body: JSON.stringify({name, description})
+        });
+
+        return await unwrap<null>(response, "update template");
     }
 
     async function update_template(template: ProjectTemplateV2) {
@@ -1415,6 +1406,7 @@ export function TemplateAPI() {
     return {
         read_template,
         update_template,
+        update_template_metadata,
         create_folder,
         upload_file,
         list_global_assets,
@@ -1437,87 +1429,6 @@ export function TemplateAPI() {
         move_export_step_after,
         list_export_steps,
         change_export_format_metadata
-    }
-}
-
-export function SectionAPI(){
-    /**
-     * Requests the data for a section
-     *
-     * @param project_id
-     * @param section_id
-     * @param expand_authors boolean, if true also adds details for authors
-     * @param expand_editors boolean, if true also adds details for editors
-     */
-    async function read_section(project_id: string, section_id: string, expand_authors: boolean, expand_editors: boolean) {
-        let expand_query = "expand=";
-
-        if(expand_authors){
-            expand_query += "authors,"
-        }
-        if(expand_editors){
-            expand_query += "editors,"
-        }
-        expand_query = expand_query.substring(0, expand_query.length -1);
-
-        const response = await fetch(`/api/projects/${project_id}/sections/${section_id}?${expand_query}`, {
-            method: 'GET',
-            headers: {
-                'Content-Type': 'application/json'
-            }
-        });
-
-        const data = await unwrap<APISectionResult>(response, "get template");
-        if (!data) {
-            throw new Error('No data received');
-        }
-        return data;
-    }
-    async function patch_section(project_id: string, section_id: string, data: PatchSection){
-        const response = await fetch(`/api/projects/${project_id}/sections/${section_id}`, {
-            method: 'PATCH',
-            headers: {
-                'Content-Type': 'application/json'
-            },
-            body: JSON.stringify(data)
-        });
-
-        return await unwrap<any>(response, "update section");
-    }
-    async function delete_section(project_id: string, section_id: string){
-        const response = await fetch(`/api/projects/${project_id}/sections/${section_id}`, {
-            method: 'DELETE',
-            headers: {
-                'Content-Type': 'application/json'
-            }
-        });
-
-        return await unwrap<any>(response, "delete section");
-    }
-    async function move_section_after(project_id: string, section_id: string, after_id: string){
-        const response = await fetch(`/api/projects/${project_id}/sections/${section_id}/move/after/${after_id}` ,{
-            method: 'PUT',
-            headers: {
-                'Content-Type': 'application/json'
-            }
-        });
-        return await unwrap<any>(response, "move section after");
-    }
-    async function move_section_child_of(project_id: string, section_id: string, parent_id: string){
-        const response = await fetch(`/api/projects/${project_id}/sections/${section_id}/move/child_of/${parent_id}` ,{
-            method: 'PUT',
-            headers: {
-                'Content-Type': 'application/json'
-            }
-        });
-        return await unwrap<any>(response, "move section as child");
-    }
-    return{
-        read_section,
-        patch_section,
-        delete_section,
-        move_section_after,
-        move_section_child_of
     }
 }
 
@@ -1826,27 +1737,6 @@ export function EditorAPI(){
         return await unwrap<APIProjectData>(response, "get project");
     }
 
-    /**
-     * Patch parts of a project.
-     *
-     * PATCH /api/projects/<project_id>
-     * Body matches the backend's PatchProjectData (fields are optional/nullable).
-     *
-     * Note: The backend returns an APIResponse<()> (no payload). We return null on success.
-     */
-    async function patchProject(
-        project_id: string,
-        patch: any
-    ): Promise<null> {
-        const response = await fetch(`/api/projects/${project_id}`, {
-            method: 'PATCH',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(patch)
-        });
-
-        return await unwrap<null>(response, "patch project") ?? null;
-    }
-
     async function getCslStyles(): Promise<string[]> {
         const response = await fetch(`/api/csl/styles`, {
             method: 'GET',
@@ -1921,10 +1811,190 @@ export function EditorAPI(){
 
     return {
         getProject,
-        patchProject,
         getCslStyles,
         searchGnd,
         uploadToProject,
         deleteProjectUpload,
     };
+}
+
+// ---------------------------------------------------------------------------------------------
+// v2 projects: layout-defined views and their section values (src/projects/api/views.rs)
+// ---------------------------------------------------------------------------------------------
+
+export type FieldRole =
+    | "title" | "subtitle" | "authors" | "web_url" | "doi" | "copyright" | "published"
+    | "last_modified" | "language" | "content" | "wp_slug" | "wp_tags"
+    | "citation_language" | "soft_hyphens";
+
+export interface SelectOption {
+    name: string;
+    label?: string;
+    description?: string;
+}
+
+/** A field of a view; `type` selects the widget, the other properties depend on it */
+export interface LayoutField {
+    name: string;
+    label?: string;
+    description?: string;
+    required?: boolean;
+    /** Percent of the row, full width if unset */
+    width?: number;
+    role?: FieldRole;
+    type: string;
+    html?: boolean;
+    lines?: number;
+    floating?: boolean;
+    min?: number;
+    max?: number;
+    step?: number;
+    slider?: boolean;
+    options?: SelectOption[];
+    allow_other?: boolean;
+    multiple?: boolean;
+    kind?: "image";
+    fields?: LayoutField[];
+    min_rows?: number;
+    max_rows?: number;
+    allow_non_gnd?: boolean;
+    entity_types?: string[];
+}
+
+export interface LayoutView {
+    name: string;
+    label?: string;
+    description?: string;
+    fields: LayoutField[];
+    sub_views: string[];
+    addable_views: string[];
+}
+
+export interface TemplateLayout {
+    root_views: string[];
+    views: LayoutView[];
+}
+
+export interface ProjectLayout {
+    template_id: string | null;
+    layout: TemplateLayout;
+}
+
+export interface TreeNode {
+    id: string;
+    view: string;
+    /** Root view name of root sections, sub view name of sub sections, null for children */
+    slot: string | null;
+    title: string;
+    orphaned: boolean;
+    sub: TreeNode[];
+    children: TreeNode[];
+}
+
+export type ChoiceValue = { type: "selected", name: string } | { type: "other", text: string };
+
+export interface UploadedFile {
+    id: string;
+    filename: string;
+}
+
+export interface Keyword {
+    title: string;
+    gnd: { id: string | null, name: string, value: string, identifier_type: any } | null;
+}
+
+/** Value of a field, tagged like `templates_editor::template::FieldValue` */
+export type FieldValue =
+    | { type: "text", value: string }
+    | { type: "int", value: number }
+    | { type: "float", value: number }
+    | { type: "date", value: string }
+    | { type: "date_time", value: string }
+    | { type: "time", value: string }
+    | { type: "bool", value: boolean }
+    | { type: "choice", value: ChoiceValue }
+    | { type: "choices", value: ChoiceValue[] }
+    | { type: "yrs", value: string }
+    | { type: "files", value: UploadedFile[] }
+    | { type: "group", value: FieldValues }
+    | { type: "list", value: FieldValues[] }
+    | { type: "persons", value: PersonUuidOrString[] }
+    | { type: "languages", value: string[] }
+    | { type: "csl_style", value: string }
+    | { type: "ddc", value: string }
+    | { type: "gnd_tags", value: Keyword[] };
+
+export type FieldValues = { [field: string]: FieldValue };
+
+export interface SectionValues {
+    id: string;
+    view: string;
+    parent_id: string | null;
+    values: FieldValues;
+    persons?: { [id: string]: Person };
+}
+
+/** Validation errors of a patch by section id and field name */
+export type FieldErrors = { [section_id: string]: { [field: string]: string } };
+
+/** Thrown by `patch_sections` if values were rejected (422) */
+export class InvalidValuesError extends Error {
+    constructor(public errors: FieldErrors) {
+        super("Invalid values");
+        // instanceof of Error subclasses only works with the prototype set (ES5 target)
+        Object.setPrototypeOf(this, InvalidValuesError.prototype);
+    }
+}
+
+export function ViewsAPI() {
+    const json_headers = {'Content-Type': 'application/json'};
+    const base = (project_id: string) => `/api/projects/${project_id}`;
+
+    async function get_layout(project_id: string): Promise<ProjectLayout> {
+        return unwrap<ProjectLayout>(await fetch(`${base(project_id)}/layout`), "load the layout");
+    }
+
+    async function get_tree(project_id: string): Promise<TreeNode[]> {
+        return unwrap<TreeNode[]>(await fetch(`${base(project_id)}/tree`), "load the sections");
+    }
+
+    async function get_section(project_id: string, section_id: string): Promise<SectionValues> {
+        return unwrap<SectionValues>(
+            await fetch(`${base(project_id)}/sections/${section_id}?expand=persons`),
+            "load the section"
+        );
+    }
+
+    /** Sets (or with null removes) values by section id and field name */
+    async function patch_sections(
+        project_id: string,
+        patch: { [section_id: string]: { [field: string]: FieldValue | null } }
+    ): Promise<{ [section_id: string]: FieldValues }> {
+        const response = await fetch(`${base(project_id)}/sections`, {
+            method: 'PATCH', headers: json_headers, body: JSON.stringify(patch)
+        });
+        if (response.status === 422) {
+            const body = await response.json();
+            throw new InvalidValuesError(body.errors);
+        }
+        return unwrap(response, "save the values");
+    }
+
+    async function add_child(project_id: string, parent_id: string, view: string, after?: string): Promise<TreeNode> {
+        return unwrap<TreeNode>(await fetch(`${base(project_id)}/sections/${parent_id}/children`, {
+            method: 'POST', headers: json_headers, body: JSON.stringify({view, after: after ?? null})
+        }), "add the section");
+    }
+
+    async function delete_section(project_id: string, section_id: string): Promise<void> {
+        await unwrap(await fetch(`${base(project_id)}/sections/${section_id}`, {method: 'DELETE'}), "delete the section");
+    }
+
+    async function move_section(project_id: string, section_id: string, target: { after: string } | { child_of: string }): Promise<void> {
+        await unwrap(await fetch(`${base(project_id)}/sections/${section_id}/move`, {
+            method: 'PUT', headers: json_headers, body: JSON.stringify(target)
+        }), "move the section");
+    }
+
+    return {get_layout, get_tree, get_section, patch_sections, add_child, delete_section, move_section};
 }

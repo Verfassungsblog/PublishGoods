@@ -14,9 +14,14 @@
 //! part of [`Person`] (`Person::scope`), so every person query selects both columns. Free-text
 //! names (`persons_projects.name` / `persons_sections.name`) are not persons and have no scope.
 
-use super::DbError;
+use super::{DbError, project_sections};
+use crate::projects::api::views::section_title;
+use crate::templates_editor::template::{FieldValues, Section, TemplateLayout};
+use crate::templates_editor::values;
 use sqlx::PgPool;
 use sqlx::postgres::PgExecutor;
+use sqlx::types::Json;
+use std::collections::HashMap;
 use std::collections::HashSet;
 use uuid::Uuid;
 use vb_exchange::projects::{Biography, Person, PersonScope};
@@ -348,73 +353,124 @@ pub async fn promote_to_team(pool: &PgPool, id: Uuid) -> Result<(), DbError> {
     Ok(())
 }
 
-/// Lists every project (and, if applicable, section) that links to the person as author/editor.
-pub async fn usage<'e>(exec: impl PgExecutor<'e>, id: Uuid) -> Result<Vec<PersonUsage>, DbError> {
-    let rows = sqlx::query!(
-        r#"SELECT pr.id AS "project_id!", pr.title AS "project_title!", NULL::uuid AS section_id,
-                  NULL::text AS section_title, pp.role AS "role!"
-           FROM persons_projects pp
-           JOIN projects pr ON pr.id = pp.project_id
-           WHERE pp.person_id = $1
-           UNION ALL
-           SELECT pr.id, pr.title, s.id, s.title, ps.role
-           FROM persons_sections ps
-           JOIN sections s ON s.id = ps.section_id
-           JOIN projects pr ON pr.id = s.project_id
-           WHERE ps.person_id = $1
-           ORDER BY 2, 4"#,
-        id
+/// Lists every project (and, for sections below the root sections, section) that links to the
+/// person. `role` is the path of the field holding the link (e.g. `authors`).
+pub async fn usage(pool: &PgPool, id: Uuid) -> Result<Vec<PersonUsage>, DbError> {
+    /// project id and title, section id, parent id, view and values, field path
+    type UsageRow = (
+        Uuid,
+        String,
+        Uuid,
+        Option<Uuid>,
+        String,
+        Json<FieldValues>,
+        String,
+    );
+    let rows: Vec<UsageRow> = sqlx::query_as(
+        "SELECT pr.id, pr.title, s.id, s.parent_id, s.view, s.field_values, l.field_path
+             FROM project_section_persons l
+             JOIN project_sections s ON s.id = l.section_id
+             JOIN projects pr ON pr.id = s.project_id
+             WHERE l.person_id = $1
+             ORDER BY pr.title, s.created_at, l.field_path",
     )
-    .fetch_all(exec)
+    .bind(id)
+    .fetch_all(pool)
     .await?;
-    Ok(rows
-        .into_iter()
-        .map(|r| PersonUsage {
-            project_id: r.project_id,
-            project_title: r.project_title,
-            section_id: r.section_id,
-            section_title: r.section_title,
-            role: r.role,
-        })
-        .collect())
+
+    let mut layouts: HashMap<Uuid, TemplateLayout> = HashMap::new();
+    let mut usages = Vec::with_capacity(rows.len());
+    for (project_id, project_title, section_id, parent_id, view, Json(values), field_path) in rows {
+        if let std::collections::hash_map::Entry::Vacant(entry) = layouts.entry(project_id) {
+            entry.insert(project_sections::layout_for(pool, project_id).await?);
+        }
+        let section = Section {
+            id: section_id,
+            view,
+            values,
+            sub_sections: HashMap::new(),
+            children: vec![],
+        };
+        // root sections hold the project's own metadata
+        let (section_id, section_title) = match parent_id {
+            None => (None, None),
+            Some(_) => (
+                Some(section_id),
+                Some(section_title(&layouts[&project_id], &section)),
+            ),
+        };
+        usages.push(PersonUsage {
+            project_id,
+            project_title,
+            section_id,
+            section_title,
+            role: field_path,
+        });
+    }
+    Ok(usages)
 }
 
-/// Replaces every link to the person (project and section authors/editors) with a free-text
-/// name, so that deleting the person afterwards keeps the credit visible. Free-text names are
-/// project-local, which matches where the links lived anyway.
+/// Replaces every link to the person in the values of sections with a free-text name, so that
+/// deleting the person afterwards keeps the credit visible. Free-text names are project-local,
+/// which matches where the links lived anyway.
 ///
-/// Returns the number of links that were converted.
+/// Returns the number of sections whose links were converted.
 pub async fn convert_links_to_names(
     conn: &mut sqlx::PgConnection,
     id: Uuid,
 ) -> Result<u64, DbError> {
-    let project_links = sqlx::query!(
-        "UPDATE persons_projects
-         SET name = (SELECT concat_ws(' ', first_names, last_names) FROM persons WHERE id = $1),
-             person_id = NULL
-         WHERE person_id = $1",
-        id
+    let name: String = sqlx::query_scalar(
+        "SELECT concat_ws(' ', first_names, last_names) FROM persons WHERE id = $1",
     )
-    .execute(&mut *conn)
+    .bind(id)
+    .fetch_optional(&mut *conn)
     .await?
-    .rows_affected();
-    let section_links = sqlx::query!(
-        "UPDATE persons_sections
-         SET name = (SELECT concat_ws(' ', first_names, last_names) FROM persons WHERE id = $1),
-             person_id = NULL
-         WHERE person_id = $1",
-        id
+    .ok_or(DbError::NotFound("person"))?;
+    // locks the sections, so concurrent patches can't add the link back in between
+    let sections: Vec<(Uuid, Uuid, Json<FieldValues>)> = sqlx::query_as(
+        "SELECT s.project_id, s.id, s.field_values FROM project_sections s
+         WHERE s.id IN (SELECT section_id FROM project_section_persons WHERE person_id = $1)
+         FOR UPDATE",
     )
-    .execute(&mut *conn)
-    .await?
-    .rows_affected();
-    Ok(project_links + section_links)
+    .bind(id)
+    .fetch_all(&mut *conn)
+    .await?;
+
+    let mut converted = 0;
+    for (project_id, section_id, Json(values)) in sections {
+        let changed: FieldValues = FieldValues(
+            values
+                .0
+                .into_iter()
+                .filter_map(|(field, mut value)| {
+                    let mut single = FieldValues(HashMap::from([(field.clone(), value.clone())]));
+                    if values::replace_person(&mut single, id, &name) {
+                        value = single.0.remove(&field).expect("still there");
+                        Some((field, value))
+                    } else {
+                        None
+                    }
+                })
+                .collect(),
+        );
+        if changed.0.is_empty() {
+            continue;
+        }
+        let layout = project_sections::layout_for(&mut *conn, project_id).await?;
+        project_sections::write_values(conn, project_id, section_id, &changed, &[], &layout)
+            .await?;
+        converted += 1;
+    }
+    Ok(converted)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::db::repositories::users;
+    use crate::storage::project_storage::current::PersonUuidOrString;
+    use crate::templates_editor::legacy_template::*;
+    use crate::templates_editor::template::FieldValue;
     use vb_exchange::projects::{Identifier, IdentifierType};
 
     fn sample_person(last_names: &str, scope: PersonScope) -> Person {
@@ -445,25 +501,48 @@ mod tests {
     }
 
     async fn new_project(pool: &PgPool, team_id: Uuid, title: &str) -> Uuid {
-        sqlx::query_scalar!(
-            "INSERT INTO projects (title, owner_team_id) VALUES ($1, $2) RETURNING id",
-            title,
-            team_id
+        let id = Uuid::new_v4();
+        let mut tx = pool.begin().await.unwrap();
+        crate::db::repositories::projects::insert(&mut *tx, id, title, None, None, None, team_id)
+            .await
+            .unwrap();
+        project_sections::create_for_project(&mut tx, id, &legacy_layout(), title)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        id
+    }
+
+    /// Adds the person to the field `field` of the section, returns the section id
+    async fn link(pool: &PgPool, person_id: Uuid, project_id: Uuid, section_id: Uuid, field: &str) {
+        let mut tx = pool.begin().await.unwrap();
+        project_sections::write_values(
+            &mut tx,
+            project_id,
+            section_id,
+            &FieldValues(HashMap::from([(
+                field.to_string(),
+                FieldValue::Persons(vec![PersonUuidOrString::PersonUuid(person_id)]),
+            )])),
+            &[],
+            &legacy_layout(),
         )
-        .fetch_one(pool)
         .await
-        .unwrap()
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
+
+    async fn root(pool: &PgPool, project_id: Uuid, view: &str) -> Uuid {
+        project_sections::get_tree(pool, project_id)
+            .await
+            .unwrap()
+            .0[view]
+            .id
     }
 
     async fn link_to_project(pool: &PgPool, person_id: Uuid, project_id: Uuid) {
-        sqlx::query!(
-            "INSERT INTO persons_projects (person_id, project_id, role, position) VALUES ($1, $2, 'author', 0)",
-            person_id,
-            project_id
-        )
-        .execute(pool)
-        .await
-        .unwrap();
+        let metadata = root(pool, project_id, METADATA_VIEW).await;
+        link(pool, person_id, project_id, metadata, AUTHORS).await;
     }
 
     #[sqlx::test]
@@ -553,7 +632,9 @@ mod tests {
     }
 
     #[sqlx::test]
-    async fn delete_cascades_person_links(pool: PgPool) -> sqlx::Result<()> {
+    async fn linked_persons_are_only_deleted_after_converting_the_links(
+        pool: PgPool,
+    ) -> sqlx::Result<()> {
         let team_id = users::ensure_default_team(&pool).await.unwrap();
         let person = sample_person("Jones", PersonScope::Team(team_id));
         insert(&pool, &person).await.unwrap();
@@ -562,15 +643,15 @@ mod tests {
         let project_id = new_project(&pool, team_id, "Test").await;
         link_to_project(&pool, person_id, project_id).await;
 
-        delete(&pool, person_id).await.unwrap();
-
-        let remaining = sqlx::query_scalar!(
-            "SELECT COUNT(*) FROM persons_projects WHERE person_id = $1",
-            person_id
-        )
-        .fetch_one(&pool)
-        .await?;
-        assert_eq!(remaining.unwrap_or(-1), 0);
+        assert!(matches!(
+            delete(&pool, person_id).await,
+            Err(DbError::Conflict(_))
+        ));
+        let mut tx = pool.begin().await?;
+        convert_links_to_names(&mut tx, person_id).await.unwrap();
+        delete(&mut *tx, person_id).await.unwrap();
+        tx.commit().await?;
+        assert!(usage(&pool, person_id).await.unwrap().is_empty());
         Ok(())
     }
 
@@ -738,19 +819,20 @@ mod tests {
         assert!(usage(&pool, id).await.unwrap().is_empty());
 
         link_to_project(&pool, id, project_id).await;
-        let section_id: Uuid = sqlx::query_scalar!(
-            "INSERT INTO sections (project_id, position, title) VALUES ($1, 0, 'Chapter 1') RETURNING id",
-            project_id
-        )
-        .fetch_one(&pool)
-        .await?;
-        sqlx::query!(
-            "INSERT INTO persons_sections (person_id, section_id, role, position) VALUES ($1, $2, 'editor', 0)",
-            id,
-            section_id
-        )
-        .execute(&pool)
-        .await?;
+        let layout = legacy_layout();
+        let mut chapter = values::instantiate(&layout, SECTION_VIEW).unwrap();
+        chapter
+            .values
+            .0
+            .insert(TITLE.to_string(), FieldValue::Text("Chapter 1".to_string()));
+        let section_id = chapter.id;
+        let contents = root(&pool, project_id, CONTENTS_VIEW).await;
+        let mut tx = pool.begin().await?;
+        project_sections::add_child(&mut tx, project_id, contents, None, &chapter)
+            .await
+            .unwrap();
+        tx.commit().await?;
+        link(&pool, id, project_id, section_id, EDITORS).await;
 
         let usages = usage(&pool, id).await.unwrap();
         assert_eq!(usages.len(), 2);
@@ -762,11 +844,11 @@ mod tests {
         assert!(
             usages
                 .iter()
-                .any(|u| u.section_id.is_none() && u.role == "author")
+                .any(|u| u.section_id.is_none() && u.role == "authors")
         );
         assert!(usages.iter().any(|u| u.section_id == Some(section_id)
             && u.section_title.as_deref() == Some("Chapter 1")
-            && u.role == "editor"));
+            && u.role == "editors"));
         Ok(())
     }
 
@@ -784,13 +866,19 @@ mod tests {
         delete(&mut *tx, id).await.unwrap();
         tx.commit().await?;
 
-        let name: Option<String> = sqlx::query_scalar!(
-            "SELECT name FROM persons_projects WHERE project_id = $1",
-            project_id
+        let metadata = project_sections::get(
+            &pool,
+            project_id,
+            root(&pool, project_id, METADATA_VIEW).await,
         )
-        .fetch_one(&pool)
-        .await?;
-        assert_eq!(name.as_deref(), Some("First Author"));
+        .await
+        .unwrap();
+        assert_eq!(
+            metadata.values.0[AUTHORS],
+            FieldValue::Persons(vec![PersonUuidOrString::NameString(
+                "First Author".to_string()
+            )])
+        );
         assert!(!exists(&pool, id).await.unwrap());
         Ok(())
     }

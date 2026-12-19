@@ -1,12 +1,6 @@
-use crate::db::repositories::persons;
-use crate::storage::project_storage::ProjectData;
-use crate::storage::project_storage::current::PersonUuidOrString;
-use crate::storage::project_storage::sections::Section;
-use crate::storage::project_storage::sections::content::current::{
-    BlockData, NewContentBlock, decode_yjs_content,
-};
+use crate::storage::project_storage::current::Bibliography;
+use crate::storage::project_storage::sections::content::current::{BlockData, NewContentBlock};
 use crate::utils::csl::CslData;
-use async_recursion::async_recursion;
 use base64::Engine;
 use base64::engine::general_purpose;
 use hayagriva::BibliographyDriver;
@@ -25,192 +19,7 @@ use markup5ever_rcdom::{Handle, NodeData, RcDom, SerializableHandle};
 use std::collections::HashMap;
 use std::io::Cursor;
 use std::path::Path;
-use std::sync::Arc;
-use vb_exchange::RenderingError;
-use vb_exchange::projects::PreparedProject;
-use vb_exchange::projects::{
-    Person, PersonOrString, PreparedContentBlock, PreparedEndnote, PreparedLicense,
-    PreparedMetadata, PreparedSection, PreparedSectionMetadata,
-};
-
-/// Looks `id` up in `in_memory_persons` before falling back to the database.
-async fn get_person(
-    pool: &sqlx::PgPool,
-    in_memory_persons: &HashMap<uuid::Uuid, Person>,
-    id: uuid::Uuid,
-) -> Result<Person, crate::db::repositories::DbError> {
-    match in_memory_persons.get(&id) {
-        Some(person) => Ok(person.clone()),
-        None => persons::get(pool, id).await,
-    }
-}
-
-/// Prepares a project for rendering or export by processing its metadata, authors, editors, and sections.
-///
-/// This function takes the given `project_data` along with references to necessary shared data
-/// like `data_storage` and `csl_data`. Optionally, a subset of section UUIDs can be specified
-/// in `sections_to_include` in order to only prepare and render those sections.
-/// The current project's UUID must be provided.
-///
-/// The preparation process includes:
-///  - Rendering citations for the project
-///  - Validating and collecting the project metadata
-///  - Gathering and resolving authors and editors (resolving UUIDs to stored persons, or keeping name strings)
-///  - Selecting and preparing the relevant sections (either all, or only those listed in `sections_to_include`)
-///  - Collecting any additional authors and editors mentioned in the rendered sections, ensuring all relevant contributors are included
-///  - Sorting the final lists of authors and editors
-///
-/// # Arguments
-/// * `project_data` - Full data of the project to be prepared.
-/// * `pool` - PostgreSQL connection pool used for resolving person UUIDs.
-/// * `csl_data` - Shared reference for citation style language data required for rendering citations.
-/// * `sections_to_include` - Optional list of UUIDs representing the sections to include in preparation.
-/// * `uploads_dir` - Directory containing the files uploaded to the project (e.g. images referenced by content blocks).
-/// * `in_memory_persons` - Persons that don't exist in the database (projects that only exist in memory); consulted before the database when resolving person UUIDs.
-///
-/// # Returns
-/// Returns `Ok(PreparedProject)` on success with all relevant data ready for export or further processing.
-/// Returns `Err(RenderingError)` if required metadata is missing or other preparation steps fail.
-pub async fn prepare_project(
-    project_data: ProjectData,
-    pool: sqlx::PgPool,
-    csl_data: Arc<CslData>,
-    sections_to_include: Option<Vec<uuid::Uuid>>,
-    uploads_dir: &Path,
-    in_memory_persons: &HashMap<uuid::Uuid, Person>,
-) -> Result<PreparedProject, RenderingError> {
-    let citation_bib = render_citations(&project_data, csl_data);
-
-    let metadata = match project_data.metadata {
-        Some(metadata) => metadata,
-        None => return Err(RenderingError::ProjectMetadataMissing),
-    };
-
-    let add_soft_hyphens = match &project_data.settings {
-        Some(settings) => settings.add_soft_hyphens,
-        None => false,
-    };
-
-    let mut authors = vec![];
-    for author in metadata.authors.unwrap_or_default() {
-        match author {
-            PersonUuidOrString::PersonUuid(id) => {
-                let person = match get_person(&pool, in_memory_persons, id).await {
-                    Ok(person) => person,
-                    Err(e) => {
-                        eprintln!(
-                            "Author with id {} not found while rendering section for export! {:?}",
-                            id, e
-                        );
-                        continue;
-                    }
-                };
-                authors.push(PersonOrString::Person(person.into()));
-            }
-            PersonUuidOrString::NameString(name_str) => {
-                authors.push(PersonOrString::NameString(name_str));
-            }
-        }
-    }
-
-    let mut editors = vec![];
-    for editor in metadata.editors.unwrap_or_default() {
-        match editor {
-            PersonUuidOrString::PersonUuid(id) => {
-                let person = match get_person(&pool, in_memory_persons, id).await {
-                    Ok(person) => person,
-                    Err(e) => {
-                        eprintln!(
-                            "Editor with id {} not found while rendering section for export! {:?}",
-                            id, e
-                        );
-                        continue;
-                    }
-                };
-                editors.push(PersonOrString::Person(person.into()));
-            }
-            PersonUuidOrString::NameString(name_str) => {
-                editors.push(PersonOrString::NameString(name_str));
-            }
-        }
-    }
-
-    let license = metadata.license.map(PreparedLicense::from);
-
-    let mut data = vec![];
-    for section in project_data.sections {
-        if let Some(id) = section.id {
-            // Check if only specified sections should be included
-            match &sections_to_include {
-                Some(sections_to_include) => {
-                    // Only prepare specified sections
-                    if sections_to_include.contains(&id) {
-                        data.push(
-                            render_section(
-                                section,
-                                pool.clone(),
-                                &citation_bib,
-                                uploads_dir,
-                                add_soft_hyphens,
-                                in_memory_persons,
-                            )
-                            .await,
-                        )
-                    }
-                }
-                None => data.push(
-                    render_section(
-                        section,
-                        pool.clone(),
-                        &citation_bib,
-                        uploads_dir,
-                        add_soft_hyphens,
-                        in_memory_persons,
-                    )
-                    .await,
-                ), // Prepare all sections
-            }
-        }
-    }
-
-    for section in data.iter() {
-        add_remaining_authors_editors_from_section(section, &mut authors, &mut editors);
-    }
-
-    // Sort authors and editors by last name
-    authors.sort();
-    editors.sort();
-
-    let published = metadata.published.map(|date| date.into());
-
-    let prepared_metadata = PreparedMetadata {
-        title: metadata.title,
-        subtitle: metadata.subtitle,
-        authors,
-        editors,
-        web_url: metadata.web_url,
-        identifiers: metadata.identifiers,
-        published,
-        languages: metadata.languages,
-        number_of_pages: metadata.number_of_pages,
-        short_abstract: metadata.short_abstract,
-        long_abstract: metadata.long_abstract,
-        keywords: metadata.keywords,
-        ddc: metadata.ddc,
-        license,
-        series: metadata.series,
-        volume: metadata.volume,
-        edition: metadata.edition,
-        publisher: metadata.publisher,
-        custom_fields: metadata.custom_fields.into(),
-    };
-
-    Ok(PreparedProject {
-        metadata: prepared_metadata,
-        settings: project_data.settings,
-        sections: data,
-    })
-}
+use vb_exchange::projects::PreparedContentBlock;
 
 /// Renders formatted citation strings for all bibliography entries in a project according to the current CSL style and language settings.
 ///
@@ -236,15 +45,22 @@ pub async fn prepare_project(
 ///
 /// # Panics
 /// - Panics if no CSL style is available in `csl_data`.
-pub fn render_citations(project: &ProjectData, csl_data: Arc<CslData>) -> HashMap<String, String> {
+/// For a bibliography with the CSL style `style` (the first available style if `None` or
+/// unknown) and the locale `locale` (`en-us` if `None`).
+pub fn render_citations_with(
+    bibliography: &Bibliography,
+    style: Option<&str>,
+    locale: Option<&str>,
+    csl_data: &CslData,
+) -> HashMap<String, String> {
     //TODO: remove unused citation entrys to avoid bibliography entries with no citations
     let mut driver: BibliographyDriver<hayagriva::Entry> = BibliographyDriver::new();
     let mut res = HashMap::new();
 
     let mut keys = Vec::new();
     let mut library = hayagriva::Library::new();
-    for (key, _) in project.bibliography.entries.iter() {
-        if let Some(entry) = project.bibliography.get_entry_as_hayagriva(key) {
+    for (key, _) in bibliography.entries.iter() {
+        if let Some(entry) = bibliography.get_entry_as_hayagriva(key) {
             library.push(&entry);
             keys.push(key.to_string());
         }
@@ -255,39 +71,25 @@ pub fn render_citations(project: &ProjectData, csl_data: Arc<CslData>) -> HashMa
         items.push(CitationItem::with_entry(entry));
     }
 
-    let style = match &project.settings {
-        None => {
-            csl_data
-                .styles
-                .iter()
-                .next()
-                .expect("No CSL styles found")
-                .1
-        }
-        Some(settings) => match &settings.csl_style {
+    let first_style = || {
+        csl_data
+            .styles
+            .iter()
+            .next()
+            .expect("No CSL styles found")
+            .1
+    };
+    let style = match style {
+        None => first_style(),
+        Some(style) => match csl_data.styles.get(style) {
             None => {
-                csl_data
-                    .styles
-                    .iter()
-                    .next()
-                    .expect("No CSL styles found")
-                    .1
+                eprintln!(
+                    "Couldn't find CSL style with id {}, using first csl style",
+                    style
+                );
+                first_style()
             }
-            Some(style) => match csl_data.styles.get(style) {
-                None => {
-                    eprintln!(
-                        "Couldn't find CSL style with id {}, using first csl style",
-                        style
-                    );
-                    csl_data
-                        .styles
-                        .iter()
-                        .next()
-                        .expect("No CSL styles found")
-                        .1
-                }
-                Some(style) => style,
-            },
+            Some(style) => style,
         },
     };
 
@@ -299,13 +101,7 @@ pub fn render_citations(project: &ProjectData, csl_data: Arc<CslData>) -> HashMa
         ));
     }
 
-    let csl_locale = match &project.settings {
-        Some(settings) => match &settings.csl_language_code {
-            Some(str) => LocaleCode(str.clone()),
-            None => LocaleCode("en-us".to_string()),
-        },
-        None => LocaleCode("en-us".to_string()),
-    };
+    let csl_locale = LocaleCode(locale.unwrap_or("en-us").to_string());
 
     let result = driver.finish(BibliographyRequest {
         style,
@@ -334,166 +130,6 @@ pub fn render_citations(project: &ProjectData, csl_data: Arc<CslData>) -> HashMa
     res
 }
 
-/// Renders a `Section` into a `PreparedSection`, resolving metadata, author/editor references, and formatting content.
-///
-/// This function processes a section and all of its subsections, recursively rendering their content blocks, metadata, and endnotes,
-/// and optionally adds soft hyphens for better text breaking based on language hyphenation dictionaries.
-///
-/// # Arguments
-/// * `section` - The section to render.
-/// * `pool` - PostgreSQL connection pool, used for resolving author/editor UUIDs.
-/// * `citation_bib` - A map from citation keys to their corresponding bibliography data.
-/// * `uploads_dir` - Directory containing the files uploaded to the project.
-/// * `add_soft_hyphens` - If true, adds soft hyphens to title and subtitle based on the detected language.
-///
-/// # Returns
-/// Returns a `PreparedSection` with all processed information, content blocks, metadata, authors/editors with resolved names, and endnotes.
-#[async_recursion]
-pub async fn render_section(
-    section: Section,
-    pool: sqlx::PgPool,
-    citation_bib: &HashMap<String, String>,
-    uploads_dir: &Path,
-    add_soft_hyphens: bool,
-    in_memory_persons: &HashMap<uuid::Uuid, Person>,
-) -> PreparedSection {
-    let published = section.metadata.published.map(|date| date.into());
-
-    let mut authors = vec![];
-    for author in section.metadata.authors {
-        let person = match author {
-            PersonUuidOrString::PersonUuid(id) => {
-                match get_person(&pool, in_memory_persons, id).await {
-                    Ok(person) => PersonOrString::Person(person.into()),
-                    Err(e) => {
-                        eprintln!(
-                            "Author with id {} not found while rendering section for export! {:?}",
-                            id, e
-                        );
-                        continue;
-                    }
-                }
-            }
-            PersonUuidOrString::NameString(name) => PersonOrString::NameString(name),
-        };
-
-        authors.push(person);
-    }
-
-    let mut editors = vec![];
-    for editor in section.metadata.editors {
-        let person = match editor {
-            PersonUuidOrString::PersonUuid(id) => {
-                match get_person(&pool, in_memory_persons, id).await {
-                    Ok(person) => PersonOrString::Person(person.into()),
-                    Err(e) => {
-                        eprintln!(
-                            "Editor with id {} not found while rendering section for export! {:?}",
-                            id, e
-                        );
-                        continue;
-                    }
-                }
-            }
-            PersonUuidOrString::NameString(name) => PersonOrString::NameString(name),
-        };
-
-        editors.push(person);
-    }
-
-    // Load hyphenation dictionary for the language
-    let dict = match &section.metadata.lang {
-        Some(lang) => get_hyphenation_dict(lang)
-            .unwrap_or_else(|| Standard::from_embedded(hyphenation::Language::EnglishUS).unwrap()),
-        None => Standard::from_embedded(hyphenation::Language::EnglishUS).unwrap(),
-    };
-
-    let subtitle = match section.metadata.subtitle {
-        Some(subtitle) => {
-            if add_soft_hyphens {
-                Some(hyphenate_text(subtitle.clone(), &dict))
-            } else {
-                Some(subtitle)
-            }
-        }
-        None => None,
-    };
-
-    let title = if add_soft_hyphens {
-        hyphenate_text(section.metadata.title.clone(), &dict)
-    } else {
-        section.metadata.title.clone()
-    };
-
-    let metadata = PreparedSectionMetadata {
-        title,
-        toc_title_subtitle_override: section.metadata.toc_title_subtitle_override,
-        subtitle,
-        authors,
-        editors,
-        web_url: section.metadata.web_url,
-        identifiers: section.metadata.identifiers,
-        published,
-        lang: section.metadata.lang,
-        custom_fields: section.metadata.custom_fields.into(),
-    };
-
-    let mut content = vec![];
-
-    // Store all endnote contents for this section. They will be rendered at the end of the section based on their order in the storage
-    let mut endnote_storage: Vec<(uuid::Uuid, String)> = vec![];
-
-    let blocks = decode_yjs_content(&section.content).unwrap_or_default();
-
-    for content_block in blocks {
-        content.push(
-            render_content_block(
-                content_block,
-                &mut endnote_storage,
-                &dict,
-                citation_bib,
-                uploads_dir,
-                add_soft_hyphens,
-            )
-            .await,
-        );
-    }
-
-    let mut sub_sections = vec![];
-    for sub_section in section.sub_sections {
-        sub_sections.push(
-            render_section(
-                sub_section,
-                pool.clone(),
-                citation_bib,
-                uploads_dir,
-                add_soft_hyphens,
-                in_memory_persons,
-            )
-            .await,
-        );
-    }
-
-    let mut endnotes = vec![];
-    for i in 0..endnote_storage.len() {
-        let end = endnote_storage.get(i).unwrap();
-        endnotes.push(PreparedEndnote {
-            num: i + 1,
-            id: end.0,
-            content: unescape_html(&end.1.clone()),
-        });
-    }
-
-    PreparedSection {
-        id: section.id.unwrap_or_default(),
-        sub_sections,
-        children: content,
-        metadata,
-        visible_in_toc: section.visible_in_toc,
-        endnotes,
-    }
-}
-
 /// Returns the hyphenation dictionary for the given language, if available.
 ///
 /// The function attempts to map the provided `Language` enum variant to its corresponding
@@ -509,7 +145,7 @@ pub async fn render_section(
 /// An `Option<Standard>` instance containing the hyphenation dictionary if available,
 /// or `None` if the language has no hyphenation support.
 ///
-fn get_hyphenation_dict(language: &Language) -> Option<Standard> {
+pub(crate) fn get_hyphenation_dict(language: &Language) -> Option<Standard> {
     let lang = match language {
         Language::AfZa => Some(hyphenation::Language::Afrikaans),
         Language::SqAl => Some(hyphenation::Language::Albanian),
@@ -1364,7 +1000,7 @@ fn escape_html(text: &str) -> String {
 /// - `&quot;` to `"`
 ///
 /// Returns a new `String` with the replacements applied.
-fn unescape_html(text: &str) -> String {
+pub(crate) fn unescape_html(text: &str) -> String {
     text.replace("&amp;", "&")
         .replace("&lt;", "<")
         .replace("&gt;", ">")
@@ -1403,33 +1039,5 @@ mod tests {
         let (_id, content) = &endnotes[0];
         // The content is alphanumeric only, so escaped/unescaped are the same
         assert_eq!(content, "TESTprefix&nbsp;RenderedCitation&nbsp;TESTsuffix");
-    }
-}
-
-/// Recursively adds any authors and editors from the given `section`
-/// and its sub-sections to the provided `authors` and `editors` lists,
-/// ensuring that each author and editor is only added once.
-///
-/// # Arguments
-/// * `section` - The section whose authors and editors are to be added.
-/// * `authors` - The list to which unique authors will be appended.
-/// * `editors` - The list to which unique editors will be appended.
-fn add_remaining_authors_editors_from_section(
-    section: &PreparedSection,
-    authors: &mut Vec<PersonOrString>,
-    editors: &mut Vec<PersonOrString>,
-) {
-    for author in section.metadata.authors.iter() {
-        if !authors.contains(author) {
-            authors.push(author.clone());
-        }
-    }
-    for editor in section.metadata.editors.iter() {
-        if !editors.contains(editor) {
-            editors.push(editor.clone());
-        }
-    }
-    for sub_section in section.sub_sections.iter() {
-        add_remaining_authors_editors_from_section(sub_section, authors, editors);
     }
 }

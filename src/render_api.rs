@@ -16,14 +16,19 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 mod inner {
+    use crate::export::prepare_v2::{DocSource, ExportProject};
     use crate::export::rendering_manager::{RenderingJob, RenderingManager};
     use crate::import::processing::{
         ContentImportOptions, ImportError, ImportProcessor, ImportedSection, MediaStore,
         WordpressPostLocation,
     };
+    use crate::import::v2::{import_into, import_target};
     use crate::settings::Settings;
-    use crate::storage::project_storage::ProjectData;
     use crate::storage::project_storage::current::{BibEntryOrFolder, Bibliography};
+    use crate::templates_editor::template::{
+        FieldRole, FieldType, FieldValue, FieldValues, ProjectViews, TemplateLayout,
+    };
+    use crate::templates_editor::values;
     use crate::utils::timeout::{limit_from_seconds, with_timeout};
     use chrono::{DateTime, Utc};
     use dashmap::{DashMap, Entry};
@@ -35,7 +40,6 @@ mod inner {
     use std::time::{Duration, Instant};
     use tokio::sync::Semaphore;
     use uuid::Uuid;
-    use vb_exchange::projects::ProjectSettingsV5;
     use vb_exchange::{RenderingError, RenderingStatus};
 
     /// How often expired jobs get removed.
@@ -80,6 +84,10 @@ mod inner {
         /// derived from the imported content instead.
         #[serde(default)]
         pub project_metadata: Option<crate::storage::project_storage::ProjectMetadata>,
+        /// Values of the root sections of the template's layout, by root view name and field
+        /// name, validated against the layout. Applied after `project_metadata`.
+        #[serde(default)]
+        pub project_values: HashMap<String, FieldValues>,
     }
 
     /// Serializes as `{"type": "ImportError", "reason": <ImportError>}` or
@@ -314,6 +322,16 @@ mod inner {
             {
                 return invalid("rendering_settings: unknown csl_style");
             }
+            if !request.project_values.is_empty() {
+                let layout = template_layout(&self.rendering_manager.pool, rendering.template_id)
+                    .await
+                    .map_err(|_| {
+                        SubmitError::Invalid("rendering_settings: unknown template_id".to_string())
+                    })?;
+                if let Err(msg) = validate_project_values(&layout, &request.project_values) {
+                    return invalid(&format!("project_values: {msg}"));
+                }
+            }
             Ok(())
         }
 
@@ -511,6 +529,11 @@ mod inner {
                 .await
                 .expect("semaphore is never closed");
 
+            let layout = template_layout(&self.rendering_manager.pool, rendering.template_id)
+                .await
+                .map_err(|_| {
+                    ExternalAPIRenderingError::RenderError(RenderingError::TemplateNotFound)
+                })?;
             let persons = imported
                 .iter()
                 .flat_map(|section| section.persons.iter())
@@ -521,16 +544,24 @@ mod inner {
                 Arc::clone(&self.rendering_manager),
                 RenderingJob {
                     request_id: render_request_id,
-                    project_data: build_project_data(
-                        imported,
-                        rendering,
-                        job.project_metadata.clone(),
-                    ),
                     uploads_dir: media.dir.clone(),
                     sections: None,
                     export_formats: rendering.export_formats.clone(),
                     result_dir: Some(result_dir.clone()),
                     persons,
+                    ..export_job(
+                        job_id,
+                        &layout,
+                        build_export_tree(
+                            &layout,
+                            imported,
+                            rendering,
+                            job.project_metadata.clone(),
+                            &job.project_values,
+                        )
+                        .map_err(ExternalAPIRenderingError::ImportError)?,
+                        rendering.template_id,
+                    )
                 },
             )
             .await;
@@ -671,54 +702,238 @@ mod inner {
     /// Assembles an in-memory project from the imported sections. If `metadata_override` is given,
     /// it is used as-is; otherwise the book metadata is derived from the imported content: a single
     /// post provides title, authors and so on.
-    fn build_project_data(
+    /// The layout of a template, the legacy layout if it has none yet
+    async fn template_layout(
+        pool: &sqlx::PgPool,
+        template_id: Uuid,
+    ) -> Result<TemplateLayout, crate::db::repositories::DbError> {
+        Ok(
+            crate::db::repositories::templates::get_layout(pool, template_id)
+                .await?
+                .unwrap_or_else(crate::templates_editor::legacy_template::legacy_layout),
+        )
+    }
+
+    /// Checks that `project_values` only sets fields of root views that fit them
+    pub(super) fn validate_project_values(
+        layout: &TemplateLayout,
+        project_values: &HashMap<String, FieldValues>,
+    ) -> Result<(), String> {
+        for (root, values) in project_values {
+            let view = layout
+                .root_views
+                .contains(root)
+                .then(|| layout.view(root))
+                .flatten()
+                .ok_or_else(|| format!("`{root}` is no root view of the template"))?;
+            for (name, value) in &values.0 {
+                let field = values::find_field(&view.fields, name)
+                    .ok_or_else(|| format!("`{root}` has no field `{name}`"))?;
+                values::validate_value(field, value).map_err(|e| format!("{root}.{name}: {e}"))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The content of an external rendering job in the layout of its template
+    #[derive(Debug)]
+    pub struct ExportTree {
+        pub title: String,
+        pub views: ProjectViews,
+        pub docs: HashMap<Uuid, Vec<u8>>,
+        pub bibliography: Bibliography,
+    }
+
+    /// Sets `value` in the first root section having a field with `role`, returns whether one had
+    fn set_root_role(
+        layout: &TemplateLayout,
+        views: &mut ProjectViews,
+        role: FieldRole,
+        value: FieldValue,
+    ) -> bool {
+        layout.root_views.iter().any(|root| {
+            let (Some(field), Some(section)) = (
+                values::role_field(layout, root, role),
+                views.0.get_mut(root),
+            ) else {
+                return false;
+            };
+            values::fits(&field.field.field_type, &value)
+                && field.set(section, value.clone()).is_some()
+        })
+    }
+
+    /// Builds the project of an external rendering job: the imported posts become children of
+    /// the layout's import target (see [`crate::import::v2`]), the book metadata and rendering
+    /// settings are stored through the roles of the root sections, `project_values` last.
+    pub(super) fn build_export_tree(
+        layout: &TemplateLayout,
         imported: Vec<ImportedSection>,
         settings: &RenderingSettings,
         metadata_override: Option<crate::storage::project_storage::ProjectMetadata>,
-    ) -> ProjectData {
+        project_values: &HashMap<String, FieldValues>,
+    ) -> Result<ExportTree, ImportError> {
+        let mut views = ProjectViews::default();
+        values::reconcile(layout, &mut views);
+        let target = import_target(layout, &views, None)?;
+
         let mut bibliography = HashMap::new();
-        let mut sections = vec![];
+        let mut docs = HashMap::new();
+        let single = imported.len() == 1;
+        let mut first_metadata = None;
         for imported_section in imported {
             for entry in imported_section.bib_entries {
                 bibliography.insert(entry.key, BibEntryOrFolder::BibEntry(entry));
             }
-            sections.push(imported_section.section);
+            let converted = import_into(layout, &target.view, &imported_section.section);
+            if !converted.dropped.is_empty() {
+                debug!(
+                    "Rendering job: no field for {}",
+                    converted.dropped.join(", ")
+                );
+            }
+            docs.extend(converted.docs);
+            if let Some(parent) = views
+                .0
+                .values_mut()
+                .find(|root| root.id == target.parent_id)
+            {
+                parent.children.push(converted.section);
+            }
+            first_metadata.get_or_insert(imported_section.section.metadata);
         }
 
         let metadata = metadata_override.unwrap_or_else(|| {
             let mut metadata = crate::storage::project_storage::ProjectMetadata::default();
-            if let [section] = sections.as_slice() {
-                let m = &section.metadata;
-                metadata.title = m.title.clone();
-                metadata.subtitle = m.subtitle.clone();
-                metadata.authors = Some(m.authors.clone());
-                metadata.web_url = m.web_url.clone();
-                metadata.identifiers = Some(m.identifiers.clone());
-                metadata.published = m.published;
-                metadata.languages = m.lang.map(|lang| vec![lang]);
-            } else {
-                metadata.title = "Imported posts".to_string();
+            match first_metadata.filter(|_| single) {
+                Some(m) => {
+                    metadata.title = m.title;
+                    metadata.subtitle = m.subtitle;
+                    metadata.authors = Some(m.authors);
+                    metadata.web_url = m.web_url;
+                    metadata.published = m.published;
+                    metadata.languages = m.lang.map(|lang| vec![lang]);
+                }
+                None => metadata.title = "Imported posts".to_string(),
             }
             metadata
         });
 
-        ProjectData {
-            name: metadata.title.clone(),
-            description: None,
-            template_id: settings.template_id,
-            last_interaction: 0,
-            metadata: Some(metadata),
-            settings: Some(ProjectSettingsV5 {
-                toc_enabled: sections.len() > 1,
-                csl_style: settings.csl_style.clone(),
-                csl_language_code: settings.csl_language_code.clone(),
-                add_soft_hyphens: settings.add_soft_hyphens,
-                ..Default::default()
-            }),
-            sections,
+        let text = |text: &str| FieldValue::Text(text.to_string());
+        let mut set = |role, value: Option<FieldValue>| {
+            if let Some(value) = value {
+                set_root_role(layout, &mut views, role, value);
+            }
+        };
+        set(FieldRole::Title, Some(text(&metadata.title)));
+        set(FieldRole::Subtitle, metadata.subtitle.as_deref().map(text));
+        set(
+            FieldRole::Authors,
+            metadata
+                .authors
+                .clone()
+                .filter(|a| !a.is_empty())
+                .map(FieldValue::Persons),
+        );
+        set(FieldRole::WebUrl, metadata.web_url.as_deref().map(text));
+        set(
+            FieldRole::Published,
+            metadata.published.map(FieldValue::Date),
+        );
+        set(
+            FieldRole::Language,
+            metadata
+                .languages
+                .clone()
+                .filter(|l| !l.is_empty())
+                .map(FieldValue::Languages),
+        );
+        set(
+            FieldRole::SoftHyphens,
+            Some(FieldValue::Bool(settings.add_soft_hyphens)),
+        );
+        set(
+            FieldRole::CitationLanguage,
+            settings
+                .csl_language_code
+                .as_deref()
+                .and_then(language::Language::from_tag)
+                .map(|language| FieldValue::Languages(vec![language])),
+        );
+        // the first citation style field of the root sections
+        if let Some(style) = &settings.csl_style
+            && let Some((root, field)) = layout.root_views.iter().find_map(|root| {
+                let view = layout.view(root)?;
+                let field = view
+                    .fields
+                    .iter()
+                    .find(|field| matches!(field.field_type, FieldType::CslStyle))?;
+                Some((root.clone(), field.name.clone()))
+            })
+            && let Some(section) = views.0.get_mut(&root)
+        {
+            section
+                .values
+                .0
+                .insert(field, FieldValue::CslStyle(style.clone()));
+        }
+
+        for (root, values) in project_values {
+            if let Some(section) = views.0.get_mut(root) {
+                section
+                    .values
+                    .0
+                    .extend(values.0.iter().map(|(k, v)| (k.clone(), v.clone())));
+            }
+        }
+
+        let title = layout
+            .root_views
+            .iter()
+            .find_map(|root| {
+                match values::role_field(layout, root, FieldRole::Title)?.get(views.0.get(root)?)? {
+                    FieldValue::Text(title) => Some(title.clone()),
+                    _ => None,
+                }
+            })
+            .unwrap_or(metadata.title);
+
+        Ok(ExportTree {
+            title,
+            views,
+            docs,
             bibliography: Bibliography {
                 entries: bibliography,
             },
+        })
+    }
+
+    /// The rendering job of an in-memory project
+    fn export_job(
+        job_id: Uuid,
+        layout: &TemplateLayout,
+        tree: ExportTree,
+        template_id: Uuid,
+    ) -> RenderingJob {
+        RenderingJob {
+            request_id: job_id,
+            project: ExportProject {
+                info: vb_exchange::projects::PreparedProjectInfo {
+                    id: job_id,
+                    title: tree.title,
+                    description: None,
+                    template_id,
+                },
+                layout: layout.clone(),
+                views: tree.views,
+                bibliography: tree.bibliography,
+            },
+            docs: DocSource::Memory(tree.docs),
+            uploads_dir: PathBuf::new(),
+            sections: None,
+            export_formats: vec![],
+            result_dir: None,
+            persons: HashMap::new(),
         }
     }
 
@@ -925,33 +1140,72 @@ mod inner {
             assert!(!s.import_author_names);
         }
 
-        #[test]
-        fn single_post_provides_book_metadata() {
-            let data = build_project_data(vec![imported("A post", "Jane")], &settings(), None);
-            let metadata = data.metadata.unwrap();
-            assert_eq!(metadata.title, "A post");
-            assert_eq!(data.name, "A post");
-            assert_eq!(
-                metadata.authors,
-                Some(vec![PersonUuidOrString::NameString("Jane".to_string())])
-            );
-            let project_settings = data.settings.unwrap();
-            assert_eq!(project_settings.csl_style.as_deref(), Some("apa"));
-            assert!(project_settings.add_soft_hyphens);
-            assert!(!project_settings.toc_enabled);
-            assert_eq!(data.sections.len(), 1);
+        fn tree(imported: Vec<ImportedSection>) -> ExportTree {
+            let layout = crate::templates_editor::legacy_template::legacy_layout();
+            build_export_tree(&layout, imported, &settings(), None, &HashMap::new()).unwrap()
         }
 
         #[test]
-        fn multiple_posts_get_generic_title_and_toc() {
-            let data = build_project_data(
-                vec![imported("One", "A"), imported("Two", "B")],
+        fn single_post_provides_book_metadata() {
+            use crate::templates_editor::legacy_template::*;
+            let data = tree(vec![imported("A post", "Jane")]);
+            assert_eq!(data.title, "A post");
+            let metadata = &data.views.0[METADATA_VIEW].values.0;
+            assert_eq!(metadata[TITLE], FieldValue::Text("A post".to_string()));
+            assert_eq!(
+                metadata[AUTHORS],
+                FieldValue::Persons(vec![PersonUuidOrString::NameString("Jane".to_string())])
+            );
+            let project_settings = &data.views.0[SETTINGS_VIEW].values.0;
+            assert_eq!(
+                project_settings[CSL_STYLE],
+                FieldValue::CslStyle("apa".to_string())
+            );
+            assert_eq!(project_settings[ADD_SOFT_HYPHENS], FieldValue::Bool(true));
+            let chapters = &data.views.0[CONTENTS_VIEW].children;
+            assert_eq!(chapters.len(), 1);
+            assert_eq!(
+                chapters[0].values.0[TITLE],
+                FieldValue::Text("A post".to_string())
+            );
+        }
+
+        #[test]
+        fn multiple_posts_get_generic_title() {
+            use crate::templates_editor::legacy_template::*;
+            let data = tree(vec![imported("One", "A"), imported("Two", "B")]);
+            assert_eq!(data.title, "Imported posts");
+            assert_eq!(data.views.0[CONTENTS_VIEW].children.len(), 2);
+        }
+
+        #[test]
+        fn project_values_are_validated_and_applied_last() {
+            use crate::templates_editor::legacy_template::*;
+            let layout = legacy_layout();
+            let values: HashMap<String, FieldValues> = serde_json::from_value(serde_json::json!({
+                "metadata": {"title": {"type": "text", "value": "Own title"}}
+            }))
+            .unwrap();
+            assert_eq!(validate_project_values(&layout, &values), Ok(()));
+            let data = build_export_tree(
+                &layout,
+                vec![imported("A post", "Jane")],
                 &settings(),
                 None,
-            );
-            assert_eq!(data.metadata.unwrap().title, "Imported posts");
-            assert!(data.settings.unwrap().toc_enabled);
-            assert_eq!(data.sections.len(), 2);
+                &values,
+            )
+            .unwrap();
+            assert_eq!(data.title, "Own title");
+
+            for invalid in [
+                serde_json::json!({"contents": {"title": {"type": "text", "value": "x"}}}),
+                serde_json::json!({"metadata": {"nope": {"type": "text", "value": "x"}}}),
+                serde_json::json!({"metadata": {"title": {"type": "int", "value": 1}}}),
+                serde_json::json!({"section": {}}),
+            ] {
+                let values: HashMap<String, FieldValues> = serde_json::from_value(invalid).unwrap();
+                assert!(validate_project_values(&layout, &values).is_err());
+            }
         }
 
         /// The exact request bodies from `add_render_job`'s doc comment, parsed to catch drift
@@ -1095,7 +1349,6 @@ mod inner {
                 instance_url: "https://example.org".to_string(),
                 project_cache_time: 0,
                 data_path,
-                database_url: "".to_string(),
                 database_max_connections: 1,
                 file_lock_timeout: 0,
                 backup_to_file_interval: 0,
@@ -1103,36 +1356,13 @@ mod inner {
                 max_import_threads: 1,
                 max_external_rendering_jobs: 1,
                 external_rendering_result_validity: 3600,
-                rendering_server_timeout: 0,
-                rendering_server_connect_timeout: 0,
-                rendering_preprocessing_timeout: 0,
                 import_timeout: 5,
-                zotero_translation_server: "".to_string(),
                 export_servers: vec![ExportServer {
                     hostname: "".to_string(),
                     port: 0,
                     domain_name: "".to_string(),
                 }],
-                ca_cert_path: "".to_string(),
-                client_cert_path: "".to_string(),
-                client_key_path: "".to_string(),
-                revocation_list_path: "".to_string(),
-                version: "test".to_string(),
-                max_login_attempts: 5,
-                public_registration: false,
-                lockout_window_minutes: 15,
-                smtp_connection_url: "".to_string(),
-                mail_from_address: "".to_string(),
-                smtp_pool_min_idle: 0,
-                smtp_pool_max_size: 0,
-                smtp_pool_idle_timeout: 0,
-                mail_max_retries: 0,
-                mail_base_retry_delay_seconds: 0,
-                email_verification_validity_hours: 24,
-                email_verification_resend_cooldown_minutes: 1,
-                min_password_length: 8,
-                zotero_translation_timeout: 2,
-                import_media_download_timeout: 30,
+                ..crate::session::login::integration_tests::test_settings()
             }
         }
 

@@ -1,9 +1,9 @@
-use crate::db::repositories::{folders, sections};
+use crate::db::repositories::{folders, project_sections};
 use crate::db::section_content;
+use crate::permissions::AuthorizedProject;
 use crate::projects::websocket::WebsocketMessage::{
     DOCUPDATE, RECEIVEDDOCUPDATE, REMOVECURSOR, SETCURSOR,
 };
-use crate::session::session_guard::Session;
 use crate::settings::Settings;
 use dashmap::DashMap;
 use dashmap::mapref::one::{Ref, RefMut};
@@ -38,6 +38,12 @@ impl WebsocketManager {
         }
     }
 
+    /// Drops a loaded document without saving it, e.g. after its section was deleted. Clients
+    /// still attached get no further updates for it.
+    pub fn evict_document(&self, document_id: &uuid::Uuid) {
+        self.documents.remove(document_id);
+    }
+
     pub fn get_document(&self, document_id: &uuid::Uuid) -> Option<Ref<'_, Uuid, DocumentState>> {
         self.documents.get(document_id)
     }
@@ -57,8 +63,8 @@ impl WebsocketManager {
     /// - document_id: The id of the document to load
     /// - client_id: The id of the client that requested the document, will be inserted into the document's clients list
     ///
-    /// Before loading, verifies (via the `sections` table) that the section actually belongs
-    /// to `project_id`; if it belongs to a different project the load is refused.
+    /// Before loading, verifies (via `project_section_docs`) that the document belongs to
+    /// `project_id`; documents of other projects and unknown documents are refused.
     ///
     /// Returns None if the document is already loaded, belongs to another project, or an
     /// error occurs
@@ -74,21 +80,18 @@ impl WebsocketManager {
         }
         debug!("Creating ydoc for section {}", document_id);
 
-        // The section row is the source of truth for which project a section belongs to.
-        // If it already exists, refuse to attach unless it actually belongs to `project_id`
-        // (today's code has no such check at all, trusting the client-supplied project_id).
-        // If it doesn't exist yet, treat this as a brand-new/empty document — in practice the
-        // section row is always created first via `add_content`/`sections::insert` before the
-        // frontend ever opens a websocket for it, so this is just the "not yet persisted" case.
-        match sections::get_project_id(&self.pool, *document_id).await {
-            Ok(actual_project_id) if actual_project_id != *project_id => {
+        // The document must belong to a block editor of a section of `project_id`
+        // (`project_section_docs`, written together with the section), the client-supplied
+        // project id alone isn't trusted.
+        match project_sections::project_of_doc(&self.pool, *document_id).await {
+            Ok(Some(actual_project_id)) if actual_project_id == *project_id => {}
+            other => {
                 error!(
-                    "Refusing to load section {}: belongs to project {}, not {}",
-                    document_id, actual_project_id, project_id
+                    "Refusing to load document {}: belongs to {:?}, not project {}",
+                    document_id, other, project_id
                 );
                 return None;
             }
-            _ => {}
         }
 
         let ydoc = Doc::new();
@@ -301,8 +304,8 @@ impl DocumentState {
         let binary_update = self.doc.transact().encode_diff_v1(&StateVector::default());
 
         // Bail out if the section was deleted (or reassigned to another project) concurrently.
-        match sections::get_project_id(pool, *document_id).await {
-            Ok(actual_project_id) if actual_project_id == *project_id => {}
+        match project_sections::project_of_doc(pool, *document_id).await {
+            Ok(Some(actual_project_id)) if actual_project_id == *project_id => {}
             _ => return Err(()),
         }
 
@@ -503,35 +506,17 @@ const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(60);
 /// relays broadcast updates from other clients, and on disconnect removes the client from
 /// the document's active-client list, saving and evicting the document once no clients
 /// remain attached to it.
-#[get("/api/projects/<project_id>/websocket")]
+#[get("/api/projects/<_>/websocket")]
 pub async fn websocket<'a>(
     ws: ws::WebSocket,
-    _session: Session,
-    project_id: &'a str,
+    auth: AuthorizedProject,
     pool: &'a State<PgPool>,
     settings: &'a State<Settings>,
     websocket_manager: &'a State<Arc<WebsocketManager>>,
 ) -> ws::Channel<'a> {
     let pool = pool.inner().clone();
     let settings = settings.inner().clone();
-    let project_id = match uuid::Uuid::parse_str(project_id) {
-        Ok(project_id) => project_id,
-        Err(e) => {
-            // Invalid project ID, return error via WebSocket
-            error!("Failed to parse project ID: {}", e);
-            let error_ws_msg = WebsocketMessage::ERROR(ErrorMessage {
-                status: 400,
-                error: "Invalid project id".to_string(),
-            });
-            let data: Vec<u8> = error_ws_msg.into();
-            return ws.channel(move |mut stream| {
-                Box::pin(async move {
-                    let _ = stream.send(data.into()).await;
-                    Ok(())
-                })
-            });
-        }
-    };
+    let project_id = auth.id;
     ws.channel(move |mut stream| Box::pin(async move {
         let client_id = uuid::Uuid::new_v4();
         let mut document_id : Option<uuid::Uuid> = None;
@@ -940,47 +925,19 @@ mod tests {
     fn dummy_settings() -> Settings {
         Settings {
             app_title: "test".to_string(),
-            instance_url: "".to_string(),
             project_cache_time: 0,
             data_path: "/tmp".to_string(),
-            database_url: "".to_string(),
             database_max_connections: 1,
             file_lock_timeout: 0,
             backup_to_file_interval: 0,
             max_connections_to_rendering_server: 0,
             max_import_threads: 0,
-            max_external_rendering_jobs: 0,
-            external_rendering_result_validity: 0,
-            rendering_server_timeout: 0,
-            rendering_server_connect_timeout: 0,
-            rendering_preprocessing_timeout: 0,
-            import_timeout: 0,
-            zotero_translation_server: "".to_string(),
             export_servers: vec![ExportServer {
                 hostname: "".to_string(),
                 port: 0,
                 domain_name: "".to_string(),
             }],
-            ca_cert_path: "".to_string(),
-            client_cert_path: "".to_string(),
-            client_key_path: "".to_string(),
-            revocation_list_path: "".to_string(),
-            version: "test".to_string(),
-            max_login_attempts: 5,
-            public_registration: false,
-            lockout_window_minutes: 15,
-            smtp_connection_url: "".to_string(),
-            mail_from_address: "".to_string(),
-            smtp_pool_min_idle: 0,
-            smtp_pool_max_size: 0,
-            smtp_pool_idle_timeout: 0,
-            mail_max_retries: 0,
-            mail_base_retry_delay_seconds: 0,
-            email_verification_validity_hours: 24,
-            email_verification_resend_cooldown_minutes: 1,
-            min_password_length: 8,
-            zotero_translation_timeout: 2,
-            import_media_download_timeout: 30,
+            ..crate::session::login::integration_tests::test_settings()
         }
     }
 
@@ -995,20 +952,50 @@ mod tests {
         .unwrap()
     }
 
+    /// Adds a chapter to the project, returns the id of its content document
+    async fn seed_doc(pool: &PgPool, project_id: Uuid) -> Uuid {
+        use crate::db::repositories::project_sections;
+        use crate::templates_editor::legacy_template::*;
+        use crate::templates_editor::template::FieldValue;
+        let layout = legacy_layout();
+        let mut tx = pool.begin().await.unwrap();
+        let tree = project_sections::create_for_project(&mut tx, project_id, &layout, "Test")
+            .await
+            .unwrap();
+        let chapter = crate::templates_editor::values::instantiate(&layout, SECTION_VIEW).unwrap();
+        project_sections::add_child(
+            &mut tx,
+            project_id,
+            tree.0[CONTENTS_VIEW].id,
+            None,
+            &chapter,
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        match chapter.values.0[CONTENT] {
+            FieldValue::Yrs(doc) => doc,
+            _ => unreachable!(),
+        }
+    }
+
     #[sqlx::test]
     async fn refuses_to_load_a_section_that_belongs_to_another_project(
         pool: PgPool,
     ) -> sqlx::Result<()> {
         let real_project = seed_project(&pool).await;
         let other_project = seed_project(&pool).await;
-        let section_id: Uuid = sqlx::query_scalar!(
-            "INSERT INTO sections (project_id, position, title) VALUES ($1, 1000, 'S') RETURNING id",
-            real_project
-        )
-        .fetch_one(&pool)
-        .await?;
+        let section_id = seed_doc(&pool, real_project).await;
 
         let manager = WebsocketManager::new(pool.clone(), Arc::new(dummy_settings()));
+        // Unknown documents are refused as well
+        let unknown = Uuid::new_v4();
+        assert_eq!(
+            manager
+                .load_document_from_storage(&real_project, &unknown, None)
+                .await,
+            None
+        );
         // Attempt to attach to the section under the WRONG project id.
         let result = manager
             .load_document_from_storage(&other_project, &section_id, None)
@@ -1030,12 +1017,7 @@ mod tests {
         pool: PgPool,
     ) -> sqlx::Result<()> {
         let project_id = seed_project(&pool).await;
-        let section_id: Uuid = sqlx::query_scalar!(
-            "INSERT INTO sections (project_id, position, title) VALUES ($1, 1000, 'S') RETURNING id",
-            project_id
-        )
-        .fetch_one(&pool)
-        .await?;
+        let section_id = seed_doc(&pool, project_id).await;
 
         let settings = dummy_settings();
         let doc = Doc::new();
