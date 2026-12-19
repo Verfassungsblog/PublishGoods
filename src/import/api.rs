@@ -79,10 +79,13 @@ pub struct WordpressImportRequest {
 #[post("/api/import/upload", data = "<upload>")]
 pub async fn import_from_upload(
     mut upload: Form<FileUpload<'_>>,
-    _session: Session,
+    session: Session,
+    pool: &State<sqlx::PgPool>,
     settings: &State<Settings>,
     import_processor: &State<Arc<ImportProcessor>>,
 ) -> APIResult<Uuid> {
+    let project_id = Uuid::parse_str(&upload.project_id)?;
+    crate::permissions::check_project(pool.inner(), session.user_id, project_id).await?;
     debug!(
         "Uploading file for import for project {}",
         upload.project_id
@@ -114,7 +117,6 @@ pub async fn import_from_upload(
         None => None,
     };
 
-    let project_id = Uuid::parse_str(&upload.project_id)?;
     let parent_section_id = upload
         .parent_section_id
         .as_deref()
@@ -159,13 +161,14 @@ pub async fn import_from_upload(
 #[post("/api/import/wordpress", data = "<job>")]
 pub async fn import_from_wordpress(
     job: Json<WordpressImportRequest>,
-    _session: Session,
-    _settings: &State<Settings>,
+    session: Session,
+    pool: &State<sqlx::PgPool>,
     import_processor: &State<Arc<ImportProcessor>>,
 ) -> APIResult<Uuid> {
     let id = Uuid::new_v4();
 
     let job = job.into_inner();
+    crate::permissions::check_project(pool.inner(), session.user_id, job.project_id).await?;
 
     let import_job_data = match job.data {
         WordpressImportData::WordpressLinks(links) => ImportJobData::WordpressLinks(links),

@@ -127,6 +127,15 @@ pub async fn has_permission(
     }
 }
 
+/// Checks that `user_id` may act on the project (any member of its team), for handlers that get
+/// the project id elsewhere than in the path (use [`AuthorizedProject`] otherwise). An unknown
+/// project and one the user can't access both yield `ResourceNotFound`.
+pub async fn check_project(pool: &PgPool, user_id: Uuid, project_id: Uuid) -> Result<(), ApiError> {
+    has_permission(pool, ResourceType::Project, project_id, user_id, None)
+        .await
+        .map(|_| ())
+}
+
 /// Checks that `user_id` may act on every person in `person_ids` (see [`has_permission`] with
 /// [`ResourceType::Person`] and no minimum role), in a single query. An unknown person and one
 /// the user can't access both yield `ResourceNotFound`.

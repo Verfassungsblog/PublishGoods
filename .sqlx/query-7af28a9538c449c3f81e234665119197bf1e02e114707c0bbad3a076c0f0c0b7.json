@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT t.id AS team_id, t.name AS team_name,\n                  p.id AS \"project_id?\", p.title AS \"title?\",\n                  p.last_interaction AS \"last_interaction?\"\n           FROM teams t\n           JOIN users_teams ut ON ut.team_id = t.id\n           LEFT JOIN projects p ON p.owner_team_id = t.id\n           WHERE ut.user_id = $1\n           ORDER BY t.name, t.id, p.last_interaction DESC, p.id",
+  "query": "SELECT t.id AS team_id, t.name AS team_name,\n                  p.id AS \"project_id?\", p.title AS \"title?\",\n                  p.last_interaction AS \"last_interaction?\"\n           FROM teams t\n           JOIN users_teams ut ON ut.team_id = t.id\n           LEFT JOIN projects p ON p.owner_team_id = t.id AND p.v2_migrated\n           WHERE ut.user_id = $1\n           ORDER BY t.name, t.id, p.last_interaction DESC, p.id",
   "describe": {
     "columns": [
       {
@@ -72,5 +72,5 @@
       false
     ]
   },
-  "hash": "9a918054a973f4523145f90f325a35422a0461a934a158fc9d55484c9d387d52"
+  "hash": "7af28a9538c449c3f81e234665119197bf1e02e114707c0bbad3a076c0f0c0b7"
 }

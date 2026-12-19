@@ -26,13 +26,15 @@ pub struct NewLocalRenderingRequest {
 ///
 /// Returns the [uuid::Uuid] of the created rendering request
 #[post("/api/export/request", data = "<request>")]
-pub fn add_local_rendering_request(
-    _session: Session,
+pub async fn add_local_rendering_request(
+    session: Session,
+    pool: &State<sqlx::PgPool>,
     rendering_manager: &State<Arc<RenderingManager>>,
     request: Json<NewLocalRenderingRequest>,
 ) -> APIResult<uuid::Uuid> {
     let rendering_manager = Arc::clone(rendering_manager.inner());
     let request = request.into_inner();
+    crate::permissions::check_project(pool.inner(), session.user_id, request.project_id).await?;
 
     // Generate request id
     let request_id = uuid::Uuid::new_v4();

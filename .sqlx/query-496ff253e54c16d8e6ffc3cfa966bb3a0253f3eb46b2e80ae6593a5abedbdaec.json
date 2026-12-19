@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT owner_team_id FROM projects WHERE id = $1",
+  "query": "SELECT owner_team_id FROM projects WHERE id = $1 AND v2_migrated",
   "describe": {
     "columns": [
       {
@@ -24,5 +24,5 @@
       false
     ]
   },
-  "hash": "f739441809114d16baa96ce6a2e27bb88cff38a5034e91b058dc15c06c2c7c0b"
+  "hash": "496ff253e54c16d8e6ffc3cfa966bb3a0253f3eb46b2e80ae6593a5abedbdaec"
 }

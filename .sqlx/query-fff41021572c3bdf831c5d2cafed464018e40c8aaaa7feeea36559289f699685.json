@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, title, last_interaction, folder FROM projects\n             WHERE owner_team_id IN (SELECT team_id FROM users_teams WHERE user_id = $1)",
+  "query": "SELECT id, title, last_interaction, folder FROM projects\n             WHERE owner_team_id IN (SELECT team_id FROM users_teams WHERE user_id = $1)\n               AND v2_migrated",
   "describe": {
     "columns": [
       {
@@ -60,5 +60,5 @@
       true
     ]
   },
-  "hash": "0aef510cfa49f80328cb5dc7cfaf4b47ec32ca2fba845aff7c13ebd24937dc04"
+  "hash": "fff41021572c3bdf831c5d2cafed464018e40c8aaaa7feeea36559289f699685"
 }

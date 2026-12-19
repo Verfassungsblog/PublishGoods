@@ -31,11 +31,12 @@ pub struct BibTreeEntry {
 #[get("/api/project/<project_id>/bibliography")]
 pub async fn get_bibliography_tree(
     project_id: &str,
-    _session: Session,
+    session: Session,
     pool: &State<PgPool>,
 ) -> APIResult<Vec<BibTreeEntry>> {
     let project_uuid = Uuid::parse_str(project_id)
         .map_err(|_| ApiError::from(ApiErrorType::UnparsableParameter("project_id".to_string())))?;
+    crate::permissions::check_project(pool.inner(), session.user_id, project_uuid).await?;
     let bibliography = bibliography::get_all_for_project(pool.inner(), project_uuid).await?;
 
     // Build the tree
@@ -135,11 +136,12 @@ fn entry_sort_key(id: Uuid, bib: &Bibliography) -> (u8, String) {
 pub async fn get_bibliography_entry(
     project_id: &str,
     entry_id: &str,
-    _session: Session,
+    session: Session,
     pool: &State<PgPool>,
 ) -> APIResult<BibEntryOrFolder> {
     let project_uuid = Uuid::parse_str(project_id)
         .map_err(|_| ApiError::from(ApiErrorType::UnparsableParameter("project_id".to_string())))?;
+    crate::permissions::check_project(pool.inner(), session.user_id, project_uuid).await?;
     let entry_uuid = Uuid::parse_str(entry_id)
         .map_err(|_| ApiError::from(ApiErrorType::UnparsableParameter("entry_id".to_string())))?;
 
@@ -166,11 +168,12 @@ pub struct BibSearchResult {
 pub async fn search_bibliography_entries(
     project_id: &str,
     q: &str,
-    _session: Session,
+    session: Session,
     pool: &State<PgPool>,
 ) -> APIResult<Vec<BibSearchResult>> {
     let project_uuid = Uuid::parse_str(project_id)
         .map_err(|_| ApiError::from(ApiErrorType::UnparsableParameter("project_id".to_string())))?;
+    crate::permissions::check_project(pool.inner(), session.user_id, project_uuid).await?;
     let bibliography = bibliography::get_all_for_project(pool.inner(), project_uuid).await?;
     let needle = q.to_lowercase();
 
@@ -235,11 +238,12 @@ pub async fn search_bibliography_entries(
 pub async fn post_bibliography_entry(
     project_id: &str,
     entry: Json<BibEntryOrFolder>,
-    _session: Session,
+    session: Session,
     pool: &State<PgPool>,
 ) -> APIResult<Uuid> {
     let project_uuid = Uuid::parse_str(project_id)
         .map_err(|_| ApiError::from(ApiErrorType::UnparsableParameter("project_id".to_string())))?;
+    crate::permissions::check_project(pool.inner(), session.user_id, project_uuid).await?;
 
     let id = bibliography::insert(pool.inner(), project_uuid, &entry.into_inner()).await?;
     Ok(id.into())
@@ -252,11 +256,12 @@ pub async fn patch_bibliography_entry(
     project_id: &str,
     entry_id: &str,
     patch: Json<BibEntryOrFolder>,
-    _session: Session,
+    session: Session,
     pool: &State<PgPool>,
 ) -> APIResult<()> {
     let project_uuid = Uuid::parse_str(project_id)
         .map_err(|_| ApiError::from(ApiErrorType::UnparsableParameter("project_id".to_string())))?;
+    crate::permissions::check_project(pool.inner(), session.user_id, project_uuid).await?;
     let entry_uuid = Uuid::parse_str(entry_id)
         .map_err(|_| ApiError::from(ApiErrorType::UnparsableParameter("entry_id".to_string())))?;
 
@@ -270,11 +275,12 @@ pub async fn patch_bibliography_entry(
 pub async fn delete_bibliography_entry(
     project_id: &str,
     entry_id: &str,
-    _session: Session,
+    session: Session,
     pool: &State<PgPool>,
 ) -> APIResult<()> {
     let project_uuid = Uuid::parse_str(project_id)
         .map_err(|_| ApiError::from(ApiErrorType::UnparsableParameter("project_id".to_string())))?;
+    crate::permissions::check_project(pool.inner(), session.user_id, project_uuid).await?;
     let entry_uuid = Uuid::parse_str(entry_id)
         .map_err(|_| ApiError::from(ApiErrorType::UnparsableParameter("entry_id".to_string())))?;
 

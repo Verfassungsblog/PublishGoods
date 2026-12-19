@@ -388,6 +388,13 @@ pub async fn resolve_orphaned_value(
             values::validate_value(target, &value).map_err(|e| {
                 ApiError::invalid_values(BTreeMap::from([(field.clone(), e.to_string())]))
             })?;
+            // an incompatible value of the target is kept, like `apply_client_values` does
+            if let Some(stored) = row.values.0.get(&field)
+                && !values::fits(&target.field_type, stored)
+            {
+                let previous = values::previous_key(&field, |key| row.values.0.contains_key(key));
+                set.0.insert(previous, stored.clone());
+            }
             set.0.insert(field, value);
         }
     }
@@ -681,6 +688,7 @@ mod integration_tests {
                     crate::projects::api::upload_to_project,
                     crate::projects::api::get_project_upload,
                     crate::projects::api::delete_project_upload,
+                    crate::projects::api::bibliography::get_bibliography_tree,
                 ],
             );
         let client = Client::tracked(rocket).await.unwrap();
@@ -1003,6 +1011,19 @@ mod integration_tests {
             assert_eq!(response.status(), Status::NotFound);
         }
         assert!(w.settings.project_uploads_dir(foreign).join(&file).exists());
+        // the same for other routes taking the project id elsewhere
+        let own = w
+            .client
+            .get(format!("/api/project/{}/bibliography", w.project))
+            .dispatch()
+            .await;
+        assert_eq!(own.status(), Status::Ok);
+        let response = w
+            .client
+            .get(format!("/api/project/{foreign}/bibliography"))
+            .dispatch()
+            .await;
+        assert_eq!(response.status(), Status::NotFound);
 
         // only plain file names of the project's own upload directory
         let escape = w
@@ -1102,14 +1123,18 @@ mod integration_tests {
             section["orphaned_values"]["notes_previous"]["value"],
             "Old notes"
         );
-        // editing the group in the new version keeps its hidden field
+        // editing the group in the new version keeps its hidden field, writing the retyped
+        // field moves its old value aside
         let (status, body) = w
             .send(
                 rocket::http::Method::Patch,
                 "/sections",
-                json!({&book: {"meta": {"type": "group", "value": {
-                    "isbn": {"type": "text", "value": "978-4"}
-                }}}}),
+                json!({&book: {
+                    "meta": {"type": "group", "value": {
+                        "isbn": {"type": "text", "value": "978-4"}
+                    }},
+                    "pages": {"type": "text", "value": "about 120"}
+                }}),
             )
             .await;
         assert_eq!(status, Status::Ok, "{body}");
@@ -1121,7 +1146,9 @@ mod integration_tests {
         let (_, section) = book_section(&w).await;
         let values = &section["values"];
         assert_eq!(values["title"]["value"], "Book");
-        assert_eq!(values["pages"]["value"], 120);
+        // the old int value is kept next to the text of version two
+        assert_eq!(section["orphaned_values"]["pages"]["value"], "about 120");
+        assert_eq!(section["orphaned_values"]["pages_previous"]["value"], 120);
         assert_eq!(values["meta"]["value"]["isbn"]["value"], "978-4");
         assert_eq!(values["meta"]["value"]["series"]["value"], "Series");
         // the old text value of `notes` was moved aside for the block editor's document
