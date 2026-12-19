@@ -1,12 +1,24 @@
 import {FieldValues} from "../../../api_requests";
-import {el, value_of, WidgetFactory} from "./types";
+import {el, label_of, value_of, WidgetFactory} from "./types";
 import {render_fields} from "./fields";
 
-/** Fields shown together, sent as one value (the server keeps the documents of block editors) */
+/**
+ * Fields shown together, sent as one value (the server keeps the documents of block editors).
+ * A `collapsible` group is a container with its label as header that can be collapsed.
+ */
 export const field_group: WidgetFactory = (field, value, on_change, ctx) => {
     const wrapper = el("div", "view-group");
+    let fields_container: HTMLElement = wrapper;
+    if (field.collapsible) {
+        const details = el("details", "view-group-collapsible");
+        details.open = !field.collapsed;
+        details.append(el("summary", "view-group-summary", {}, label_of(field)));
+        fields_container = el("div", "view-group-fields");
+        details.append(fields_container);
+        wrapper.append(details);
+    }
     const values: FieldValues = {...(value_of(value, "group") ?? {})};
-    render_fields(wrapper, field.fields || [], values, (sub_field, sub_value) => {
+    render_fields(fields_container, field.fields || [], values, (sub_field, sub_value) => {
         if (sub_value === null) {
             delete values[sub_field.name];
         } else {
@@ -23,7 +35,7 @@ export const list: WidgetFactory = (field, value, on_change, ctx) => {
     const rows: FieldValues[] = (value_of(value, "list") ?? []).map(row => ({...row}));
     const send = () => on_change(rows.length ? {type: "list", value: rows.map(row => ({...row}))} : null);
     const rows_element = el("div", "view-list-rows");
-    const add = el("button", "btn btn-sm btn-outline-primary", {type: "button"}, "Add row");
+    const add = el("button", "btn btn-sm btn-primary", {type: "button"}, "Add row");
 
     const render = () => {
         rows_element.innerHTML = "";
@@ -40,7 +52,7 @@ export const list: WidgetFactory = (field, value, on_change, ctx) => {
             }, ctx);
             const actions = el("div", "view-list-row-actions");
             const button = (text: string, title: string, action: () => void, disabled: boolean) => {
-                const b = el("button", "btn btn-sm btn-outline-secondary", {type: "button", title}, text);
+                const b = el("button", "btn btn-sm btn-primary view-list-row-action", {type: "button", title}, text);
                 b.disabled = disabled;
                 b.addEventListener("click", () => {
                     action();

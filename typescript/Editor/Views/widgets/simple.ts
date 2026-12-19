@@ -45,7 +45,7 @@ export const color: WidgetFactory = (field, value, on_change) => {
     const input = el("input", "form-control form-control-color", {type: "color"});
     const current = value_of(value, "text");
     input.value = current ?? "#000000";
-    const clear = el("button", "btn btn-sm btn-outline-secondary ms-2", {type: "button"}, "Clear");
+    const clear = el("button", "btn btn-sm btn-primary ms-2", {type: "button"}, "Clear");
     clear.classList.toggle("hide", !current);
     input.addEventListener("change", () => {
         clear.classList.remove("hide");

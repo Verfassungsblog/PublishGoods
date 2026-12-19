@@ -1146,15 +1146,34 @@ customstyle{
     border-color: #c9e3cf;
 }
 .view-chip-remove{
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 1.4rem;
+    height: 1.4rem;
     border: none;
+    border-radius: 50%;
     background: none;
     color: #c0392b;
-    padding: 0 2px;
+    font-size: 1.15rem;
     line-height: 1;
+    padding: 0;
+}
+.view-chip-remove:hover{
+    background-color: #c0392b;
+    color: white;
 }
 .view-group{
     border-left: 3px solid #eef0f7;
     padding-left: 0.75rem;
+}
+.view-group-summary{
+    font-weight: 600;
+    cursor: pointer;
+    margin-bottom: 0.5rem;
+}
+.view-group-collapsible:not([open]) > .view-group-summary{
+    margin-bottom: 0;
 }
 .view-list-row{
     display: flex;
@@ -1171,6 +1190,13 @@ customstyle{
     display: flex;
     gap: 2px;
 }
+.view-list-row-action{
+    min-width: 1.8rem;
+}
+.view-list-row-action:disabled{
+    opacity: 0.4;
+    cursor: default;
+}
 .view-upload-item{
     display: flex;
     align-items: center;
@@ -1185,8 +1211,57 @@ customstyle{
 .view-block-editor{
     border: 1px solid #e3e3e3;
     border-radius: 4px;
-    padding: 0.5rem 1rem;
+    /* EditorJS puts its plus and settings buttons left of the content, in narrow editors right
+       of it: room for them inside the border */
+    padding: 0.5rem 1rem 0.5rem 4rem;
     min-height: 120px;
+}
+.view-block-editor:has(.codex-editor--narrow){
+    padding: 0.5rem 3rem 0.5rem 1rem;
+}
+.view-orphaned{
+    margin-top: 1.5rem;
+    padding: 0.75rem 1rem;
+    background-color: #fff8e1;
+    border: 1px solid #f0c36d;
+    border-radius: 4px;
+}
+.view-orphaned-type{
+    margin-left: 0.5rem;
+    padding: 0 6px;
+    border-radius: 8px;
+    background-color: #f0e2b6;
+    font-size: 0.8rem;
+}
+.view-orphaned-title{
+    font-size: 1.1rem;
+}
+.view-orphaned-value{
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    gap: 0.5rem;
+    border-top: 1px solid rgba(0, 0, 0, 0.1);
+    padding-top: 0.5rem;
+    margin-top: 0.5rem;
+}
+.view-orphaned-info{
+    min-width: 0;
+    flex: 1 1 20rem;
+}
+.view-orphaned-preview{
+    font-size: 0.875rem;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+}
+.view-orphaned-actions{
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.25rem;
+}
+.view-orphaned-target{
+    width: auto;
 }
 .view-ddc .ddc_select{
     margin-right: 0.5rem;

@@ -63,8 +63,9 @@ export function render_fields(
             name: field.name,
             type: field.type,
             label: label_of(field),
-            // checkboxes show their label next to the box, labels are their description
-            show_label: field.type !== "checkbox",
+            // checkboxes show their label next to the box, labels are their description, and
+            // collapsible groups in their header
+            show_label: field.type !== "checkbox" && !(field.type === "field_group" && field.collapsible),
             required: field.required,
             description: field.description,
             width,

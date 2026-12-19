@@ -1014,4 +1014,225 @@ mod integration_tests {
         let _ = std::fs::remove_dir_all(&w.settings.data_path);
         Ok(())
     }
+
+    /// Sets the layout of a new template of the test team as the project's template
+    async fn use_layout(w: &World, layout: serde_json::Value) -> Uuid {
+        let template = templates::insert(&w.pool, w.team, "T", "").await.unwrap();
+        let layout: TemplateLayout = serde_json::from_value(layout).unwrap();
+        templates::set_layout(&w.pool, template, &layout)
+            .await
+            .unwrap();
+        projects::update_template(&w.pool, w.project, Some(template))
+            .await
+            .unwrap();
+        template
+    }
+
+    async fn book_section(w: &World) -> (String, Value) {
+        let tree = w.tree().await;
+        let book = tree
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|node| node["view"] == "book")
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let (status, section) = w.get(&format!("/sections/{book}")).await;
+        assert_eq!(status, Status::Ok, "{section}");
+        (book, section["data"].clone())
+    }
+
+    fn version_one() -> Value {
+        json!({"root_views": ["book"], "views": [{"name": "book", "fields": [
+            {"name": "title", "type": "text", "role": "title"},
+            {"name": "pages", "type": "number"},
+            {"name": "notes", "type": "text"},
+            {"name": "meta", "type": "field_group", "fields": [
+                {"name": "isbn", "type": "text"},
+                {"name": "series", "type": "text"}
+            ]}
+        ]}]})
+    }
+
+    /// Changes of the template (removed, retyped and renamed fields, a group losing a field)
+    /// never lose values: they are hidden, survive edits of the new version and come back with
+    /// the old one.
+    #[sqlx::test]
+    async fn template_changes_keep_all_values(pool: PgPool) -> sqlx::Result<()> {
+        let w = world(pool).await;
+        let old = use_layout(&w, version_one()).await;
+        let (book, _) = book_section(&w).await;
+        let (status, body) = w
+            .send(
+                rocket::http::Method::Patch,
+                "/sections",
+                json!({&book: {
+                    "title": {"type": "text", "value": "Book"},
+                    "pages": {"type": "int", "value": 120},
+                    "notes": {"type": "text", "value": "Old notes"},
+                    "meta": {"type": "group", "value": {
+                        "isbn": {"type": "text", "value": "978-3"},
+                        "series": {"type": "text", "value": "Series"}
+                    }}
+                }}),
+            )
+            .await;
+        assert_eq!(status, Status::Ok, "{body}");
+
+        // version two: `pages` became text, `notes` a block editor, `series` left the group
+        let new = use_layout(
+            &w,
+            json!({"root_views": ["book"], "views": [{"name": "book", "fields": [
+                {"name": "title", "type": "text", "role": "title"},
+                {"name": "pages", "type": "text"},
+                {"name": "notes", "type": "block_editor"},
+                {"name": "meta", "type": "field_group", "fields": [
+                    {"name": "isbn", "type": "text"}
+                ]}
+            ]}]}),
+        )
+        .await;
+        let (_, section) = book_section(&w).await;
+        assert!(section["values"]["pages"].is_null());
+        assert_eq!(section["values"]["notes"]["type"], "yrs");
+        assert_eq!(section["orphaned_values"]["pages"]["value"], 120);
+        assert_eq!(
+            section["orphaned_values"]["notes_previous"]["value"],
+            "Old notes"
+        );
+        // editing the group in the new version keeps its hidden field
+        let (status, body) = w
+            .send(
+                rocket::http::Method::Patch,
+                "/sections",
+                json!({&book: {"meta": {"type": "group", "value": {
+                    "isbn": {"type": "text", "value": "978-4"}
+                }}}}),
+            )
+            .await;
+        assert_eq!(status, Status::Ok, "{body}");
+
+        // back to version one: everything is there again, with the edit
+        projects::update_template(&w.pool, w.project, Some(old))
+            .await
+            .unwrap();
+        let (_, section) = book_section(&w).await;
+        let values = &section["values"];
+        assert_eq!(values["title"]["value"], "Book");
+        assert_eq!(values["pages"]["value"], 120);
+        assert_eq!(values["meta"]["value"]["isbn"]["value"], "978-4");
+        assert_eq!(values["meta"]["value"]["series"]["value"], "Series");
+        // the old text value of `notes` was moved aside for the block editor's document
+        assert_eq!(
+            section["orphaned_values"]["notes_previous"]["value"],
+            "Old notes"
+        );
+        assert_eq!(section["orphaned_values"]["notes"]["type"], "yrs");
+
+        // and the document of version two is still there when switching again
+        projects::update_template(&w.pool, w.project, Some(new))
+            .await
+            .unwrap();
+        let (_, section) = book_section(&w).await;
+        assert_eq!(section["values"]["notes"]["type"], "yrs");
+        Ok(())
+    }
+
+    #[sqlx::test]
+    async fn orphaned_values_can_be_resolved(pool: PgPool) -> sqlx::Result<()> {
+        let w = world(pool).await;
+        use_layout(&w, version_one()).await;
+        let (book, _) = book_section(&w).await;
+        let (status, _) = w
+            .send(
+                rocket::http::Method::Patch,
+                "/sections",
+                json!({&book: {
+                    "pages": {"type": "int", "value": 120},
+                    "notes": {"type": "text", "value": "Old notes"},
+                    "title": {"type": "text", "value": "Book"}
+                }}),
+            )
+            .await;
+        assert_eq!(status, Status::Ok);
+        use_layout(
+            &w,
+            json!({"root_views": ["book"], "views": [{"name": "book", "fields": [
+                {"name": "headline", "type": "text", "role": "title"},
+                {"name": "count", "type": "number"},
+                {"name": "extra", "type": "list", "role": "custom_fields", "fields": [
+                    {"name": "key", "type": "text"}, {"name": "value", "type": "text"}
+                ]}
+            ]}]}),
+        )
+        .await;
+        let resolve = async |key: &str, action: Value| {
+            let path = format!("/sections/{book}/orphaned_values/{key}");
+            w.send(rocket::http::Method::Post, &path, action).await
+        };
+
+        // only into a field of the same type
+        let (status, _) = resolve("pages", json!({"action": "move_to", "field": "headline"})).await;
+        assert_eq!(status, Status::BadRequest);
+        let (status, body) = resolve("pages", json!({"action": "move_to", "field": "count"})).await;
+        assert_eq!(status, Status::Ok, "{body}");
+        assert_eq!(body["data"]["values"]["count"]["value"], 120);
+
+        let (status, body) = resolve("notes", json!({"action": "custom_field"})).await;
+        assert_eq!(status, Status::Ok, "{body}");
+        assert_eq!(
+            body["data"]["values"]["extra"]["value"],
+            json!([{"key": {"type": "text", "value": "notes"}, "value": {"type": "text", "value": "Old notes"}}])
+        );
+
+        let (status, body) = resolve("title", json!({"action": "delete"})).await;
+        assert_eq!(status, Status::Ok, "{body}");
+        assert_eq!(body["data"]["orphaned_values"], json!({}));
+        let (status, _) = resolve("title", json!({"action": "delete"})).await;
+        assert_eq!(status, Status::NotFound);
+        Ok(())
+    }
+
+    /// Sub sections of an orphaned section are orphaned too, so they can be deleted
+    #[sqlx::test]
+    async fn sub_sections_of_orphaned_sections_can_be_deleted(pool: PgPool) -> sqlx::Result<()> {
+        let w = world(pool).await;
+        use_layout(
+            &w,
+            json!({"root_views": ["book"], "views": [
+                {"name": "book", "sub_views": ["front"]},
+                {"name": "front", "fields": [{"name": "text", "type": "text"}]}
+            ]}),
+        )
+        .await;
+        let book = w.root("book").await;
+        let front = book["sub"][0]["id"].as_str().unwrap().to_string();
+        let (status, _) = w
+            .send(
+                rocket::http::Method::Delete,
+                &format!("/sections/{front}"),
+                Value::Null,
+            )
+            .await;
+        assert_eq!(status, Status::Conflict, "required by the layout");
+
+        use_layout(
+            &w,
+            json!({"root_views": ["article"], "views": [{"name": "article"}]}),
+        )
+        .await;
+        let book = w.root("book").await;
+        assert_eq!(book["sub"][0]["orphaned"], true);
+        let (status, _) = w
+            .send(
+                rocket::http::Method::Delete,
+                &format!("/sections/{front}"),
+                Value::Null,
+            )
+            .await;
+        assert_eq!(status, Status::Ok);
+        Ok(())
+    }
 }

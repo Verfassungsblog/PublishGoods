@@ -8,4 +8,5 @@
             Its values are kept, switching back to the previous template shows them again.</div>
     {{/if}}
     <div class="view-form-fields"></div>
+    <div class="view-form-orphaned-values"></div>
 </div>

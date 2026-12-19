@@ -70,7 +70,7 @@ export const persons: WidgetFactory = (field, value, on_change, ctx) => {
     const search_row = el("div", "view-persons-search position-relative");
     const input = el("input", "form-control", {type: "text", placeholder: "Search persons or type a name and press Enter"});
     const results = el("ul", "search_result_list hide");
-    const new_person = el("button", "btn btn-sm btn-outline-primary mt-1", {type: "button"}, "New person");
+    const new_person = el("button", "btn btn-sm btn-primary mt-1", {type: "button"}, "New person");
     search_row.append(input, results, new_person);
 
     add_search(
@@ -238,7 +238,7 @@ export const upload: WidgetFactory = (field, value, on_change, ctx) => {
                 src: `/api/projects/${ctx.project_id}/uploads/${file.id}`,
                 alt: file.filename,
             });
-            const remove = el("button", "btn btn-sm btn-outline-danger", {type: "button"}, "Remove");
+            const remove = el("button", "btn btn-sm btn-danger", {type: "button"}, "Remove");
             remove.addEventListener("click", async () => {
                 files.splice(index, 1);
                 render();

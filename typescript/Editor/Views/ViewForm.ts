@@ -1,8 +1,10 @@
-import {FieldValue, InvalidValuesError, LayoutField, TemplateLayout, ViewsAPI} from "../../api_requests";
+import {
+    FieldValue, FieldValues, InvalidValuesError, LayoutField, LayoutView, OrphanedValueAction, TemplateLayout, ViewsAPI
+} from "../../api_requests";
 import {AutoPatch} from "../../autopatch";
 import {show_alert} from "../../tools";
 import {render_fields, show_field_error} from "./widgets/fields";
-import {WidgetContext} from "./widgets/types";
+import {el, label_of, WidgetContext} from "./widgets/types";
 
 const viewsApi = ViewsAPI();
 
@@ -95,4 +97,123 @@ export async function show_view_form(container: HTMLElement, section_id: string,
     field_elements = render_fields(fields_container, view.fields, section.values, (field: LayoutField, value: FieldValue | null) => {
         autopatch.set_field(section_id, field.name, value);
     }, ctx);
+
+    const orphaned_container = container.querySelector(".view-form-orphaned-values") as HTMLElement;
+    render_orphaned_values(orphaned_container, view, section.orphaned_values || {}, async (key, action) => {
+        try {
+            await viewsApi.resolve_orphaned_value(options.project_id, section_id, key, action);
+        } catch (e) {
+            console.error(e);
+            show_alert(e instanceof Error ? e.message : "Couldn't change the value.", "danger");
+            return;
+        }
+        await show_view_form(container, section_id, orphaned, options);
+    });
+}
+
+/** The type of the values a field holds (the `type` of its `FieldValue`), null for labels */
+function value_type(field: LayoutField): string | null {
+    switch (field.type) {
+        case "label":
+            return null;
+        case "text":
+        case "email":
+        case "telephone":
+        case "url":
+        case "color":
+            return "text";
+        case "number":
+            return field.floating ? "float" : "int";
+        case "radio":
+            return "choice";
+        case "select":
+            return field.multiple ? "choices" : "choice";
+        case "block_editor":
+            return "yrs";
+        case "upload":
+            return "files";
+        case "field_group":
+            return "group";
+        case "language_select":
+            return "languages";
+        case "gnd_tag":
+            return "gnd_tags";
+        default:
+            // date, date_time, time, checkbox → bool, list, persons, csl_style, ddc
+            return field.type === "checkbox" ? "bool" : field.type;
+    }
+}
+
+/** A short text showing an orphaned value */
+function preview(value: FieldValue): string {
+    const text = value.type === "text" ? value.value : JSON.stringify(value.value);
+    return text.length > 200 ? text.slice(0, 200) + "…" : text;
+}
+
+/**
+ * Lists the values of the section that don't fit its view (any more), e.g. of a field removed
+ * from the layout, with what can be done with each: move it to a field of the same type, keep it
+ * as custom field, or delete it.
+ */
+function render_orphaned_values(
+    container: HTMLElement,
+    view: LayoutView,
+    values: FieldValues,
+    resolve: (key: string, action: OrphanedValueAction) => Promise<void>,
+) {
+    container.innerHTML = "";
+    const keys = Object.keys(values).sort();
+    if (keys.length === 0) return;
+    const box = el("div", "view-orphaned");
+    box.append(
+        el("h3", "view-orphaned-title", {}, "Values without field"),
+        el("p", "mb-2", {}, "These values don't fit a field of the template (any more), e.g. because a field was " +
+            "removed or its type changed. They are kept until you decide what to do with them."),
+    );
+    const has_custom_fields = view.fields.some(f => f.role === "custom_fields");
+    for (const key of keys) {
+        const value = values[key];
+        const row = el("div", "view-orphaned-value");
+        const info = el("div", "view-orphaned-info");
+        info.append(
+            el("code", "view-orphaned-key", {}, key),
+            el("span", "view-orphaned-type", {}, value.type),
+            el("div", "view-orphaned-preview", {}, value.type === "yrs" ? "Block editor content" : preview(value)),
+        );
+        const actions = el("div", "view-orphaned-actions");
+        const busy = (action: OrphanedValueAction) => async () => {
+            actions.querySelectorAll("button, select").forEach(e => (e as HTMLButtonElement).disabled = true);
+            await resolve(key, action);
+        };
+
+        const targets = view.fields.filter(f => value_type(f) === value.type && f.type !== "block_editor");
+        if (targets.length > 0 && value.type !== "yrs") {
+            const select = el("select", "form-select form-select-sm view-orphaned-target");
+            for (const target of targets) {
+                select.append(el("option", "", {value: target.name}, label_of(target)));
+            }
+            const move = el("button", "btn btn-sm btn-primary", {type: "button"}, "Move to field");
+            move.addEventListener("click", () => {
+                const target = targets.find(t => t.name === select.value);
+                const message = `Move the value to "${target ? label_of(target) : select.value}"? ` +
+                    "A value the field has is replaced.";
+                if (confirm(message)) busy({action: "move_to", field: select.value})();
+            });
+            actions.append(select, move);
+        }
+        if (has_custom_fields && value.type !== "yrs") {
+            const custom = el("button", "btn btn-sm btn-primary", {type: "button"}, "Make custom field");
+            custom.addEventListener("click", busy({action: "custom_field"}));
+            actions.append(custom);
+        }
+        const remove = el("button", "btn btn-sm btn-danger", {type: "button"}, "Delete");
+        remove.addEventListener("click", () => {
+            if (confirm(`Delete the value of "${key}"? This can't be undone.`)) busy({action: "delete"})();
+        });
+        actions.append(remove);
+
+        row.append(info, actions);
+        box.append(row);
+    }
+    container.append(box);
 }
