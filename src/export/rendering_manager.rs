@@ -214,22 +214,33 @@ impl RenderingManager {
     ) -> Result<(), RenderingError> {
         let pool = &rendering_manager.pool;
 
-        let title = projects::get_title(pool, request.project_id)
-            .await
-            .map_err(|_| RenderingError::ProjectNotFound)?;
-        let description = projects::get_description(pool, request.project_id)
-            .await
-            .map_err(|_| RenderingError::ProjectNotFound)?;
+        let not_found = |_| RenderingError::ProjectNotFound;
+        let (title, description, template_id, bibliography) = tokio::try_join!(
+            async {
+                projects::get_title(pool, request.project_id)
+                    .await
+                    .map_err(not_found)
+            },
+            async {
+                projects::get_description(pool, request.project_id)
+                    .await
+                    .map_err(not_found)
+            },
+            async {
+                projects::get_usable_template_id(pool, request.project_id)
+                    .await
+                    .map_err(not_found)
+            },
+            async {
+                bibliography::get_all_for_project(pool, request.project_id)
+                    .await
+                    .map_err(not_found)
+            },
+        )?;
         // Only a template of the project's own team is rendered with
-        let template_id = projects::get_usable_template_id(pool, request.project_id)
-            .await
-            .map_err(|_| RenderingError::ProjectNotFound)?
-            .ok_or(RenderingError::TemplateNotFound)?;
+        let template_id = template_id.ok_or(RenderingError::TemplateNotFound)?;
         // sections the layout requires but the project lacks yet are created first
         let (layout, views) = project_sections::reconcile_project(pool, request.project_id)
-            .await
-            .map_err(|_| RenderingError::ProjectNotFound)?;
-        let bibliography = bibliography::get_all_for_project(pool, request.project_id)
             .await
             .map_err(|_| RenderingError::ProjectNotFound)?;
 

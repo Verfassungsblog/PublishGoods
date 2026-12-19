@@ -1,5 +1,12 @@
 import {
-    FieldValue, FieldValues, InvalidValuesError, LayoutField, LayoutView, OrphanedValueAction, TemplateLayout, ViewsAPI
+    FieldValue,
+    FieldValues,
+    InvalidValuesError,
+    LayoutField,
+    LayoutView,
+    OrphanedValueAction,
+    TemplateLayout,
+    ViewsAPI
 } from "../../api_requests";
 import {AutoPatch} from "../../autopatch";
 import {show_alert} from "../../tools";
@@ -10,6 +17,8 @@ const viewsApi = ViewsAPI();
 
 /** The form currently shown, destroyed before another one is shown */
 let current: { destroy: () => void } | null = null;
+/** Counts the forms requested, a form whose section loaded after another one was requested isn't shown */
+let generation = 0;
 
 export interface ViewFormOptions {
     project_id: string;
@@ -22,6 +31,7 @@ export interface ViewFormOptions {
 
 /** Destroys the form currently shown (websocket connections of its block editors etc.) */
 export function destroy_current_form() {
+    generation++;
     current?.destroy();
     current = null;
 }
@@ -32,16 +42,20 @@ export function destroy_current_form() {
  */
 export async function show_view_form(container: HTMLElement, section_id: string, orphaned: boolean, options: ViewFormOptions) {
     destroy_current_form();
+    const requested = generation;
     container.innerHTML = "Loading…";
 
     let section;
     try {
         section = await viewsApi.get_section(options.project_id, section_id);
     } catch (e) {
+        if (requested !== generation) return;
         console.error(e);
         show_alert("Couldn't load the section.", "danger");
         return;
     }
+    // another form was requested (or this one destroyed) while loading
+    if (requested !== generation) return;
     const view = options.layout.views.find(v => v.name === section.view);
 
     const destroyers: (() => void)[] = [];
@@ -74,6 +88,15 @@ export async function show_view_form(container: HTMLElement, section_id: string,
                     if (!(field in errors)) autopatch.requeue_field(section_id, field, value);
                 }
                 show_alert("Some values couldn't be saved, see the marked fields.", "warning");
+                return;
+            }
+            const status = (e as { status?: unknown }).status;
+            if (typeof status === "number" && status >= 400 && status < 500 && ![401, 408, 429].includes(status)) {
+                // e.g. the section was deleted elsewhere or a person can't be linked: retrying
+                // wouldn't help. AutoPatch only retries errors it gets thrown (network and server
+                // errors, an expired session, timeouts and rate limits).
+                console.error(e);
+                show_alert(e instanceof Error ? e.message : "Couldn't save the values.", "danger");
                 return;
             }
             throw e;

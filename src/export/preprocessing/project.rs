@@ -147,8 +147,15 @@ pub async fn prepare_project(
 
     let mut aggregated = preparer.aggregated;
     for persons in aggregated.values_mut() {
-        persons.sort();
-        persons.dedup();
+        // `Ord` only compares last names, so duplicates aren't necessarily adjacent after sorting
+        let mut unique = Vec::with_capacity(persons.len());
+        for person in persons.drain(..) {
+            if !unique.contains(&person) {
+                unique.push(person);
+            }
+        }
+        unique.sort();
+        *persons = unique;
     }
 
     PreparedProjectV2 {

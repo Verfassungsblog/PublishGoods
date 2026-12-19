@@ -168,6 +168,15 @@ export function apiErrorToString(error: ApiError): string {
     return errorMessage ? `${errorMessage}` : errorType;
 }
 
+/** Thrown by `unwrap` for a failed request, with the HTTP status of the response */
+export class ApiRequestError extends Error {
+    constructor(message: string, public status: number) {
+        super(message);
+        // instanceof of Error subclasses only works with the prototype set (ES5 target)
+        Object.setPrototypeOf(this, ApiRequestError.prototype);
+    }
+}
+
 /** Unwraps the `{data}`/`{error}` envelope shared by the API endpoints; `action` names the request in error messages.
  * Errors carry the server's message if the response has one, also for error statuses. */
 export async function unwrap<T>(response: Response, action: string): Promise<T> {
@@ -181,12 +190,24 @@ export async function unwrap<T>(response: Response, action: string): Promise<T> 
         if ("InvalidValues" in response_data.error) {
             throw new InvalidValuesError(response_data.error.InvalidValues);
         }
-        throw new Error(`Failed to ${action}: ${apiErrorToString(response_data.error)}`);
+        throw new ApiRequestError(`Failed to ${action}: ${apiErrorToString(response_data.error)}`, response.status);
     }
     if (!response.ok || !response_data) {
-        throw new Error(`Failed to ${action}: ${response.status}`);
+        throw new ApiRequestError(`Failed to ${action}: ${response.status}`, response.status);
     }
     return response_data.data as T;
+}
+
+/** Sends `body` (if any) as JSON and {@link unwrap}s the response */
+async function request<T>(action: string, method: string, url: string, body?: object): Promise<T> {
+    const response = await fetch(url, {
+        method: method,
+        headers: {
+            'Content-Type': 'application/json'
+        },
+        body: body === undefined ? undefined : JSON.stringify(body)
+    });
+    return unwrap<T>(response, action);
 }
 
 export interface UserProfile {
@@ -451,65 +472,6 @@ export interface Section {
     metadata: SectionMetadata;
 }
 
-// NOTE: `/api/projects/<project_id>/contents` (deprecated endpoints) uses the backend `Section` type
-// which currently is `SectionV6` (see `src/storage/project_storage/sections/current.rs`).
-// That JSON shape differs from the editor's section shape (it has `content: Vec<u8>` instead of
-// `children`, and `metadata.custom_fields`). Keep this separate to avoid breaking the editor APIs.
-export interface ProjectContentsSection {
-    id?: string; // UUID represented as a string in JavaScript/TypeScript
-    css_classes: string[];
-    sub_sections: ProjectContentsSection[];
-    // Backend expects `Vec<u8>`; JSON representation is a number array.
-    content: number[];
-    visible_in_toc: boolean;
-    metadata: ProjectContentsSectionMetadata;
-}
-
-export type ProjectContentsSectionMetadata = {
-    title: string,
-    toc_title_subtitle_override: string | null,
-    subtitle: string | null,
-    // Backend uses `PersonUuidOrString` here.
-    authors: PersonUuidOrString[],
-    editors: PersonUuidOrString[],
-    web_url: string | null,
-    identifiers: Identifier[],
-    // Backend uses chrono types; we send `null` for new sections.
-    published: Date | null,
-    last_changed: Date | null,
-    // Backend uses `language::Language`; we send `null` for new sections.
-    lang: string | null,
-    custom_fields: Record<string, unknown>,
-};
-
-export interface APISectionResult {
-    id: string; // UUID represented as a string in JavaScript/TypeScript
-    css_classes: string[];
-    children: NewContentBlock[];
-    visible_in_toc: boolean;
-    metadata: APISectionMetadataResult;
-}
-
-export interface PatchSection{
-    id?: string|null;
-    css_classes?: string[];
-    visible_in_toc?: boolean;
-    metadata?: PatchSectionMetadata;
-}
-
-export interface PatchSectionMetadata{
-    title?: string;
-    toc_title_subtitle_override?: string|null;
-    subtitle?: string|null;
-    authors?: PersonUuidOrString[];
-    editors?: PersonUuidOrString[];
-    web_url?: string|null;
-    identifiers?: Identifier[];
-    published?: string|null;
-    last_changed?: string|null;
-    lang?: string|null;
-}
-
 /** Who a person belongs to: a team's shared person library, or a single project. */
 export type PersonScope = { Team: string } | { Project: string };
 
@@ -539,20 +501,6 @@ export interface Biography {
     /** BCP-47 language tag, e.g. `en-US`. */
     lang?: string | null;
 }
-
-type APISectionMetadataResult = {
-    title: string,
-    subtitle: string | null,
-    authors: PersonUuidOrString[],
-    authors_expanded?: PersonOrString[],
-    editors: PersonUuidOrString,
-    editors_expanded?: PersonOrString[],
-    web_url: string | null,
-    identifiers: Identifier[],
-    published: Date | null,
-    last_changed: Date | null,
-    lang: string | null,
-};
 
 export type NewContentBlock = {
     id: string;
@@ -1008,17 +956,6 @@ export type GitPushOutcome = { status: "pushed" } | { status: "rejected", messag
 
 /** API of a template's git remote. Errors carry the server's message (e.g. why the remote refused). */
 export function TemplateGitAPI() {
-    async function request<T>(action: string, method: string, url: string, body?: object): Promise<T> {
-        const response = await fetch(url, {
-            method: method,
-            headers: {
-                'Content-Type': 'application/json'
-            },
-            body: body === undefined ? undefined : JSON.stringify(body)
-        });
-        return unwrap<T>(response, action);
-    }
-
     return {
         status: (template_id: string) => request<GitStatus>('load the git status', 'GET', `/api/templates/${template_id}/git`),
         set_remote: (template_id: string, settings: GitRemoteSettings) => request<GitRemote>('save the remote', 'PUT', `/api/templates/${template_id}/git/remote`, settings),
@@ -1878,6 +1815,8 @@ export interface LayoutField {
     max_rows?: number;
     allow_non_gnd?: boolean;
     entity_types?: string[];
+    /** checkboxes: value of the field in new sections */
+    default?: boolean;
     /** field groups: shown as container that can be collapsed, with the label as header */
     collapsible?: boolean;
     /** field groups: a collapsible group starts collapsed */
@@ -1979,7 +1918,6 @@ export class InvalidValuesError<E = FieldErrors> extends Error {
 }
 
 export function ViewsAPI() {
-    const json_headers = {'Content-Type': 'application/json'};
     const base = (project_id: string) => `/api/projects/${project_id}`;
 
     async function get_layout(project_id: string): Promise<ProjectLayout> {
@@ -2002,15 +1940,11 @@ export function ViewsAPI() {
         project_id: string,
         patch: { [section_id: string]: { [field: string]: FieldValue | null } }
     ): Promise<{ [section_id: string]: FieldValues }> {
-        return unwrap(await fetch(`${base(project_id)}/sections`, {
-            method: 'PATCH', headers: json_headers, body: JSON.stringify(patch)
-        }), "save the values");
+        return request('save the values', 'PATCH', `${base(project_id)}/sections`, patch);
     }
 
     async function add_child(project_id: string, parent_id: string, view: string, after?: string): Promise<TreeNode> {
-        return unwrap<TreeNode>(await fetch(`${base(project_id)}/sections/${parent_id}/children`, {
-            method: 'POST', headers: json_headers, body: JSON.stringify({view, after: after ?? null})
-        }), "add the section");
+        return request<TreeNode>('add the section', 'POST', `${base(project_id)}/sections/${parent_id}/children`, {view, after: after ?? null});
     }
 
     async function delete_section(project_id: string, section_id: string): Promise<void> {
@@ -2018,18 +1952,16 @@ export function ViewsAPI() {
     }
 
     async function move_section(project_id: string, section_id: string, target: { after: string } | { child_of: string }): Promise<void> {
-        await unwrap(await fetch(`${base(project_id)}/sections/${section_id}/move`, {
-            method: 'PUT', headers: json_headers, body: JSON.stringify(target)
-        }), "move the section");
+        await request('move the section', 'PUT', `${base(project_id)}/sections/${section_id}/move`, target);
     }
 
     async function resolve_orphaned_value(
         project_id: string, section_id: string, key: string, action: OrphanedValueAction
     ): Promise<SectionValues> {
-        return unwrap<SectionValues>(await fetch(
-            `${base(project_id)}/sections/${section_id}/orphaned_values/${encodeURIComponent(key)}`,
-            {method: 'POST', headers: json_headers, body: JSON.stringify(action)}
-        ), "resolve the value");
+        return request<SectionValues>(
+            'resolve the value', 'POST',
+            `${base(project_id)}/sections/${section_id}/orphaned_values/${encodeURIComponent(key)}`, action
+        );
     }
 
     return {

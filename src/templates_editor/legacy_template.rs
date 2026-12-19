@@ -270,7 +270,11 @@ pub fn legacy_layout() -> TemplateLayout {
         "Settings",
         vec![
             with_role(
-                field(TOC_ENABLED, "Table of contents", FieldType::Checkbox),
+                field(
+                    TOC_ENABLED,
+                    "Table of contents",
+                    FieldType::Checkbox { default: false },
+                ),
                 FieldRole::TableOfContents,
             ),
             with_role(
@@ -326,7 +330,8 @@ pub fn legacy_layout() -> TemplateLayout {
             field(
                 VISIBLE_IN_TOC,
                 "Visible in table of contents",
-                FieldType::Checkbox,
+                // like `visible_in_toc` of the old sections
+                FieldType::Checkbox { default: true },
             ),
             field(
                 CSS_CLASSES,

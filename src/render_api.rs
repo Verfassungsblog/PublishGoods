@@ -67,6 +67,10 @@ mod inner {
         /// Import the author names of the posts. Enabled by default.
         #[serde(default = "default_true")]
         pub import_author_names: bool,
+        /// Not supported (any more), requests with `true` are refused instead of being rendered
+        /// without hyphenation
+        #[serde(default)]
+        pub add_soft_hyphens: bool,
     }
 
     fn default_true() -> bool {
@@ -318,6 +322,9 @@ mod inner {
             if rendering.export_formats.is_empty() {
                 return invalid("rendering_settings: at least one export format is required");
             }
+            if rendering.add_soft_hyphens {
+                return invalid("rendering_settings: add_soft_hyphens is not supported");
+            }
             if let Some(style) = &rendering.csl_style
                 && !self.rendering_manager.csl_data.styles.contains_key(style)
             {
@@ -551,7 +558,7 @@ mod inner {
                     description: None,
                     template_id: rendering.template_id,
                 },
-                &layout,
+                layout,
                 imported,
                 rendering,
                 job.project_metadata.clone(),
@@ -800,15 +807,15 @@ mod inner {
     /// `project_values` last.
     pub(super) fn build_export_tree(
         info: PreparedProjectInfo,
-        layout: &TemplateLayout,
+        layout: TemplateLayout,
         imported: Vec<ImportedSection>,
         settings: &RenderingSettings,
         metadata_override: Option<crate::storage::project_storage::ProjectMetadata>,
         project_values: &HashMap<String, FieldValues>,
     ) -> Result<(ExportProject, HashMap<Uuid, Vec<u8>>), ImportError> {
         let mut views = ProjectViews::default();
-        values::reconcile(layout, &mut views);
-        let target = import_target(layout, &views, None)?;
+        values::reconcile(&layout, &mut views);
+        let target = import_target(&layout, &views, None)?;
 
         let mut bibliography = HashMap::new();
         let mut docs = HashMap::new();
@@ -818,7 +825,7 @@ mod inner {
             for entry in imported_section.bib_entries {
                 bibliography.insert(entry.key, BibEntryOrFolder::BibEntry(entry));
             }
-            let converted = import_into(layout, &target.view, &imported_section.section);
+            let converted = import_into(&layout, &target.view, &imported_section.section);
             if !converted.dropped.is_empty() {
                 debug!(
                     "Rendering job: no field for {}",
@@ -867,24 +874,24 @@ mod inner {
             ));
         }
         for (role, value) in book {
-            if let Some((root, field)) = values::root_role_field(layout, role)
+            if let Some((root, field)) = values::root_role_field(&layout, role)
                 && let Some(section) = views.0.get_mut(root)
             {
                 field.set(section, value);
             }
         }
         if let Some(style) = &settings.csl_style
-            && let Some((root, field)) = values::csl_style_field(layout)
+            && let Some((root, field)) = values::csl_style_field(&layout)
             && let Some(section) = views.0.get_mut(root)
         {
             field.set(section, FieldValue::CslStyle(style.clone()));
         }
 
         // checked when the job was submitted, but the layout may have changed since
-        apply_project_values(layout, &mut views, project_values)
+        apply_project_values(&layout, &mut views, project_values)
             .map_err(ImportError::InvalidProjectValues)?;
 
-        let title = values::root_role_field(layout, FieldRole::Title)
+        let title = values::root_role_field(&layout, FieldRole::Title)
             .and_then(|(root, field)| match field.get(views.0.get(root)?)? {
                 FieldValue::Text(title) => Some(title.clone()),
                 _ => None,
@@ -894,7 +901,7 @@ mod inner {
         Ok((
             ExportProject {
                 info: PreparedProjectInfo { title, ..info },
-                layout: layout.clone(),
+                layout: layout,
                 views,
                 bibliography: Bibliography {
                     entries: bibliography,
@@ -1073,6 +1080,7 @@ mod inner {
                 shift_headings_up: false,
                 convert_links: false,
                 import_author_names: true,
+                add_soft_hyphens: false,
             }
         }
 
@@ -1117,16 +1125,9 @@ mod inner {
 
         fn tree(imported: Vec<ImportedSection>) -> ExportProject {
             let layout = crate::templates_editor::legacy_template::legacy_layout();
-            build_export_tree(
-                info(),
-                &layout,
-                imported,
-                &settings(),
-                None,
-                &HashMap::new(),
-            )
-            .unwrap()
-            .0
+            build_export_tree(info(), layout, imported, &settings(), None, &HashMap::new())
+                .unwrap()
+                .0
         }
 
         #[test]
@@ -1187,7 +1188,7 @@ mod inner {
             assert_eq!(validate_project_values(&layout, &values), Ok(()));
             let (data, _) = build_export_tree(
                 info(),
-                &layout,
+                layout.clone(),
                 vec![imported("A post", "Jane")],
                 &settings(),
                 None,
@@ -1505,6 +1506,36 @@ mod inner {
             assert_eq!(
                 body,
                 serde_json::json!({"job_id": job_id, "status": "Pending"})
+            );
+
+            let _ = std::fs::remove_dir_all(&data_dir);
+            Ok(())
+        }
+
+        #[sqlx::test]
+        async fn soft_hyphens_are_refused_instead_of_ignored(pool: PgPool) -> sqlx::Result<()> {
+            let data_dir = isolated_data_dir();
+            let settings = test_settings(data_dir.to_string_lossy().to_string());
+            let (_, api_key) = seed_api_key(&pool).await;
+            let template_id = seed_template(&pool).await;
+            let client = test_client(pool, settings).await;
+
+            let mut body = minimal_request_body(Uuid::new_v4(), template_id);
+            body["rendering_settings"]["add_soft_hyphens"] = serde_json::json!(true);
+            let response = client
+                .post("/api/v1/rendering_jobs")
+                .header(rocket::http::ContentType::JSON)
+                .header(Header::new("X-API-KEY", api_key))
+                .body(body.to_string())
+                .dispatch()
+                .await;
+            assert_ne!(response.status(), Status::Accepted);
+            assert!(
+                response
+                    .into_string()
+                    .await
+                    .unwrap()
+                    .contains("add_soft_hyphens")
             );
 
             let _ = std::fs::remove_dir_all(&data_dir);

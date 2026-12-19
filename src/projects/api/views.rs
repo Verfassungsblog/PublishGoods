@@ -5,13 +5,14 @@
 use crate::db::repositories::persons as persons_repo;
 use crate::db::repositories::{DbError, project_sections, projects};
 use crate::db::section_content;
+use crate::import::processing::custom_field_rows;
 use crate::permissions::AuthorizedProject;
 use crate::projects::websocket::WebsocketManager;
 use crate::settings::Settings;
 use crate::storage::project_storage::current::PersonUuidOrString;
 use crate::templates_editor::template::{
-    CUSTOM_FIELD_KEY, CUSTOM_FIELD_VALUE, FieldRole, FieldType, FieldValue, FieldValueKind,
-    FieldValues, ProjectViews, Section, TemplateLayout,
+    FieldRole, FieldType, FieldValue, FieldValueKind, FieldValues, ProjectViews, Section,
+    TemplateLayout,
 };
 use crate::templates_editor::values::{self, Placement};
 use crate::utils::api_helpers::{APIResult, ApiError, ApiErrorType};
@@ -169,6 +170,28 @@ pub struct SectionValues {
     pub persons: Option<HashMap<Uuid, Person>>,
 }
 
+impl SectionValues {
+    /// Splits `values` into the ones the editor shows and the orphaned ones of the section's view
+    fn new(
+        layout: &TemplateLayout,
+        row: project_sections::StoredSection,
+        values: FieldValues,
+    ) -> Self {
+        let (values, orphaned_values) = match layout.view(&row.view) {
+            Some(view) => values::split_values(&view.fields, values),
+            None => (FieldValues::default(), FieldValues::default()),
+        };
+        SectionValues {
+            id: row.id,
+            view: row.view,
+            parent_id: row.parent_id,
+            values,
+            orphaned_values,
+            persons: None,
+        }
+    }
+}
+
 /// GET /api/projects/<project_id>/sections/<section_id>?expand=persons
 #[get("/api/projects/<_>/sections/<section_id>?<expand>")]
 pub async fn get_section(
@@ -179,29 +202,17 @@ pub async fn get_section(
 ) -> APIResult<SectionValues> {
     let pool = pool.inner();
     let section_id = Uuid::parse_str(section_id)?;
-    let layout = project_sections::layout_for(pool, auth.id).await?;
-    let row = project_sections::get(pool, auth.id, section_id).await?;
-    let (values, orphaned_values) = match layout.view(&row.view) {
-        Some(view) => (
-            values::compatible_values(&view.fields, &row.values),
-            values::incompatible_values(&view.fields, &row.values),
-        ),
-        None => (FieldValues::default(), FieldValues::default()),
-    };
-    let persons = if expand.is_some_and(|expand| expand.split(',').any(|e| e == "persons")) {
-        Some(persons_repo::get_many(pool, &project_sections::person_ids(&values)).await?)
-    } else {
-        None
-    };
-    Ok(SectionValues {
-        id: row.id,
-        view: row.view,
-        parent_id: row.parent_id,
-        values,
-        orphaned_values,
-        persons,
+    let (layout, mut row) = tokio::try_join!(
+        project_sections::layout_for(pool, auth.id),
+        project_sections::get(pool, auth.id, section_id),
+    )?;
+    let values = std::mem::take(&mut row.values);
+    let mut section = SectionValues::new(&layout, row, values);
+    if expand.is_some_and(|expand| expand.split(',').any(|e| e == "persons")) {
+        let ids = project_sections::person_ids(&section.values);
+        section.persons = Some(persons_repo::get_many(pool, &ids).await?);
     }
-    .into())
+    Ok(section.into())
 }
 
 /// Body of the patch route: values by section id and field name, `null` removes the value
@@ -227,15 +238,14 @@ pub async fn patch_sections(
 ) -> APIResult<HashMap<Uuid, FieldValues>> {
     let pool = pool.inner();
     let project_id = auth.id;
-    let layout = project_sections::layout_for(pool, project_id).await?;
     let patch = patch.into_inner();
     let ids: Vec<Uuid> = patch.keys().copied().collect();
+    let (layout, rows) = tokio::try_join!(
+        project_sections::layout_for(pool, project_id),
+        project_sections::get_many(pool, project_id, &ids),
+    )?;
     let mut rows: HashMap<Uuid, project_sections::StoredSection> =
-        project_sections::get_many(pool, project_id, &ids)
-            .await?
-            .into_iter()
-            .map(|row| (row.id, row))
-            .collect();
+        rows.into_iter().map(|row| (row.id, row)).collect();
 
     let mut errors = FieldErrors::new();
     let mut writes = Vec::new();
@@ -298,7 +308,7 @@ pub async fn patch_sections(
         .await?;
         // answer with what the editor shows, like `get_section`
         let values = match layout.view(&view) {
-            Some(view) => values::compatible_values(&view.fields, &values),
+            Some(view) => values::split_values(&view.fields, values).0,
             None => values,
         };
         result.insert(id, values);
@@ -340,14 +350,22 @@ pub async fn resolve_orphaned_value(
     let pool = pool.inner();
     let project_id = auth.id;
     let section_id = Uuid::parse_str(section_id)?;
-    let layout = project_sections::layout_for(pool, project_id).await?;
-    let row = project_sections::get(pool, project_id, section_id).await?;
+    let (layout, row) = tokio::try_join!(
+        project_sections::layout_for(pool, project_id),
+        project_sections::get(pool, project_id, section_id),
+    )?;
     let view = layout
         .view(&row.view)
         .ok_or_else(|| conflict("the section doesn't fit the template any more"))?;
-    let value = values::incompatible_values(&view.fields, &row.values)
+    let value = row
+        .values
         .0
-        .remove(key)
+        .get(key)
+        .filter(|value| {
+            values::find_field(&view.fields, key)
+                .is_none_or(|field| !values::fits(&field.field_type, value))
+        })
+        .cloned()
         .ok_or(DbError::NotFound("orphaned value"))?;
     let docs: Vec<Uuid> = values::collect_refs(&FieldValues(HashMap::from([(
         key.to_string(),
@@ -358,7 +376,10 @@ pub async fn resolve_orphaned_value(
     .map(|(doc, _)| doc)
     .collect();
 
-    let mut set = FieldValues::default();
+    let mut write = values::ClientWrite::default();
+    // the resolved value is removed, unless it is replaced by the action
+    let mut remove_key = true;
+    let deleted = matches!(*action, OrphanedValueAction::Delete);
     match action.into_inner() {
         OrphanedValueAction::Delete => {}
         OrphanedValueAction::CustomField => {
@@ -367,36 +388,63 @@ pub async fn resolve_orphaned_value(
                     "a document can't become a custom field, move it to a block editor instead",
                 ));
             }
-            let (name, rows) = custom_fields_with(view, &row.values, key, &value)
+            let field = view
+                .fields
+                .iter()
+                .find(|field| field.role == Some(FieldRole::CustomFields))
                 .ok_or_else(|| conflict("the view has no field for custom fields"))?;
-            set.0.insert(name, rows);
+            // the role makes the field a list
+            let mut rows = match row.values.0.get(&field.name) {
+                Some(FieldValue::List(rows)) if key != field.name => rows.clone(),
+                // the stored value is the resolved one, it becomes the only row
+                _ if key == field.name => {
+                    remove_key = false;
+                    vec![]
+                }
+                // a value of another type is moved aside like `apply_client_values` does
+                Some(stored) => {
+                    let previous = values::free_key(&format!("{}_previous", field.name), |taken| {
+                        row.values.0.contains_key(taken)
+                            || values::find_field(&view.fields, taken).is_some()
+                    });
+                    write.set.0.insert(previous, stored.clone());
+                    vec![]
+                }
+                None => vec![],
+            };
+            let json = serde_json::to_value(&value)
+                .ok()
+                .and_then(|json| json.get("value").cloned())
+                .unwrap_or_default();
+            rows.extend(custom_field_rows(HashMap::from([(key.to_string(), json)])));
+            write
+                .set
+                .0
+                .insert(field.name.clone(), FieldValue::List(rows));
         }
         OrphanedValueAction::MoveTo { field } => {
             let target = values::find_field(&view.fields, &field)
                 .ok_or_else(|| bad_request(format!("unknown field `{field}`")))?;
-            if FieldValueKind::of_type(&target.field_type) != Some(FieldValueKind::from(&value)) {
+            if !values::fits(&target.field_type, &value) {
                 return Err(bad_request(format!(
                     "`{field}` doesn't hold values of type `{}`",
                     FieldValueKind::from(&value)
                 )));
             }
-            if matches!(target.field_type, FieldType::BlockEditor) {
+            if matches!(target.field_type, FieldType::BlockEditor) || !docs.is_empty() {
                 return Err(conflict(
                     "block editors have their own document, a document can't be moved into one",
                 ));
             }
-            values::validate_value(target, &value).map_err(|e| {
-                ApiError::invalid_values(BTreeMap::from([(field.clone(), e.to_string())]))
-            })?;
-            // an incompatible value of the target is kept, like `apply_client_values` does
-            if let Some(stored) = row.values.0.get(&field)
-                && !values::fits(&target.field_type, stored)
-            {
-                let previous = values::previous_key(&field, |key| row.values.0.contains_key(key));
-                set.0.insert(previous, stored.clone());
-            }
-            set.0.insert(field, value);
+            // like a client write: an incompatible value of the target is moved aside, a field
+            // group keeps its documents and the values the editor can't show
+            write = values::apply_client_values(view, &row.values, [(field, Some(value))])
+                .map_err(ApiError::invalid_values)?;
         }
+    }
+    if remove_key {
+        write.set.0.remove(key);
+        write.remove.push(key.to_string());
     }
 
     let mut tx = pool.begin().await.map_err(DbError::from)?;
@@ -404,59 +452,18 @@ pub async fn resolve_orphaned_value(
         &mut tx,
         project_id,
         section_id,
-        &set,
-        &[key.to_string()],
+        &write.set,
+        &write.remove,
         &layout,
     )
     .await?;
     tx.commit().await.map_err(DbError::from)?;
     // a deleted block editor value takes its document with it
-    delete_docs(settings, websocket_manager, &docs).await;
-
-    Ok(SectionValues {
-        id: row.id,
-        view: row.view.clone(),
-        parent_id: row.parent_id,
-        values: values::compatible_values(&view.fields, &values),
-        orphaned_values: values::incompatible_values(&view.fields, &values),
-        persons: None,
+    if deleted {
+        delete_docs(settings, websocket_manager, &docs).await;
     }
-    .into())
-}
 
-/// The value of the field with the `CustomFields` role on the top level of `view` with the row
-/// `{key, value as text}` appended, with the name of that field
-fn custom_fields_with(
-    view: &crate::templates_editor::template::View,
-    stored: &FieldValues,
-    key: &str,
-    value: &FieldValue,
-) -> Option<(String, FieldValue)> {
-    let field = view
-        .fields
-        .iter()
-        .find(|field| field.role == Some(FieldRole::CustomFields))?;
-    // the role makes the field a list
-    let mut rows = match stored.0.get(&field.name) {
-        Some(FieldValue::List(rows)) => rows.clone(),
-        _ => vec![],
-    };
-    let text = match value {
-        FieldValue::Text(text) => text.clone(),
-        value => serde_json::to_value(value)
-            .ok()
-            .and_then(|json| json.get("value").cloned())
-            .map(|json| json.to_string())
-            .unwrap_or_default(),
-    };
-    rows.push(FieldValues(HashMap::from([
-        (
-            CUSTOM_FIELD_KEY.to_string(),
-            FieldValue::Text(key.to_string()),
-        ),
-        (CUSTOM_FIELD_VALUE.to_string(), FieldValue::Text(text)),
-    ])));
-    Some((field.name.clone(), FieldValue::List(rows)))
+    Ok(SectionValues::new(&layout, row, values).into())
 }
 
 #[derive(Deserialize, Debug)]
@@ -504,11 +511,13 @@ async fn deletable(
     layout: &TemplateLayout,
     section: project_sections::StoredSection,
 ) -> Result<bool, DbError> {
+    // a child may always be deleted, a section below one only if it doesn't fit (sub sections
+    // of a child are required by its view)
+    if section.slot.is_none() {
+        return Ok(true);
+    }
     let mut section = section;
     loop {
-        if section.slot.is_none() {
-            return Ok(true);
-        }
         let parent = match section.parent_id {
             Some(parent_id) => Some(project_sections::get(pool, project_id, parent_id).await?),
             None => None,
@@ -1219,6 +1228,164 @@ mod integration_tests {
         assert_eq!(body["data"]["orphaned_values"], json!({}));
         let (status, _) = resolve("title", json!({"action": "delete"})).await;
         assert_eq!(status, Status::NotFound);
+        Ok(())
+    }
+
+    /// Regressions of the review of #122: values the editor can't show or documents of fields
+    /// groups are never lost by resolving orphaned values or editing lists
+    #[sqlx::test]
+    async fn resolving_and_list_edits_keep_hidden_values(pool: PgPool) -> sqlx::Result<()> {
+        let w = world(pool).await;
+        use_layout(
+            &w,
+            json!({"root_views": ["book"], "views": [{"name": "book", "fields": [
+                {"name": "old_meta", "type": "field_group", "fields": [{"name": "isbn", "type": "text"}]},
+                {"name": "extra", "type": "text"},
+                {"name": "rows", "type": "list", "fields": [
+                    {"name": "a", "type": "text"}, {"name": "b", "type": "text"}
+                ]}
+            ]}]}),
+        )
+        .await;
+        let (book, _) = book_section(&w).await;
+        let (status, body) = w
+            .send(
+                rocket::http::Method::Patch,
+                "/sections",
+                json!({&book: {
+                    "old_meta": {"type": "group", "value": {"isbn": {"type": "text", "value": "978-3"}}},
+                    "extra": {"type": "text", "value": "x"},
+                    "rows": {"type": "list", "value": [{
+                        "a": {"type": "text", "value": "A"}, "b": {"type": "text", "value": "B"}
+                    }]}
+                }}),
+            )
+            .await;
+        assert_eq!(status, Status::Ok, "{body}");
+
+        // `old_meta` is replaced by a group with a block editor, `extra` became the custom
+        // fields, `b` left the list rows, and a field is named like an aside key
+        use_layout(
+            &w,
+            json!({"root_views": ["book"], "views": [{"name": "book", "fields": [
+                {"name": "meta", "type": "field_group", "fields": [
+                    {"name": "isbn", "type": "text"}, {"name": "body", "type": "block_editor"}
+                ]},
+                {"name": "extra", "type": "list", "role": "custom_fields", "fields": [
+                    {"name": "key", "type": "text"}, {"name": "value", "type": "text"}
+                ]},
+                {"name": "rows", "type": "list", "fields": [{"name": "a", "type": "text"}]},
+                {"name": "rows_previous", "type": "list", "fields": [{"name": "a", "type": "text"}]}
+            ]}]}),
+        )
+        .await;
+        let (_, section) = book_section(&w).await;
+        let doc = section["values"]["meta"]["value"]["body"].clone();
+        assert_eq!(doc["type"], "yrs");
+        let resolve = async |key: &str, action: Value| {
+            let path = format!("/sections/{book}/orphaned_values/{key}");
+            w.send(rocket::http::Method::Post, &path, action).await
+        };
+
+        // moving into the group keeps its document
+        let (status, body) =
+            resolve("old_meta", json!({"action": "move_to", "field": "meta"})).await;
+        assert_eq!(status, Status::Ok, "{body}");
+        assert_eq!(
+            body["data"]["values"]["meta"]["value"]["isbn"]["value"],
+            "978-3"
+        );
+        assert_eq!(body["data"]["values"]["meta"]["value"]["body"], doc);
+
+        // the old value of the custom fields field becomes its only row
+        let (status, body) = resolve("extra", json!({"action": "custom_field"})).await;
+        assert_eq!(status, Status::Ok, "{body}");
+        assert_eq!(
+            body["data"]["values"]["extra"]["value"],
+            json!([{"key": {"type": "text", "value": "extra"}, "value": {"type": "text", "value": "x"}}])
+        );
+
+        // editing the list moves the rows with the hidden `b` aside, not into `rows_previous`
+        let (status, body) = w
+            .send(
+                rocket::http::Method::Patch,
+                "/sections",
+                json!({&book: {"rows": {"type": "list", "value": [{"a": {"type": "text", "value": "A2"}}]}}}),
+            )
+            .await;
+        assert_eq!(status, Status::Ok, "{body}");
+        let (_, section) = book_section(&w).await;
+        assert!(section["values"]["rows_previous"].is_null());
+        assert_eq!(
+            section["orphaned_values"]["rows_previous_2"]["value"][0]["b"]["value"],
+            "B"
+        );
+        Ok(())
+    }
+
+    /// Required sub sections of a child can't be deleted, the child can
+    #[sqlx::test]
+    async fn sub_sections_of_children_are_required(pool: PgPool) -> sqlx::Result<()> {
+        let w = world(pool).await;
+        use_layout(
+            &w,
+            json!({"root_views": ["book"], "views": [
+                {"name": "book", "addable_views": ["chapter"]},
+                {"name": "chapter", "sub_views": ["abstract"]},
+                {"name": "abstract", "fields": [{"name": "text", "type": "text"}]}
+            ]}),
+        )
+        .await;
+        let book = w.root("book").await;
+        let (status, chapter) = w.add(&book, "chapter").await;
+        assert_eq!(status, Status::Ok, "{chapter}");
+        let chapter = &chapter["data"];
+        for (id, expected) in [
+            (chapter["sub"][0]["id"].as_str().unwrap(), Status::Conflict),
+            (chapter["id"].as_str().unwrap(), Status::Ok),
+        ] {
+            let (status, _) = w
+                .send(
+                    rocket::http::Method::Delete,
+                    &format!("/sections/{id}"),
+                    Value::Null,
+                )
+                .await;
+            assert_eq!(status, expected);
+        }
+        Ok(())
+    }
+
+    /// New sections get the defaults of their checkboxes, HTML fields are sanitized
+    #[sqlx::test]
+    async fn new_sections_and_html_fields(pool: PgPool) -> sqlx::Result<()> {
+        let w = world(pool).await;
+        let contents = w.root(CONTENTS_VIEW).await;
+        let (_, chapter) = w.add(&contents, SECTION_VIEW).await;
+        let id = chapter["data"]["id"].as_str().unwrap().to_string();
+        let (_, section) = w.get(&format!("/sections/{id}")).await;
+        assert_eq!(
+            section["data"]["values"][VISIBLE_IN_TOC],
+            json!({"type": "bool", "value": true})
+        );
+
+        let metadata = w.root(METADATA_VIEW).await["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let (status, body) = w
+            .send(
+                rocket::http::Method::Patch,
+                "/sections",
+                json!({&metadata: {SHORT_ABSTRACT: {"type": "text",
+                    "value": "<b>Hi</b><img src=x onerror=alert(1)><script>alert(2)</script>"}}}),
+            )
+            .await;
+        assert_eq!(status, Status::Ok, "{body}");
+        assert_eq!(
+            body["data"][&metadata][SHORT_ABSTRACT]["value"],
+            r#"<b>Hi</b><img src="x">"#
+        );
         Ok(())
     }
 

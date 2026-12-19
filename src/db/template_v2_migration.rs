@@ -12,7 +12,7 @@
 //! `projects.v2_migrated`. Since then the old tables are read only.
 
 use crate::db::repositories::{DbError, project_sections, projects, sections, templates};
-use crate::import::processing::custom_field_rows;
+use crate::import::processing::{custom_field_rows, sanitize_html};
 use crate::import::wordpress::WpFields;
 use crate::settings::Settings;
 use crate::storage::project_storage::current::{PersonUuidOrString, ProjectMetadataV5};
@@ -228,8 +228,15 @@ fn metadata_values(
     if let Some(pages) = metadata.number_of_pages {
         values.set(NUMBER_OF_PAGES, FieldValue::Int(pages.into()));
     }
-    values.text(SHORT_ABSTRACT, metadata.short_abstract.as_deref());
-    values.text(LONG_ABSTRACT, metadata.long_abstract.as_deref());
+    // the abstracts became HTML fields
+    values.text(
+        SHORT_ABSTRACT,
+        metadata.short_abstract.as_deref().map(html_of).as_deref(),
+    );
+    values.text(
+        LONG_ABSTRACT,
+        metadata.long_abstract.as_deref().map(html_of).as_deref(),
+    );
     values.keywords(KEYWORDS, metadata.keywords.clone().unwrap_or_default());
     if let Some(ddc) = metadata.ddc.as_ref().filter(|ddc| !ddc.is_empty()) {
         values.set(DDC, FieldValue::Ddc(ddc.clone()));
@@ -245,6 +252,25 @@ fn metadata_values(
     values.into_field_values()
 }
 
+/// The old abstracts were edited as plain text, but imports may have put HTML into them: text
+/// that contains tags is sanitized, other text escaped with its line breaks kept.
+fn html_of(text: &str) -> String {
+    let has_tag = text.match_indices('<').any(|(i, _)| {
+        text[i + 1..]
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '/')
+    });
+    if has_tag {
+        return sanitize_html(text);
+    }
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace("\r\n", "\n")
+        .replace('\n', "<br>")
+}
+
 /// Values that don't fit their v2 field are put into `custom_fields` (of the metadata, as the
 /// settings view has none) under the name of their old column, so nothing is lost.
 fn settings_values(
@@ -254,6 +280,10 @@ fn settings_values(
 ) -> FieldValues {
     let mut values = Values::default();
     values.set(TOC_ENABLED, FieldValue::Bool(project_settings.toc_enabled));
+    // the v2 export has no soft hyphenation (yet), the setting is kept so it isn't lost
+    if project_settings.add_soft_hyphens {
+        insert_unique(custom_fields, "add_soft_hyphens", "true");
+    }
     if let Some(style) = project_settings
         .csl_style
         .as_ref()
@@ -304,13 +334,7 @@ fn settings_values(
 /// Inserts `value` as custom field `key`, or `key_2`, `key_3`, … if the project already has a
 /// custom field `key`.
 fn insert_unique(custom_fields: &mut HashMap<String, JsonValue>, key: &str, value: &str) {
-    let key = (1..)
-        .map(|n| match n {
-            1 => key.to_string(),
-            n => format!("{key}_{n}"),
-        })
-        .find(|key| !custom_fields.contains_key(key))
-        .expect("there is a free key");
+    let key = values::free_key(key, |key| custom_fields.contains_key(key));
     custom_fields.insert(key, JsonValue::from(value));
 }
 
@@ -528,6 +552,18 @@ mod tests {
             (CUSTOM_FIELD_KEY, text(key)),
             (CUSTOM_FIELD_VALUE, text(value)),
         ])
+    }
+
+    #[test]
+    fn plain_text_abstracts_become_html() {
+        assert_eq!(
+            html_of("a < b & c\nnext <3"),
+            "a &lt; b &amp; c<br>next &lt;3"
+        );
+        assert_eq!(
+            html_of("<p>imported <img src=x onerror=alert(1)></p>"),
+            r#"<p>imported <img src="x"></p>"#
+        );
     }
 
     #[test]
@@ -970,7 +1006,7 @@ mod tests {
             .is_err()
         );
         assert!(matches!(
-            project_sections::reconcile(&pool, project, &legacy_layout()).await,
+            project_sections::reconcile(&pool, project, legacy_layout()).await,
             Err(DbError::Conflict(_))
         ));
         assert!(

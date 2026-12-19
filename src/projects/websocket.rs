@@ -118,63 +118,43 @@ impl WebsocketManager {
 
         let (tx, _) = broadcast::channel(100);
         let save_requester = Arc::new(tokio::sync::Notify::new());
-
-        self.spawn_document_save_worker(project_id, document_id, save_requester.clone())
-            .await;
         let doc_state = DocumentState {
+            project_id: *project_id,
             broadcast_tx: tx,
             save_requester: save_requester.clone(),
             active_clients: client_id.map(|x| vec![*x]).unwrap_or_default(),
             doc: ydoc,
         };
-        self.documents.insert(*document_id, doc_state);
+        // Another client may have loaded the document while this one was reading it, its state
+        // (with the edits made since) wins
+        match self.documents.entry(*document_id) {
+            dashmap::Entry::Occupied(_) => return None,
+            dashmap::Entry::Vacant(entry) => {
+                entry.insert(doc_state);
+            }
+        }
+        self.spawn_document_save_worker(project_id, document_id, save_requester);
         Some(())
     }
 
     /// Combines [load_document_from_storage] and [get_document].
     ///
-    /// Returns None if the document is neither in the documents DashMap nor could be loaded from storage
+    /// Returns None if the document is neither in the documents DashMap nor could be loaded from
+    /// storage, e.g. because it belongs to another project. Unknown documents are never created.
     pub async fn get_or_load_from_storage(
         &self,
         project_id: &uuid::Uuid,
         document_id: &uuid::Uuid,
         client_id: Option<&Uuid>,
     ) -> Option<Ref<'_, Uuid, DocumentState>> {
-        match self.get_document(document_id) {
-            Some(doc) => Some(doc),
-            None => {
-                return if let Some(_) = self
-                    .load_document_from_storage(project_id, document_id, client_id)
-                    .await
-                {
-                    self.get_document(document_id)
-                } else {
-                    // new document
-                    let (tx, _) = broadcast::channel(100);
-                    let save_requester = Arc::new(tokio::sync::Notify::new());
-
-                    self.spawn_document_save_worker(
-                        project_id,
-                        document_id,
-                        save_requester.clone(),
-                    )
-                    .await;
-
-                    let mut active_clients = vec![];
-                    if let Some(client_id) = client_id {
-                        active_clients.push(*client_id);
-                    }
-                    let doc_state = DocumentState {
-                        broadcast_tx: tx,
-                        save_requester: save_requester.clone(),
-                        active_clients,
-                        doc: Doc::new(),
-                    };
-                    self.documents.insert(*document_id, doc_state);
-                    self.get_document(document_id)
-                };
-            }
+        if let Some(doc) = self.get_document(document_id) {
+            return (doc.project_id == *project_id).then_some(doc);
         }
+        // `None` may also mean another client loaded it concurrently, so look again
+        self.load_document_from_storage(project_id, document_id, client_id)
+            .await;
+        self.get_document(document_id)
+            .filter(|doc| doc.project_id == *project_id)
     }
 
     /// Combines [`self.load_document_from_storage`] and [self.get_document_mut].
@@ -186,21 +166,16 @@ impl WebsocketManager {
         document_id: &uuid::Uuid,
         client_id: Option<&Uuid>,
     ) -> Option<RefMut<'_, Uuid, DocumentState>> {
-        match self.get_document_mut(document_id) {
-            Some(doc) => Some(doc),
-            None => {
-                if let Some(_) = self
-                    .load_document_from_storage(project_id, document_id, client_id)
-                    .await
-                {
-                    return self.get_document_mut(document_id);
-                }
-                None
-            }
+        if let Some(doc) = self.get_document_mut(document_id) {
+            return (doc.project_id == *project_id).then_some(doc);
         }
+        self.load_document_from_storage(project_id, document_id, client_id)
+            .await;
+        self.get_document_mut(document_id)
+            .filter(|doc| doc.project_id == *project_id)
     }
 
-    async fn spawn_document_save_worker(
+    fn spawn_document_save_worker(
         &self,
         project_id: &uuid::Uuid,
         document_id: &uuid::Uuid,
@@ -275,6 +250,8 @@ impl WebsocketManager {
 /// The thread keeps track of the last save time and waits for at least 500ms before saving again.
 #[derive(Clone)]
 pub struct DocumentState {
+    /// project the document belongs to, clients of other projects can't join it
+    pub project_id: uuid::Uuid,
     /// channel to broadcast messages to all clients in this document
     pub broadcast_tx: broadcast::Sender<BroadcastMessage>,
     /// notify channel
@@ -1013,6 +990,52 @@ mod tests {
     }
 
     #[sqlx::test]
+    async fn get_or_load_never_hands_out_documents_of_other_projects(
+        pool: PgPool,
+    ) -> sqlx::Result<()> {
+        let real_project = seed_project(&pool).await;
+        let other_project = seed_project(&pool).await;
+        let section_id = seed_doc(&pool, real_project).await;
+        let manager = WebsocketManager::new(pool.clone(), Arc::new(dummy_settings()));
+
+        // refused and unknown documents aren't created as new empty documents
+        assert!(
+            manager
+                .get_or_load_from_storage(&other_project, &section_id, None)
+                .await
+                .is_none()
+        );
+        assert!(
+            manager
+                .get_or_load_from_storage(&real_project, &Uuid::new_v4(), None)
+                .await
+                .is_none()
+        );
+        assert!(manager.documents.is_empty());
+
+        // once loaded for its project, other projects still can't join it
+        assert!(
+            manager
+                .get_or_load_from_storage(&real_project, &section_id, None)
+                .await
+                .is_some()
+        );
+        assert!(
+            manager
+                .get_or_load_from_storage(&other_project, &section_id, None)
+                .await
+                .is_none()
+        );
+        assert!(
+            manager
+                .get_mut_or_load_from_storage(&other_project, &section_id, None)
+                .await
+                .is_none()
+        );
+        Ok(())
+    }
+
+    #[sqlx::test]
     async fn save_document_to_storage_writes_crdt_bytes_and_touches_project(
         pool: PgPool,
     ) -> sqlx::Result<()> {
@@ -1028,6 +1051,7 @@ mod tests {
         }
         let (tx, _) = broadcast::channel(1);
         let state = DocumentState {
+            project_id,
             broadcast_tx: tx,
             save_requester: Arc::new(tokio::sync::Notify::new()),
             active_clients: vec![],
@@ -1059,12 +1083,7 @@ mod tests {
         pool: PgPool,
     ) -> sqlx::Result<()> {
         let project_id = seed_project(&pool).await;
-        let section_id: Uuid = sqlx::query_scalar!(
-            "INSERT INTO sections (project_id, position, title) VALUES ($1, 1000, 'S') RETURNING id",
-            project_id
-        )
-        .fetch_one(&pool)
-        .await?;
+        let section_id = seed_doc(&pool, project_id).await;
 
         let settings = Arc::new(dummy_settings());
         let manager = Arc::new(WebsocketManager::new(pool.clone(), settings.clone()));

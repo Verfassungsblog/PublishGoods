@@ -13,6 +13,52 @@ function input_widget(input_type: string, value_type: "text", event: "input" | "
     };
 }
 
+/** Elements kept by {@link sanitize_html}, like the server's sanitizer of HTML fields */
+const ALLOWED_ELEMENTS = new Set([
+    "a", "b", "strong", "i", "em", "u", "s", "strike", "del", "ins", "mark", "sup", "sub", "small",
+    "code", "br", "wbr", "q", "abbr", "cite", "kbd", "samp", "var", "time", "bdi", "bdo", "img",
+    "p", "div", "blockquote", "pre", "hr", "h1", "h2", "h3", "h4", "h5", "h6", "ul", "ol", "li",
+]);
+const ALLOWED_ATTRIBUTES = new Set(["href", "src", "alt", "title", "lang", "dir", "datetime", "cite"]);
+/** Elements dropped with their content, others not allowed are replaced by their content */
+const DROPPED_ELEMENTS = new Set(["script", "style", "noscript", "template", "iframe", "object", "embed", "svg", "math"]);
+
+function is_safe_url(url: string): boolean {
+    const scheme = url.replace(/[\u0000-\u0020]/g, "").toLowerCase();
+    return !(scheme.startsWith("javascript:") || scheme.startsWith("vbscript:")
+        || (scheme.startsWith("data:") && !scheme.startsWith("data:image/")));
+}
+
+/**
+ * The value of an HTML field as nodes that can't run script: the server sanitizes what is saved,
+ * but values saved before (or written by other clients) are shown as well. Parsed in an inert
+ * document, so nothing loads or runs while sanitizing.
+ */
+function sanitize_html(html: string): DocumentFragment {
+    const parsed = new DOMParser().parseFromString(`<body>${html}</body>`, "text/html");
+    const clean = (node: Node): Node[] => {
+        if (node.nodeType === Node.TEXT_NODE) return [document.createTextNode(node.textContent ?? "")];
+        if (node.nodeType !== Node.ELEMENT_NODE) return [];
+        const element = node as Element;
+        const name = element.tagName.toLowerCase();
+        if (DROPPED_ELEMENTS.has(name)) return [];
+        const children = Array.from(element.childNodes).flatMap(clean);
+        if (!ALLOWED_ELEMENTS.has(name)) return children;
+        const copy = document.createElement(name);
+        for (const attribute of Array.from(element.attributes)) {
+            const attr = attribute.name.toLowerCase();
+            if (!ALLOWED_ATTRIBUTES.has(attr)) continue;
+            if (["href", "src", "cite"].includes(attr) && !is_safe_url(attribute.value)) continue;
+            copy.setAttribute(attr, attribute.value);
+        }
+        copy.append(...children);
+        return [copy];
+    };
+    const fragment = document.createDocumentFragment();
+    fragment.append(...Array.from(parsed.body.childNodes).flatMap(clean));
+    return fragment;
+}
+
 export const text: WidgetFactory = (field, value, on_change) => {
     const current = value_of(value, "text") ?? "";
     const send = (text: string) => on_change(text === "" ? null : {type: "text", value: text});
@@ -20,7 +66,7 @@ export const text: WidgetFactory = (field, value, on_change) => {
         // HTML: edited in place, sent as HTML
         const editable = el("div", "form-control view-html-input", {contenteditable: "true"});
         editable.style.minHeight = `${1.5 * (field.lines || 1) + 0.75}em`;
-        editable.innerHTML = current;
+        editable.append(sanitize_html(current));
         editable.addEventListener("input", () => send(editable.innerHTML === "<br>" ? "" : editable.innerHTML));
         return editable;
     }

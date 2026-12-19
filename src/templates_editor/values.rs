@@ -235,30 +235,37 @@ pub fn validate_values(
 /// The values of `values` that fit `fields`, see the compatibility rule in the module docs.
 /// Groups and list rows are filtered recursively.
 pub fn compatible_values(fields: &[Field], values: &FieldValues) -> FieldValues {
-    FieldValues(
-        values
-            .0
-            .iter()
-            .filter_map(|(name, value)| {
-                let field = find_field(fields, name)?;
-                if !fits(&field.field_type, value) {
-                    return None;
-                }
+    split_values(fields, values.clone()).0
+}
+
+/// Splits `values` into the ones that fit `fields` (groups and list rows filtered recursively,
+/// see [`compatible_values`]) and the top level ones the editor can't show: their field doesn't
+/// exist in `fields` (any more) or they don't fit it, see the compatibility rule in the module docs.
+pub fn split_values(fields: &[Field], values: FieldValues) -> (FieldValues, FieldValues) {
+    let mut compatible = FieldValues::default();
+    let mut incompatible = FieldValues::default();
+    for (name, value) in values.0 {
+        match find_field(fields, &name) {
+            Some(field) if fits(&field.field_type, &value) => {
                 let value = match (&field.field_type, value) {
                     (FieldType::FieldGroup { fields, .. }, FieldValue::Group(values)) => {
-                        FieldValue::Group(compatible_values(fields, values))
+                        FieldValue::Group(split_values(fields, values).0)
                     }
                     (FieldType::List { fields, .. }, FieldValue::List(rows)) => FieldValue::List(
-                        rows.iter()
-                            .map(|row| compatible_values(fields, row))
+                        rows.into_iter()
+                            .map(|row| split_values(fields, row).0)
                             .collect(),
                     ),
-                    _ => value.clone(),
+                    (_, value) => value,
                 };
-                Some((name.clone(), value))
-            })
-            .collect(),
-    )
+                compatible.0.insert(name, value);
+            }
+            _ => {
+                incompatible.0.insert(name, value);
+            }
+        }
+    }
+    (compatible, incompatible)
 }
 
 /// Whether a field of `field_type` holds yrs documents (itself or inside its field groups)
@@ -289,7 +296,8 @@ fn strip_docs(fields: &[Field], values: &mut FieldValues) {
 /// Merges the stored values of a field group into the `values` a client sent for it: the
 /// documents of block editors are put back (clients can't change or drop them), and values the
 /// client can't see (their field doesn't exist or they don't fit it, see the compatibility rule)
-/// are kept unless the client sent a value for the same field.
+/// are kept unless the client sent a value for the same field. Lists with rows holding values the
+/// client can't see are moved aside to `<name>_previous[_n]`.
 fn merge_stored(fields: &[Field], values: &mut FieldValues, stored: &FieldValues) {
     for (name, stored_value) in &stored.0 {
         let Some(field) = find_field(fields, name) else {
@@ -323,18 +331,26 @@ fn merge_stored(fields: &[Field], values: &mut FieldValues, stored: &FieldValues
                     .entry(name.clone())
                     .or_insert_with(|| stored_value.clone());
             }
+            // the client replaces the list as a whole, see `apply_client_values`
+            _ if hides_list_values(&field.field_type, stored_value) => {
+                let key = free_key(&format!("{name}_previous"), |key| {
+                    values.0.contains_key(key)
+                        || stored.0.contains_key(key)
+                        || find_field(fields, key).is_some()
+                });
+                values.0.insert(key, stored_value.clone());
+            }
             _ => {}
         }
     }
 }
 
-/// A key `<name>_previous[_n]` for a value moved aside from the field `name`, the first one for
-/// which `taken` is false
-pub fn previous_key(name: &str, taken: impl Fn(&str) -> bool) -> String {
+/// `base`, or `base_2`, `base_3`, … – the first one for which `taken` is false
+pub fn free_key(base: &str, taken: impl Fn(&str) -> bool) -> String {
     (1..)
         .map(|n| match n {
-            1 => format!("{name}_previous"),
-            n => format!("{name}_previous_{n}"),
+            1 => base.to_string(),
+            n => format!("{base}_{n}"),
         })
         .find(|key| !taken(key))
         .expect("there is a free key")
@@ -352,8 +368,10 @@ pub struct ClientWrite {
 /// removes a value) and merges them with the `stored` values of the section. Block editor
 /// documents are assigned by the server, so they can't be set; field groups keep their documents
 /// and the values the client can't see (see [`merge_stored`]). A stored value that doesn't fit
-/// its field (e.g. after the field's type changed) is moved aside to `<name>_previous[_n]` before
-/// it is overwritten or removed, see the compatibility rule. Errors are keyed by field name.
+/// its field (e.g. after the field's type changed), or a list with rows holding values the client
+/// can't see, is moved aside to a free `<name>_previous[_n]` before it is overwritten or removed,
+/// see the compatibility rule. HTML of `html` text fields is sanitized. Errors are keyed by field
+/// name.
 pub fn apply_client_values(
     view: &View,
     stored: &FieldValues,
@@ -361,21 +379,34 @@ pub fn apply_client_values(
 ) -> Result<ClientWrite, BTreeMap<String, String>> {
     let mut write = ClientWrite::default();
     let mut errors = BTreeMap::new();
+    let patch: Vec<(String, Option<FieldValue>)> = patch.into_iter().collect();
+    // a key for a moved aside value must not be the name of a field or a value written now
+    let taken = |key: &str, aside: &FieldValues| {
+        stored.0.contains_key(key)
+            || aside.0.contains_key(key)
+            || find_field(&view.fields, key).is_some()
+            || patch.iter().any(|(name, _)| name == key)
+    };
     // incompatible stored values, moved aside if their field is written
     let mut aside = FieldValues::default();
-    for (name, value) in patch {
+    for (name, value) in patch.iter().cloned() {
         let Some(field) = find_field(&view.fields, &name) else {
             errors.insert(name.clone(), ValueError::UnknownField(name).to_string());
             continue;
         };
+        // lists are replaced as a whole, so a list with rows holding values the client can't see
+        // is moved aside as well
         if let Some(stored_value) = stored.0.get(&name)
-            && !fits(&field.field_type, stored_value)
+            && (!fits(&field.field_type, stored_value)
+                || hides_list_values(&field.field_type, stored_value))
         {
-            let key = previous_key(&name, |key| {
-                stored.0.contains_key(key) || aside.0.contains_key(key)
-            });
+            let key = free_key(&format!("{name}_previous"), |key| taken(key, &aside));
             aside.0.insert(key, stored_value.clone());
         }
+        let value = value.map(|mut value| {
+            sanitize_html_value(field, &mut value);
+            value
+        });
         let FieldType::FieldGroup {
             fields: group_fields,
             ..
@@ -425,19 +456,44 @@ pub fn apply_client_values(
     }
 }
 
-/// The values of `values` the editor can't show: their field doesn't exist in `fields` (any more)
-/// or they don't fit it, see the compatibility rule in the module docs. Only the top level.
-pub fn incompatible_values(fields: &[Field], values: &FieldValues) -> FieldValues {
-    FieldValues(
-        values
-            .0
+/// Whether `value` (fitting a `List` field) has rows with values that don't fit the list's fields,
+/// see the compatibility rule
+fn hides_list_values(field_type: &FieldType, value: &FieldValue) -> bool {
+    match (field_type, value) {
+        (FieldType::List { fields, .. }, FieldValue::List(rows)) => rows
             .iter()
-            .filter(|(name, value)| {
-                find_field(fields, name).is_none_or(|field| !fits(&field.field_type, value))
-            })
-            .map(|(name, value)| (name.clone(), value.clone()))
-            .collect(),
-    )
+            .any(|row| compatible_values(fields, row) != *row),
+        _ => false,
+    }
+}
+
+/// Sanitizes the values of `Text` fields with `html` in `value` (a value of `field`, also inside
+/// groups and list rows), so they can be shown as HTML, see [`sanitize_html`]
+///
+/// [`sanitize_html`]: crate::import::processing::sanitize_html
+pub fn sanitize_html_value(field: &Field, value: &mut FieldValue) {
+    match (&field.field_type, value) {
+        (FieldType::Text { html: true, .. }, FieldValue::Text(text)) => {
+            *text = crate::import::processing::sanitize_html(text);
+        }
+        (FieldType::FieldGroup { fields, .. }, FieldValue::Group(values)) => {
+            sanitize_html_values(fields, values)
+        }
+        (FieldType::List { fields, .. }, FieldValue::List(rows)) => {
+            for row in rows {
+                sanitize_html_values(fields, row);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn sanitize_html_values(fields: &[Field], values: &mut FieldValues) {
+    for (name, value) in values.0.iter_mut() {
+        if let Some(field) = find_field(fields, name) {
+            sanitize_html_value(field, value);
+        }
+    }
 }
 
 /// The `required` fields of `view` without a value in `values` (the compatible values of a
@@ -516,8 +572,9 @@ fn instantiate_on_path<'a>(
         return None;
     }
     let mut values = FieldValues::default();
+    set_defaults(&view.fields, &mut values);
     for field in &view.fields {
-        add_missing_doc(field, &mut values);
+        add_missing_doc(&view.fields, field, &mut values);
     }
     let sub_sections = view
         .sub_views
@@ -532,6 +589,27 @@ fn instantiate_on_path<'a>(
         sub_sections,
         children: vec![],
     })
+}
+
+/// Sets the `default` of checkboxes (also inside field groups) of a new section
+fn set_defaults(fields: &[Field], values: &mut FieldValues) {
+    for field in fields {
+        match &field.field_type {
+            FieldType::Checkbox { default: true } => {
+                values.0.insert(field.name.clone(), FieldValue::Bool(true));
+            }
+            FieldType::FieldGroup { fields, .. } => {
+                let mut group = FieldValues::default();
+                set_defaults(fields, &mut group);
+                if !group.0.is_empty() {
+                    values
+                        .0
+                        .insert(field.name.clone(), FieldValue::Group(group));
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Whether the `BlockEditor` field `field` (or one inside the field group `field`) has no
@@ -554,8 +632,8 @@ fn lacks_doc(field: &Field, values: &FieldValues) -> bool {
 /// document id if it has none. A value of another variant in the way (e.g. after a `Text` field
 /// became a block editor) is moved aside to a free key `<name>_previous[_n]`, so it isn't lost
 /// (see the compatibility rule) and shows up as incompatible value. Returns the keys of `values`
-/// that changed.
-fn add_missing_doc(field: &Field, values: &mut FieldValues) -> Vec<String> {
+/// that changed. `siblings` are the fields next to `field`, whose names aren't used as keys.
+fn add_missing_doc(siblings: &[Field], field: &Field, values: &mut FieldValues) -> Vec<String> {
     if !lacks_doc(field, values) {
         return vec![];
     }
@@ -565,7 +643,9 @@ fn add_missing_doc(field: &Field, values: &mut FieldValues) -> Vec<String> {
         .get(&field.name)
         .is_none_or(|value| fits(&field.field_type, value));
     if !fits_type && let Some(previous) = values.0.remove(&field.name) {
-        let key = previous_key(&field.name, |key| values.0.contains_key(key));
+        let key = free_key(&format!("{}_previous", field.name), |key| {
+            values.0.contains_key(key) || find_field(siblings, key).is_some()
+        });
         values.0.insert(key.clone(), previous);
         changed.push(key);
     }
@@ -582,7 +662,7 @@ fn add_missing_doc(field: &Field, values: &mut FieldValues) -> Vec<String> {
                 .or_insert_with(|| FieldValue::Group(FieldValues::default()));
             if let FieldValue::Group(group) = group {
                 for field in fields {
-                    add_missing_doc(field, group);
+                    add_missing_doc(fields, field, group);
                 }
             }
         }
@@ -695,7 +775,7 @@ fn reconcile_section<'a>(
     let changed: Vec<String> = view
         .fields
         .iter()
-        .flat_map(|field| add_missing_doc(field, &mut section.values))
+        .flat_map(|field| add_missing_doc(&view.fields, field, &mut section.values))
         .collect();
     if !changed.is_empty() {
         let set = changed
@@ -1540,7 +1620,7 @@ mod tests {
             [Reconciled::Fields { set, .. }] if set.0.len() == 2
         ));
         let view = layout.view("book").unwrap();
-        assert_eq!(incompatible_values(&view.fields, &book.values).0.len(), 2);
+        assert_eq!(split_values(&view.fields, book.values.clone()).1.0.len(), 2);
         assert!(!needs_reconcile(&layout, &tree));
     }
 

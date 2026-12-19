@@ -189,7 +189,7 @@ pub async fn set_project_template(
     let pool = pool.inner();
     crate::db::repositories::projects::update_template(pool, project_id, Some(template_id)).await?;
     // Sections the new layout requires are created, the ones it doesn't know are kept as orphans
-    project_sections::reconcile_project(pool, project_id).await?;
+    project_sections::template_changed(pool, project_id).await?;
     Ok(().into())
 }
 

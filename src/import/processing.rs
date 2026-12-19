@@ -2272,6 +2272,9 @@ fn serialize_attrs(handle: &Handle, ctx: &Ctx) -> String {
                 continue;
             }
             let raw = attr.value.to_string();
+            if matches!(name.as_str(), "href" | "src" | "cite") && !is_safe_url(&raw) {
+                continue;
+            }
             let value = if name == "src" {
                 ctx.media_map
                     .get(&raw)
@@ -2284,6 +2287,39 @@ fn serialize_attrs(handle: &Handle, ctx: &Ctx) -> String {
         }
     }
     out
+}
+
+/// Whether a URL can't run script: `javascript:`/`vbscript:` URLs and `data:` URLs other than
+/// images are refused. Browsers ignore ASCII whitespace and control characters in the scheme.
+fn is_safe_url(url: &str) -> bool {
+    let url: String = url
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace() && !c.is_ascii_control())
+        .take(16)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    !(url.starts_with("javascript:")
+        || url.starts_with("vbscript:")
+        || (url.starts_with("data:") && !url.starts_with("data:image/")))
+}
+
+/// Sanitizes the HTML of a text field with `html` (see `FieldType::Text`) like imported HTML:
+/// scripts, event handlers, unknown attributes and unsafe URLs are removed, formatting and block
+/// structure kept. Sanitizing sanitized HTML doesn't change it.
+pub fn sanitize_html(html: &str) -> String {
+    let dom = parse_dom(html);
+    let (link_map, media_map) = (HashMap::new(), HashMap::new());
+    let ctx = Ctx {
+        footnotes: None,
+        endnotes: false,
+        link_map: &link_map,
+        media_map: &media_map,
+        keep_structural: true,
+    };
+    // the synthetic `<html>` root of the fragment, see [`top_level_nodes`]
+    let root = dom.document.children.borrow().first().cloned();
+    root.map(|root| serialize_children(&root, &ctx))
+        .unwrap_or_default()
 }
 
 /// Whether the nearest non-whitespace sibling in the given direction is inline (so that
@@ -3481,6 +3517,23 @@ mod layout_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn sanitize_html_removes_script_and_keeps_formatting() {
+        let html = sanitize_html(
+            r#"<p>An <b>abstract</b> <img src=x onerror="alert(1)"><script>alert(2)</script></p><div>line<br>two</div><a href=" javascript:alert(3)">link</a>"#,
+        );
+        assert_eq!(
+            html,
+            r#"<p>An <b>abstract</b> <img src="x"></p><div>line<br>two</div><a>link</a>"#
+        );
+        assert_eq!(sanitize_html(&html), html);
+        assert_eq!(sanitize_html("a &lt; b &amp; c"), "a &lt; b &amp; c");
+        assert_eq!(
+            sanitize_html(r#"<a href="https://example.org">x</a>"#),
+            r#"<a href="https://example.org">x</a>"#
+        );
+    }
+
     use super::*;
     use crate::db::repositories::users;
     use crate::settings::{ExportServer, Settings};

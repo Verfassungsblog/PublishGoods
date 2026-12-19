@@ -352,27 +352,69 @@ pub async fn write_values(
             && (set.0.contains_key(top) || remove.contains(top))
             && title_section(conn, project_id, layout).await? == Some(id)
         {
-            let section = Section {
-                id,
-                view,
-                values: values.clone(),
-                sub_sections: HashMap::new(),
-                children: vec![],
-            };
-            let mut probe = title.clone();
-            probe.sub_path.clear();
-            let text = match probe.get(&section) {
-                Some(FieldValue::Text(text)) => text.clone(),
-                _ => String::new(),
-            };
-            sqlx::query("UPDATE projects SET title = $2 WHERE id = $1")
-                .bind(project_id)
-                .bind(text)
-                .execute(&mut *conn)
-                .await?;
+            store_title(conn, project_id, &title, id, view, values.clone()).await?;
         }
     }
     Ok(values)
+}
+
+/// Sets `projects.title` from the field with the `Title` role (see [`title_field`]), e.g. after
+/// the template changed. Keeps the title if the layout has no such field or it is empty.
+pub async fn sync_title(
+    conn: &mut PgConnection,
+    project_id: Uuid,
+    layout: &TemplateLayout,
+) -> Result<(), DbError> {
+    let Some((_, title)) = title_field(layout) else {
+        return Ok(());
+    };
+    let Some(id) = title_section(conn, project_id, layout).await? else {
+        return Ok(());
+    };
+    let row = get(&mut *conn, project_id, id).await?;
+    // a new, still empty title field doesn't blank the name the project is known by
+    let mut probe = title.clone();
+    probe.sub_path.clear();
+    let section = Section {
+        id,
+        view: row.view.clone(),
+        values: row.values.clone(),
+        sub_sections: HashMap::new(),
+        children: vec![],
+    };
+    if !matches!(probe.get(&section), Some(FieldValue::Text(text)) if !text.is_empty()) {
+        return Ok(());
+    }
+    store_title(conn, project_id, &title, id, row.view, row.values).await
+}
+
+async fn store_title(
+    conn: &mut PgConnection,
+    project_id: Uuid,
+    title: &values::RoleField<'_>,
+    id: Uuid,
+    view: String,
+    values: FieldValues,
+) -> Result<(), DbError> {
+    let section = Section {
+        id,
+        view,
+        values,
+        sub_sections: HashMap::new(),
+        children: vec![],
+    };
+    let mut probe = title.clone();
+    probe.sub_path.clear();
+    let text = match probe.get(&section) {
+        Some(FieldValue::Text(text)) => text.clone(),
+        _ => String::new(),
+    };
+    sqlx::query("UPDATE projects SET title = $2 WHERE id = $1")
+        .bind(project_id)
+        .bind(text)
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
 }
 
 /// The view holding the title of the project (the `Title` role of the first root view that has
@@ -675,20 +717,20 @@ pub async fn reconcile_project(
     project_id: Uuid,
 ) -> Result<(TemplateLayout, ProjectViews), DbError> {
     let layout = layout_for(pool, project_id).await?;
-    let tree = reconcile(pool, project_id, &layout).await?;
-    Ok((layout, tree))
+    reconcile(pool, project_id, layout).await
 }
 
 /// Adds what the layout requires but the project lacks (see [`values::reconcile`]) and returns
-/// the complete tree. Only locks and writes if something is missing.
+/// the layout and the complete tree. Only locks and writes if something is missing; the layout is
+/// read again under the lock then, in case the template changed in the meantime.
 pub async fn reconcile(
     pool: &PgPool,
     project_id: Uuid,
-    layout: &TemplateLayout,
-) -> Result<ProjectViews, DbError> {
+    layout: TemplateLayout,
+) -> Result<(TemplateLayout, ProjectViews), DbError> {
     let mut tree = get_tree(pool, project_id).await?;
-    if !values::needs_reconcile(layout, &tree) {
-        return Ok(tree);
+    if !values::needs_reconcile(&layout, &tree) {
+        return Ok((layout, tree));
     }
 
     let mut tx = pool.begin().await?;
@@ -698,11 +740,24 @@ pub async fn reconcile(
             "the project hasn't been converted to v2 yet".to_string(),
         ));
     }
+    let layout = layout_for(&mut *tx, project_id).await?;
     tree = get_tree(&mut *tx, project_id).await?;
-    let changes = values::reconcile(layout, &mut tree);
-    apply_reconciled(&mut tx, project_id, &changes, layout).await?;
+    let changes = values::reconcile(&layout, &mut tree);
+    apply_reconciled(&mut tx, project_id, &changes, &layout).await?;
     tx.commit().await?;
-    Ok(tree)
+    Ok((layout, tree))
+}
+
+/// Like [`reconcile_project`] after the template of the project changed: also updates the cached
+/// `projects.title`, as the title may be in another field now
+pub async fn template_changed(
+    pool: &PgPool,
+    project_id: Uuid,
+) -> Result<(TemplateLayout, ProjectViews), DbError> {
+    let (layout, tree) = reconcile_project(pool, project_id).await?;
+    let mut conn = pool.acquire().await?;
+    sync_title(&mut conn, project_id, &layout).await?;
+    Ok((layout, tree))
 }
 
 /// Locks the project row until the end of the transaction, `NotFound` if it doesn't exist.
@@ -837,9 +892,9 @@ mod tests {
         let (project, _) = seed_project(&pool).await;
         let layout = legacy_layout();
         assert!(!has_sections(&pool, project).await.unwrap());
-        let tree = reconcile(&pool, project, &layout).await.unwrap();
+        let (_, tree) = reconcile(&pool, project, layout.clone()).await.unwrap();
         assert_eq!(tree.0.len(), 3);
-        let again = reconcile(&pool, project, &layout).await.unwrap();
+        let (_, again) = reconcile(&pool, project, layout.clone()).await.unwrap();
         assert_eq!(tree, again);
         let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM project_sections")
             .fetch_one(&pool)
@@ -851,7 +906,7 @@ mod tests {
     #[sqlx::test]
     async fn children_keep_their_order_and_docs(pool: PgPool) -> sqlx::Result<()> {
         let (project, _) = seed_project(&pool).await;
-        let tree = reconcile(&pool, project, &legacy_layout()).await.unwrap();
+        let (_, tree) = reconcile(&pool, project, legacy_layout()).await.unwrap();
         let contents = tree.0[CONTENTS_VIEW].id;
         let a = chapter(&pool, project, contents, None).await;
         let c = chapter(&pool, project, contents, None).await;
@@ -891,7 +946,7 @@ mod tests {
     #[sqlx::test]
     async fn moves_reject_cycles_and_renormalize(pool: PgPool) -> sqlx::Result<()> {
         let (project, _) = seed_project(&pool).await;
-        let tree = reconcile(&pool, project, &legacy_layout()).await.unwrap();
+        let (_, tree) = reconcile(&pool, project, legacy_layout()).await.unwrap();
         let contents = tree.0[CONTENTS_VIEW].id;
         let a = chapter(&pool, project, contents, None).await;
         let b = chapter(&pool, project, contents, None).await;
@@ -946,7 +1001,7 @@ mod tests {
     async fn concurrent_writes_of_different_fields_survive(pool: PgPool) -> sqlx::Result<()> {
         let (project, _) = seed_project(&pool).await;
         let layout = legacy_layout();
-        let tree = reconcile(&pool, project, &layout).await.unwrap();
+        let (_, tree) = reconcile(&pool, project, layout.clone()).await.unwrap();
         let metadata = tree.0[METADATA_VIEW].id;
 
         let mut first = pool.begin().await?;
@@ -987,10 +1042,46 @@ mod tests {
     }
 
     #[sqlx::test]
+    async fn sync_title_reads_the_title_field(pool: PgPool) -> sqlx::Result<()> {
+        let (project, _) = seed_project(&pool).await;
+        let layout = legacy_layout();
+        let (_, tree) = reconcile(&pool, project, layout.clone()).await.unwrap();
+        // e.g. the title field of the new template, written while another template was set
+        sqlx::query("UPDATE project_sections SET field_values = field_values || $2 WHERE id = $1")
+            .bind(tree.0[METADATA_VIEW].id)
+            .bind(Json(FieldValues(HashMap::from([(
+                TITLE.to_string(),
+                text("Other title"),
+            )]))))
+            .execute(&pool)
+            .await?;
+
+        let mut conn = pool.acquire().await?;
+        sync_title(&mut conn, project, &layout).await.unwrap();
+        assert_eq!(
+            projects::get_title(&pool, project).await.unwrap(),
+            "Other title"
+        );
+
+        // an empty title field keeps the title
+        sqlx::query("UPDATE project_sections SET field_values = field_values - $2 WHERE id = $1")
+            .bind(tree.0[METADATA_VIEW].id)
+            .bind(TITLE)
+            .execute(&pool)
+            .await?;
+        sync_title(&mut conn, project, &layout).await.unwrap();
+        assert_eq!(
+            projects::get_title(&pool, project).await.unwrap(),
+            "Other title"
+        );
+        Ok(())
+    }
+
+    #[sqlx::test]
     async fn title_and_persons_are_kept_in_sync(pool: PgPool) -> sqlx::Result<()> {
         let (project, team) = seed_project(&pool).await;
         let layout = legacy_layout();
-        let tree = reconcile(&pool, project, &layout).await.unwrap();
+        let (_, tree) = reconcile(&pool, project, layout.clone()).await.unwrap();
         let metadata = tree.0[METADATA_VIEW].id;
         let person: Uuid = sqlx::query_scalar(
             "INSERT INTO persons (last_names, owner_team_id) VALUES ('Lovelace', $1) RETURNING id",
@@ -1084,7 +1175,7 @@ mod tests {
     async fn deleting_a_project_with_its_own_persons_works(pool: PgPool) -> sqlx::Result<()> {
         let (project, _) = seed_project(&pool).await;
         let layout = legacy_layout();
-        let tree = reconcile(&pool, project, &layout).await.unwrap();
+        let (_, tree) = reconcile(&pool, project, layout.clone()).await.unwrap();
         let person: Uuid = sqlx::query_scalar(
             "INSERT INTO persons (last_names, project_id) VALUES ('Local', $1) RETURNING id",
         )
@@ -1121,7 +1212,7 @@ mod tests {
             .await
             .unwrap();
         let layout = legacy_layout();
-        let tree = reconcile(&pool, project, &layout).await.unwrap();
+        let (_, tree) = reconcile(&pool, project, layout.clone()).await.unwrap();
         let person: Uuid = sqlx::query_scalar(
             "INSERT INTO persons (last_names, owner_team_id) VALUES ('Team person', $1) RETURNING id",
         )

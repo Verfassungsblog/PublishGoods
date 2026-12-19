@@ -150,7 +150,7 @@ impl FieldRole {
                 matches!(field_type, FieldType::LanguageSelect { multiple: false })
             }
             FieldRole::CslStyle => matches!(field_type, FieldType::CslStyle),
-            FieldRole::TableOfContents => matches!(field_type, FieldType::Checkbox),
+            FieldRole::TableOfContents => matches!(field_type, FieldType::Checkbox { .. }),
             FieldRole::CustomFields => match field_type {
                 FieldType::List { fields, .. } => {
                     [CUSTOM_FIELD_KEY, CUSTOM_FIELD_VALUE].iter().all(|name| {
@@ -241,7 +241,11 @@ pub enum FieldType {
     /// Value: text, hex color (`#rrggbb`)
     Color,
     /// Value: bool
-    Checkbox,
+    Checkbox {
+        /// Value of the field in new sections (added in the editor, imported, ...)
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        default: bool,
+    },
     /// Value: the selected option, or free text if `allow_other` is set
     Radio {
         options: Vec<SelectOption>,
@@ -965,7 +969,7 @@ impl FieldValueKind {
             FieldType::Date => FieldValueKind::Date,
             FieldType::DateTime => FieldValueKind::DateTime,
             FieldType::Time => FieldValueKind::Time,
-            FieldType::Checkbox => FieldValueKind::Bool,
+            FieldType::Checkbox { .. } => FieldValueKind::Bool,
             FieldType::Radio { .. }
             | FieldType::Select {
                 multiple: false, ..
