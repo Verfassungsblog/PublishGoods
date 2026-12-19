@@ -328,6 +328,18 @@ fn merge_stored(fields: &[Field], values: &mut FieldValues, stored: &FieldValues
     }
 }
 
+/// A key `<name>_previous[_n]` for a value moved aside from the field `name`, the first one for
+/// which `taken` is false
+pub fn previous_key(name: &str, taken: impl Fn(&str) -> bool) -> String {
+    (1..)
+        .map(|n| match n {
+            1 => format!("{name}_previous"),
+            n => format!("{name}_previous_{n}"),
+        })
+        .find(|key| !taken(key))
+        .expect("there is a free key")
+}
+
 /// Changes a client wants to make to the top level fields of a section, checked by
 /// [`apply_client_values`]
 #[derive(Debug, Default, PartialEq)]
@@ -339,7 +351,9 @@ pub struct ClientWrite {
 /// Checks the values a client sent for the top level fields of a section of `view` (`None`
 /// removes a value) and merges them with the `stored` values of the section. Block editor
 /// documents are assigned by the server, so they can't be set; field groups keep their documents
-/// and the values the client can't see (see [`merge_stored`]). Errors are keyed by field name.
+/// and the values the client can't see (see [`merge_stored`]). A stored value that doesn't fit
+/// its field (e.g. after the field's type changed) is moved aside to `<name>_previous[_n]` before
+/// it is overwritten or removed, see the compatibility rule. Errors are keyed by field name.
 pub fn apply_client_values(
     view: &View,
     stored: &FieldValues,
@@ -347,11 +361,21 @@ pub fn apply_client_values(
 ) -> Result<ClientWrite, BTreeMap<String, String>> {
     let mut write = ClientWrite::default();
     let mut errors = BTreeMap::new();
+    // incompatible stored values, moved aside if their field is written
+    let mut aside = FieldValues::default();
     for (name, value) in patch {
         let Some(field) = find_field(&view.fields, &name) else {
             errors.insert(name.clone(), ValueError::UnknownField(name).to_string());
             continue;
         };
+        if let Some(stored_value) = stored.0.get(&name)
+            && !fits(&field.field_type, stored_value)
+        {
+            let key = previous_key(&name, |key| {
+                stored.0.contains_key(key) || aside.0.contains_key(key)
+            });
+            aside.0.insert(key, stored_value.clone());
+        }
         let FieldType::FieldGroup {
             fields: group_fields,
             ..
@@ -394,6 +418,7 @@ pub fn apply_client_values(
         }
     }
     if errors.is_empty() {
+        write.set.0.extend(aside.0);
         Ok(write)
     } else {
         Err(errors)
@@ -540,13 +565,7 @@ fn add_missing_doc(field: &Field, values: &mut FieldValues) -> Vec<String> {
         .get(&field.name)
         .is_none_or(|value| fits(&field.field_type, value));
     if !fits_type && let Some(previous) = values.0.remove(&field.name) {
-        let key = (1..)
-            .map(|n| match n {
-                1 => format!("{}_previous", field.name),
-                n => format!("{}_previous_{n}", field.name),
-            })
-            .find(|key| !values.0.contains_key(key))
-            .expect("there is a free key");
+        let key = previous_key(&field.name, |key| values.0.contains_key(key));
         values.0.insert(key.clone(), previous);
         changed.push(key);
     }
