@@ -46,8 +46,7 @@ pub async fn patch_project(
 
     // Sections the new layout requires are created, the ones it doesn't know are kept as orphans
     if template_changed {
-        let layout = project_sections::layout_for(pool, id).await?;
-        project_sections::reconcile(pool, id, &layout).await?;
+        project_sections::reconcile_project(pool, id).await?;
     }
 
     Ok(().into())

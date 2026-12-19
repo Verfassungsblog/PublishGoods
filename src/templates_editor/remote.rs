@@ -17,11 +17,14 @@
 //! the histories diverged and the user asks for it, replaces the template with the remote's state
 //! in a merge commit that keeps the local history (so the next push is a fast-forward).
 
-use crate::db::repositories::template_remotes::{self, GitLogEntry, Operation, TemplateRemote};
+use crate::db::repositories::template_remotes::{
+    self, GitLogEntry, Operation, PatchTemplateRemote, TemplateRemote,
+};
 use crate::db::repositories::{DbError, templates};
 use crate::settings::Settings;
+use crate::templates_editor::git::TemplateFile;
 use crate::templates_editor::git::{self, CommitConfig, GitError};
-use crate::templates_editor::template::{TemplateData, TemplateLayout};
+use crate::templates_editor::template::describe_errors;
 use crate::utils::api_helpers::{ApiError, ApiErrorType};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD_NO_PAD;
@@ -37,14 +40,12 @@ use git2::{
 use log::{error, info, warn};
 use sqlx::PgPool;
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 use url::{Host, Url};
 use uuid::Uuid;
-use vb_exchange::export_formats::ExportFormat;
 
 /// Where the last fetched or pushed state of the remote branch is kept in a template's repository.
 const TRACKING_REF: &str = "refs/remotes/origin/tracked";
@@ -758,26 +759,12 @@ fn push_ref(
     Ok((outcome, presented.get()))
 }
 
-/// The part of `template.json` (see [`git::METADATA_FILE`]) a pull applies to the database.
-/// Unknown fields (like the `id` older snapshots have) are ignored.
-#[derive(serde::Deserialize)]
-struct TemplateMetadata {
-    name: String,
-    #[serde(default)]
-    description: String,
-    #[serde(default)]
-    export_formats: HashMap<String, ExportFormat>,
-    /// `None` in snapshots from before v2: the template keeps its layout
-    #[serde(default)]
-    layout: Option<TemplateLayout>,
-}
-
-/// Reads and validates the [`TemplateMetadata`] in `tree`, `None` if it has none.
+/// Reads and validates the [`TemplateFile`] in `tree`, `None` if it has none.
 fn read_metadata(
     repo: &Repository,
     tree: &Tree,
     max_bytes: usize,
-) -> Result<Option<TemplateMetadata>, RemoteError> {
+) -> Result<Option<TemplateFile>, RemoteError> {
     let Some(entry) = tree.get_name(git::METADATA_FILE) else {
         return Ok(None);
     };
@@ -796,7 +783,7 @@ fn read_metadata(
         return Err(invalid("it is too large".to_string()));
     }
     let blob = repo.find_blob(entry.id())?;
-    let mut metadata: TemplateMetadata =
+    let mut metadata: TemplateFile =
         serde_json::from_slice(blob.content()).map_err(|e| invalid(e.to_string()))?;
     if metadata.name.trim().is_empty() {
         return Err(invalid("the template has no name".to_string()));
@@ -809,18 +796,13 @@ fn read_metadata(
             step.id.get_or_insert_with(Uuid::new_v4);
         }
     }
-    if let Some(layout) = metadata.layout.take() {
-        let template = TemplateData {
-            name: metadata.name.clone(),
-            description: String::new(),
-            export_formats: HashMap::new(),
-            layout,
-        };
-        if let Err(errors) = template.validate() {
-            let errors: Vec<String> = errors.iter().map(ToString::to_string).collect();
-            return Err(invalid(format!("invalid layout: {}", errors.join(", "))));
-        }
-        metadata.layout = Some(template.layout);
+    if let Some(layout) = &metadata.layout
+        && let Err(errors) = layout.validate()
+    {
+        return Err(invalid(format!(
+            "invalid layout: {}",
+            describe_errors(&errors)
+        )));
     }
     Ok(Some(metadata))
 }
@@ -1037,7 +1019,7 @@ enum PreparedPull {
         outcome: PullOutcome,
         local: Oid,
         target: Oid,
-        metadata: Option<TemplateMetadata>,
+        metadata: Option<TemplateFile>,
         staging: PathBuf,
     },
 }
@@ -1292,7 +1274,11 @@ async fn remember_host_key(
     seen: Option<[u8; 32]>,
 ) -> Result<(), RemoteError> {
     if let (None, Some(key)) = (&remote.host_key_sha256, seen) {
-        template_remotes::set_host_key(pool, remote.template_id, Some(&key)).await?;
+        let patch = PatchTemplateRemote {
+            host_key_sha256: Some(Some(key.to_vec())),
+            ..Default::default()
+        };
+        template_remotes::update(pool, remote.template_id, patch).await?;
     }
     Ok(())
 }
@@ -1438,7 +1424,7 @@ async fn pull_inner(
     let lock = git::lock(template_id).await;
     let current = templates::get(pool, template_id).await?;
     let layout = templates::get_layout(pool, template_id).await?;
-    let snapshot = git::snapshot(&current, layout.as_ref())?;
+    let snapshot = git::snapshot(&current, &layout)?;
     let current_slugs: Vec<String> = current.export_formats.into_keys().collect();
     let workdir = settings.template_dir(template_id);
     let staging = temporary_dir(&workdir, STAGING_PREFIX);
@@ -1472,7 +1458,6 @@ async fn pull_inner(
     // place, and they are put back if that fails: either the whole pull is applied, or none.
     // The transaction sets a version of its own, so a journal can tell whether it was committed,
     // see `PullJournal`.
-    let version = Uuid::new_v4();
     let mut tx = pool.begin().await.map_err(DbError::from)?;
     let mut updated = match &metadata {
         Some(metadata) => {
@@ -1494,13 +1479,17 @@ async fn pull_inner(
     {
         updated = templates::set_layout(&mut *tx, template_id, layout).await;
     }
-    if updated.is_ok() {
-        updated = templates::set_version(&mut *tx, template_id, version).await;
-    }
-    if let Err(e) = updated {
-        let _ = tokio::fs::remove_dir_all(&staging).await;
-        return Err(e.into());
-    }
+    let version = match updated {
+        Ok(()) => templates::set_version(&mut *tx, template_id).await,
+        Err(e) => Err(e),
+    };
+    let version = match version {
+        Ok(version) => version,
+        Err(e) => {
+            let _ = tokio::fs::remove_dir_all(&staging).await;
+            return Err(e.into());
+        }
+    };
     let journal = PullJournal {
         template_id,
         replaced: temporary_dir(&workdir, REPLACED_PREFIX)
@@ -1779,27 +1768,28 @@ pub async fn set_remote(
         .as_ref()
         .is_some_and(|existing| existing.url != url || existing.branch != branch);
     let remote = if existing.is_some() {
-        template_remotes::update(
-            pool,
-            template_id,
-            url,
-            branch,
-            new.auto_push,
-            forget_host_key,
-        )
-        .await?
+        let patch = PatchTemplateRemote {
+            url: Some(url.to_string()),
+            branch: Some(branch.to_string()),
+            auto_push: Some(new.auto_push),
+            host_key_sha256: forget_host_key.then_some(None),
+            ..Default::default()
+        };
+        template_remotes::update(pool, template_id, patch).await?
     } else {
         let (public_key, private_key) = generate_key(template_id)?;
-        template_remotes::create(
-            pool,
+        let remote = TemplateRemote {
             template_id,
-            url,
-            branch,
-            new.auto_push,
-            &public_key,
-            &private_key,
-        )
-        .await?
+            url: url.to_string(),
+            branch: branch.to_string(),
+            auto_push: new.auto_push,
+            public_key,
+            private_key,
+            host_key_sha256: None,
+            last_push_at: None,
+            last_pull_at: None,
+        };
+        template_remotes::create(pool, &remote).await?
     };
     if target_changed {
         forget_tracking(settings, template_id).await;
@@ -1840,19 +1830,25 @@ pub async fn delete_remote(
 /// key can only be added to one repository on GitHub) or the old one leaked.
 pub async fn regenerate_key(pool: &PgPool, template_id: Uuid) -> Result<RemoteView, RemoteError> {
     let _guard = lock_remote(template_id).await;
-    let (public_key, private_key) = generate_key(template_id)?;
-    Ok(
-        template_remotes::set_key(pool, template_id, &public_key, &private_key)
-            .await?
-            .into(),
-    )
+    let patch = PatchTemplateRemote {
+        key: Some(generate_key(template_id)?),
+        ..Default::default()
+    };
+    Ok(template_remotes::update(pool, template_id, patch)
+        .await?
+        .into())
 }
 
 /// Forgets the remembered host key of a template's remote: the next connection trusts whatever
 /// key the host presents.
 pub async fn forget_host_key(pool: &PgPool, template_id: Uuid) -> Result<(), RemoteError> {
     let _guard = lock_remote(template_id).await;
-    Ok(template_remotes::set_host_key(pool, template_id, None).await?)
+    let patch = PatchTemplateRemote {
+        host_key_sha256: Some(None),
+        ..Default::default()
+    };
+    template_remotes::update(pool, template_id, patch).await?;
+    Ok(())
 }
 
 /// Startup: checks that libgit2 can talk SSH, sets its network timeouts, and cleans up after
@@ -2030,6 +2026,7 @@ fn clean_up_interrupted_pulls(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
 
     /// The limits of a test pull, with `max_bytes` for the files.
     fn limits(max_bytes: usize) -> PullLimits {

@@ -61,7 +61,8 @@ pub async fn get_project_list_tree(pool: &PgPool, user_id: Uuid) -> Result<Proje
 
     let projects: Vec<ProjectRow> = sqlx::query!(
         "SELECT id, title, last_interaction, folder FROM projects
-             WHERE owner_team_id IN (SELECT team_id FROM users_teams WHERE user_id = $1)",
+             WHERE owner_team_id IN (SELECT team_id FROM users_teams WHERE user_id = $1)
+               AND v2_migrated",
         user_id
     )
     .fetch_all(pool)
@@ -96,7 +97,7 @@ pub async fn get_projects_by_team(
                   p.last_interaction AS "last_interaction?"
            FROM teams t
            JOIN users_teams ut ON ut.team_id = t.id
-           LEFT JOIN projects p ON p.owner_team_id = t.id
+           LEFT JOIN projects p ON p.owner_team_id = t.id AND p.v2_migrated
            WHERE ut.user_id = $1
            ORDER BY t.name, t.id, p.last_interaction DESC, p.id"#,
         user_id

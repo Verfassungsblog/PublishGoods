@@ -63,6 +63,15 @@ CREATE INDEX project_section_persons_person_id_idx ON project_section_persons (p
 ALTER TABLE projects
     DROP COLUMN views;
 
+-- Whether the old data of the project was converted into sections (`db::template_v2_migration`).
+-- Projects created since v2 start converted. Unconverted projects are hidden; a failed conversion
+-- is retried at every start, `v2_migration_error` says why it failed.
+ALTER TABLE projects
+    ADD COLUMN v2_migrated        boolean NOT NULL DEFAULT false,
+    ADD COLUMN v2_migration_error text;
+ALTER TABLE projects
+    ALTER COLUMN v2_migrated SET DEFAULT true;
+
 -- Read only since v2, kept for one release as fallback and dropped afterwards
 COMMENT ON TABLE sections IS 'legacy: read only since the v2 cutover, see project_sections';
 COMMENT ON TABLE persons_sections IS 'legacy: read only since the v2 cutover, see project_section_persons';

@@ -159,6 +159,7 @@ export type ApiError =
     | { Unauthorized?: never }
     | { InternalServerError?: never }
     | { Conflict?: string }
+    | { InvalidValues?: any }
     | { Other?: string };
 
 export function apiErrorToString(error: ApiError): string {
@@ -177,6 +178,9 @@ export async function unwrap<T>(response: Response, action: string): Promise<T> 
         // no JSON body
     }
     if (response_data && response_data.error) {
+        if ("InvalidValues" in response_data.error) {
+            throw new InvalidValuesError(response_data.error.InvalidValues);
+        }
         throw new Error(`Failed to ${action}: ${apiErrorToString(response_data.error)}`);
     }
     if (!response.ok || !response_data) {
@@ -1028,6 +1032,18 @@ export function TemplateGitAPI() {
 
 export function TemplateAPI() {
 
+    async function get_layout(template_id: string): Promise<TemplateLayout> {
+        return unwrap<TemplateLayout>(await fetch(`/api/templates/${template_id}/layout`), "load the layout");
+    }
+
+    /** Replaces the layout with `body` (JSON text). A layout violating constraints is rejected
+     * with an {@link InvalidValuesError} listing them, a body that isn't a layout with an Error. */
+    async function put_layout(template_id: string, body: string): Promise<void> {
+        await unwrap(await fetch(`/api/templates/${template_id}/layout`, {
+            method: 'PUT', headers: {'Content-Type': 'application/json'}, body
+        }), "save the layout");
+    }
+
     async function read_template(template_id: string) {
         const response = await fetch(`/api/templates/${template_id}`, {
             method: 'GET',
@@ -1428,7 +1444,9 @@ export function TemplateAPI() {
         update_export_step,
         move_export_step_after,
         list_export_steps,
-        change_export_format_metadata
+        change_export_format_metadata,
+        get_layout,
+        put_layout,
     }
 }
 
@@ -1745,8 +1763,9 @@ export function EditorAPI(){
         return await unwrap<string[]>(response, "load CSL styles") ?? [];
     }
 
-    async function searchGnd(q: string): Promise<any[]>{
-        const url = `/api/gnd?q=${encodeURIComponent(q)}`;
+    /** `types`: comma separated GND entity types to restrict the search to, all if unset */
+    async function searchGnd(q: string, types?: string): Promise<any[]>{
+        const url = `/api/gnd?q=${encodeURIComponent(q)}` + (types ? `&types=${encodeURIComponent(types)}` : "");
         const response = await fetch(url, { method: 'GET', headers: { 'Content-Type': 'application/json' }});
         const data = await unwrap<any>(response, "search GND") ?? [];
         // Normalize to an array of simple items when possible
@@ -1825,7 +1844,7 @@ export function EditorAPI(){
 export type FieldRole =
     | "title" | "subtitle" | "authors" | "web_url" | "doi" | "copyright" | "published"
     | "last_modified" | "language" | "content" | "wp_slug" | "wp_tags"
-    | "citation_language" | "soft_hyphens";
+    | "citation_language" | "csl_style" | "table_of_contents" | "custom_fields";
 
 export interface SelectOption {
     name: string;
@@ -1859,6 +1878,10 @@ export interface LayoutField {
     max_rows?: number;
     allow_non_gnd?: boolean;
     entity_types?: string[];
+    /** field groups: shown as container that can be collapsed, with the label as header */
+    collapsible?: boolean;
+    /** field groups: a collapsible group starts collapsed */
+    collapsed?: boolean;
 }
 
 export interface LayoutView {
@@ -1931,15 +1954,24 @@ export interface SectionValues {
     view: string;
     parent_id: string | null;
     values: FieldValues;
+    /** Top level values that don't fit the view's fields (any more), e.g. of removed fields */
+    orphaned_values: FieldValues;
     persons?: { [id: string]: Person };
 }
+
+/** What to do with an orphaned value, see `resolve_orphaned_value` */
+export type OrphanedValueAction =
+    | { action: "delete" }
+    | { action: "custom_field" }
+    | { action: "move_to", field: string };
 
 /** Validation errors of a patch by section id and field name */
 export type FieldErrors = { [section_id: string]: { [field: string]: string } };
 
-/** Thrown by `patch_sections` if values were rejected (422) */
-export class InvalidValuesError extends Error {
-    constructor(public errors: FieldErrors) {
+/** Thrown by `unwrap` if the server rejected values (422 `InvalidValues`), with the errors as the
+ * endpoint structures them (e.g. {@link FieldErrors} for `patch_sections`) */
+export class InvalidValuesError<E = FieldErrors> extends Error {
+    constructor(public errors: E) {
         super("Invalid values");
         // instanceof of Error subclasses only works with the prototype set (ES5 target)
         Object.setPrototypeOf(this, InvalidValuesError.prototype);
@@ -1970,14 +2002,9 @@ export function ViewsAPI() {
         project_id: string,
         patch: { [section_id: string]: { [field: string]: FieldValue | null } }
     ): Promise<{ [section_id: string]: FieldValues }> {
-        const response = await fetch(`${base(project_id)}/sections`, {
+        return unwrap(await fetch(`${base(project_id)}/sections`, {
             method: 'PATCH', headers: json_headers, body: JSON.stringify(patch)
-        });
-        if (response.status === 422) {
-            const body = await response.json();
-            throw new InvalidValuesError(body.errors);
-        }
-        return unwrap(response, "save the values");
+        }), "save the values");
     }
 
     async function add_child(project_id: string, parent_id: string, view: string, after?: string): Promise<TreeNode> {
@@ -1996,5 +2023,17 @@ export function ViewsAPI() {
         }), "move the section");
     }
 
-    return {get_layout, get_tree, get_section, patch_sections, add_child, delete_section, move_section};
+    async function resolve_orphaned_value(
+        project_id: string, section_id: string, key: string, action: OrphanedValueAction
+    ): Promise<SectionValues> {
+        return unwrap<SectionValues>(await fetch(
+            `${base(project_id)}/sections/${section_id}/orphaned_values/${encodeURIComponent(key)}`,
+            {method: 'POST', headers: json_headers, body: JSON.stringify(action)}
+        ), "resolve the value");
+    }
+
+    return {
+        get_layout, get_tree, get_section, patch_sections, add_child, delete_section, move_section,
+        resolve_orphaned_value,
+    };
 }

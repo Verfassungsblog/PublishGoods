@@ -166,6 +166,14 @@ impl Settings {
         self.template_git_root().join(format!("{template_id}.git"))
     }
 
+    /// Directory of the files uploaded to a project, each stored under its id
+    pub fn project_uploads_dir(&self, project_id: Uuid) -> PathBuf {
+        PathBuf::from(&self.data_path)
+            .join("projects")
+            .join(project_id.to_string())
+            .join("uploads")
+    }
+
     pub fn get_instance_url(&self) -> Url {
         self.instance_url.parse().expect("Instance URL is invalid!")
     }

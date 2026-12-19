@@ -3,7 +3,7 @@ use crate::permissions::AuthorizedProject;
 use crate::projects::websocket::WebsocketManager;
 use crate::session::session_guard::Session;
 use crate::settings::Settings;
-use crate::utils::api_helpers::APIResult;
+use crate::utils::api_helpers::{APIResult, ApiErrorType};
 use bincode::{Decode, Encode};
 use rocket::State;
 use rocket::form::Form;
@@ -11,6 +11,7 @@ use rocket::fs::{NamedFile, TempFile};
 use rocket::http::Status;
 use rocket::serde::json::Json;
 use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
 
 pub mod bibliography;
 pub mod get;
@@ -92,76 +93,42 @@ pub struct UploadedImage {
     //TODO: add more fields if neede here, e.g. height alignment etc.
 }
 
+/// The path of the upload `filename` (user input) of a project, `None` unless `filename` is a
+/// plain file name, so it can't leave the project's upload directory
+fn upload_path(settings: &Settings, project_id: uuid::Uuid, filename: &str) -> Option<PathBuf> {
+    let plain = std::path::Path::new(filename).file_name()? == filename;
+    plain.then(|| settings.project_uploads_dir(project_id).join(filename))
+}
+
 /// Upload image via multipart form
 /// Endpoint for EditorJS image upload
 /// POST /api/projects/<project_id>/uploads
-#[post("/api/projects/<project_id>/uploads", data = "<form>")]
+#[post("/api/projects/<_>/uploads", data = "<form>")]
 pub async fn upload_to_project(
-    project_id: String,
     form: Form<ImageUpload<'_>>,
     settings: &State<Settings>,
-    pool: &State<sqlx::PgPool>,
-    _session: Session,
+    auth: AuthorizedProject,
 ) -> Json<ImageUploadResponse> {
-    let project_id = match uuid::Uuid::parse_str(&project_id) {
-        Ok(project_id) => project_id,
-        Err(e) => {
-            eprintln!("Couldn't parse project id: {}", e);
-            return Json(ImageUploadResponse::default());
-        }
-    };
-
-    match crate::db::repositories::projects::exists(pool.inner(), project_id).await {
-        Ok(true) => {}
-        _ => {
-            eprintln!("Couldn't get project with id {}", project_id);
-            return Json(ImageUploadResponse::default());
-        }
-    }
-
-    //TODO: check if user has access to this project once we have user management
-
-    // Create projects upload directory if it doesn't exist
-    match tokio::fs::create_dir(format!(
-        "{}/projects/{}/uploads",
-        settings.data_path, project_id
-    ))
-    .await
-    {
-        Ok(_) => {}
-        Err(e) => {
-            if e.kind() != std::io::ErrorKind::AlreadyExists {
-                eprintln!("Couldn't create folder for project uploads: {}", e);
-                return Json(ImageUploadResponse::default());
-            }
-        }
+    let project_id = auth.id;
+    let dir = settings.project_uploads_dir(project_id);
+    if let Err(e) = tokio::fs::create_dir_all(&dir).await {
+        error!("Couldn't create folder for project uploads: {e}");
+        return Json(ImageUploadResponse::default());
     }
 
     let mut image = form.into_inner().image;
-
-    // Extract file extension from Name:
-    //let extension = image.name().and_then(|name| name.split('.').last()); //TODO find working solution
-
-    // Generate new filename
+    // stored under a new id, the original name isn't kept
     let filename = uuid::Uuid::new_v4().to_string();
-    /*if let Some(extension) = extension{
-        filename = format!("{}.{}", filename, extension);
-    }*/
-
-    let filepath = format!(
-        "{}/projects/{}/uploads/{}",
-        settings.data_path, project_id, filename
-    );
-    match image.move_copy_to(&filepath).await {
+    match image.move_copy_to(dir.join(&filename)).await {
         Ok(_) => Json(ImageUploadResponse {
             success: 1,
             file: Some(UploadedImage {
-                url: format!("/api/projects/{}/uploads/{}", project_id, filename),
+                url: format!("/api/projects/{project_id}/uploads/{filename}"),
                 filename,
             }),
         }),
         Err(e) => {
-            eprintln!("Couldn't save image: {}", e);
+            error!("Couldn't save image: {e}");
             Json(ImageUploadResponse::default())
         }
     }
@@ -169,46 +136,27 @@ pub async fn upload_to_project(
 
 /// Delete a uploaded file
 /// DELETE /api/projects/<project_id>/uploads/<filename>
-#[delete("/api/projects/<project_id>/uploads/<filename>")]
+#[delete("/api/projects/<_>/uploads/<filename>")]
 pub async fn delete_project_upload(
-    project_id: String,
-    filename: String,
+    filename: &str,
     settings: &State<Settings>,
-    _session: Session,
+    auth: AuthorizedProject,
 ) -> APIResult<()> {
-    let project_id = uuid::Uuid::parse_str(&project_id)?;
-
-    tokio::fs::remove_file(format!(
-        "{}/projects/{}/uploads/{}",
-        settings.data_path, project_id, filename
-    ))
-    .await?;
-
+    let path = upload_path(settings, auth.id, filename)
+        .ok_or_else(|| ApiErrorType::UnparsableParameter("filename".to_string()))?;
+    tokio::fs::remove_file(path).await?;
     Ok(().into())
 }
 
-#[get("/api/projects/<project_id>/uploads/<filename>")]
+/// GET /api/projects/<project_id>/uploads/<filename>
+#[get("/api/projects/<_>/uploads/<filename>")]
 pub async fn get_project_upload(
-    project_id: String,
-    filename: String,
+    filename: &str,
     settings: &State<Settings>,
-    _session: Session,
+    auth: AuthorizedProject,
 ) -> Result<NamedFile, Status> {
-    let project_id = match uuid::Uuid::parse_str(&project_id) {
-        Ok(project_id) => project_id,
-        Err(e) => {
-            eprintln!("Couldn't parse project id: {}", e);
-            return Err(Status::NotFound);
-        }
-    };
-
-    let path = format!(
-        "{}/projects/{}/uploads/{}",
-        settings.data_path, project_id, filename
-    );
-
-    let file = NamedFile::open(path).await.map_err(|_| Status::NotFound)?;
-    Ok(file)
+    let path = upload_path(settings, auth.id, filename).ok_or(Status::NotFound)?;
+    NamedFile::open(path).await.map_err(|_| Status::NotFound)
 }
 
 /// Get the id of the template currently set in project
@@ -241,8 +189,7 @@ pub async fn set_project_template(
     let pool = pool.inner();
     crate::db::repositories::projects::update_template(pool, project_id, Some(template_id)).await?;
     // Sections the new layout requires are created, the ones it doesn't know are kept as orphans
-    let layout = project_sections::layout_for(pool, project_id).await?;
-    project_sections::reconcile(pool, project_id, &layout).await?;
+    project_sections::reconcile_project(pool, project_id).await?;
     Ok(().into())
 }
 

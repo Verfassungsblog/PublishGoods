@@ -97,6 +97,15 @@ export class AutoPatch {
     }
 
     /**
+     * Queues a field again whose patch request wasn't applied, unless a newer value for it is
+     * queued already.
+     */
+    requeue_field(scope: string, field_name: string, value: any) {
+        if (this.patch_data[scope] && field_name in this.patch_data[scope]) return;
+        this.set_field(scope, field_name, value);
+    }
+
+    /**
      * Ensures there is at least a 1-second interval since the last request
      * before invoking send(). If called within the cooldown, schedules the
      * request instead of sending immediately.

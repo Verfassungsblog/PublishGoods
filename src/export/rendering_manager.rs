@@ -1,5 +1,7 @@
 use crate::db::repositories::{bibliography, project_sections, projects, templates};
-use crate::export::prepare_v2::{DocSource, ExportProject, PrepareContext, prepare_project_v2};
+use crate::export::preprocessing::project::{
+    DocSource, ExportProject, PrepareContext, prepare_project,
+};
 use crate::export::zip::create_zip_from_bytes;
 use crate::settings::{ExportServer, Settings};
 use crate::utils::csl::CslData;
@@ -223,11 +225,8 @@ impl RenderingManager {
             .await
             .map_err(|_| RenderingError::ProjectNotFound)?
             .ok_or(RenderingError::TemplateNotFound)?;
-        let layout = project_sections::layout_for(pool, request.project_id)
-            .await
-            .map_err(|_| RenderingError::ProjectNotFound)?;
         // sections the layout requires but the project lacks yet are created first
-        let views = project_sections::reconcile(pool, request.project_id, &layout)
+        let (layout, views) = project_sections::reconcile_project(pool, request.project_id)
             .await
             .map_err(|_| RenderingError::ProjectNotFound)?;
         let bibliography = bibliography::get_all_for_project(pool, request.project_id)
@@ -246,17 +245,16 @@ impl RenderingManager {
             bibliography,
         };
 
-        let uploads_dir = PathBuf::from(format!(
-            "{}/projects/{}/uploads",
-            rendering_manager.settings.data_path, request.project_id
-        ));
-        let data_path = rendering_manager.settings.data_path.clone();
+        let uploads_dir = rendering_manager
+            .settings
+            .project_uploads_dir(request.project_id);
+        let docs = DocSource::Files(Box::new(rendering_manager.settings.clone()));
         Self::prepare_and_send(
             rendering_manager,
             RenderingJob {
                 request_id: request.request_id,
                 project,
-                docs: DocSource::Files { data_path },
+                docs,
                 uploads_dir,
                 sections: request.sections,
                 export_formats: request.export_formats,
@@ -298,7 +296,7 @@ impl RenderingManager {
         // Prepare project and pack uploaded files
         let preprocessing_timeout = rendering_manager.settings.rendering_preprocessing_timeout;
         let preprocessing = async {
-            let prepared_project = prepare_project_v2(
+            let prepared_project = prepare_project(
                 project,
                 &PrepareContext {
                     pool: &rendering_manager.pool,
@@ -504,7 +502,10 @@ impl RenderingManager {
         result_dir: Option<PathBuf>,
     ) -> Result<(), RenderingError> {
         let request_id = request.request_id;
-        if let Err(_) = send_message(&mut tls_stream, Message::RenderingRequestV2(request)).await {
+        if send_message(&mut tls_stream, Message::RenderingRequestV2(request))
+            .await
+            .is_err()
+        {
             return Err(RenderingError::CommunicationError);
         }
         debug!("Request sent to server.");
@@ -574,8 +575,9 @@ impl RenderingManager {
                             export_formats,
                         };
 
-                        if let Err(_) =
-                            send_message(&mut tls_stream, Message::TemplateDataResult(data)).await
+                        if send_message(&mut tls_stream, Message::TemplateDataResult(data))
+                            .await
+                            .is_err()
                         {
                             return Err(RenderingError::CommunicationError);
                         }

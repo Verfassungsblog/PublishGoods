@@ -9,10 +9,10 @@
 
 use crate::storage::project_storage::current::PersonUuidOrString;
 use crate::templates_editor::template::{
-    ChoiceValue, Field, FieldRole, FieldType, FieldValue, FieldValues, ProjectViews, Section,
-    SelectOption, TemplateLayout, View,
+    ChoiceValue, Field, FieldRole, FieldType, FieldValue, FieldValueKind, FieldValues,
+    ProjectViews, Section, SelectOption, TemplateLayout, View,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use uuid::Uuid;
 
@@ -23,7 +23,7 @@ pub enum ValueError {
     NoValue,
     /// The variant of the value doesn't fit the field type
     WrongType {
-        expected: &'static str,
+        expected: FieldValueKind,
     },
     /// The value is assigned by the server (yrs document ids) and can't be set
     ServerAssigned,
@@ -74,71 +74,9 @@ impl fmt::Display for ValueError {
 
 impl std::error::Error for ValueError {}
 
-/// The serde tag of the [`FieldValue`] variant a field of type `field_type` holds, `None` for
-/// fields without a value
-pub fn expected_variant(field_type: &FieldType) -> Option<&'static str> {
-    Some(match field_type {
-        FieldType::Label => return None,
-        FieldType::Text { .. }
-        | FieldType::Email
-        | FieldType::Telephone
-        | FieldType::Url
-        | FieldType::Color => "text",
-        FieldType::Number { floating, .. } => {
-            if *floating {
-                "float"
-            } else {
-                "int"
-            }
-        }
-        FieldType::Date => "date",
-        FieldType::DateTime => "date_time",
-        FieldType::Time => "time",
-        FieldType::Checkbox => "bool",
-        FieldType::Radio { .. }
-        | FieldType::Select {
-            multiple: false, ..
-        } => "choice",
-        FieldType::Select { multiple: true, .. } => "choices",
-        FieldType::BlockEditor => "yrs",
-        FieldType::Upload { .. } => "files",
-        FieldType::FieldGroup { .. } => "group",
-        FieldType::List { .. } => "list",
-        FieldType::Persons { .. } => "persons",
-        FieldType::LanguageSelect { .. } => "languages",
-        FieldType::CslStyle => "csl_style",
-        FieldType::Ddc => "ddc",
-        FieldType::GndTag { .. } => "gnd_tags",
-    })
-}
-
-/// The serde tag of `value`'s variant
-pub fn variant(value: &FieldValue) -> &'static str {
-    match value {
-        FieldValue::Text(_) => "text",
-        FieldValue::Int(_) => "int",
-        FieldValue::Float(_) => "float",
-        FieldValue::Date(_) => "date",
-        FieldValue::DateTime(_) => "date_time",
-        FieldValue::Time(_) => "time",
-        FieldValue::Bool(_) => "bool",
-        FieldValue::Choice(_) => "choice",
-        FieldValue::Choices(_) => "choices",
-        FieldValue::Yrs(_) => "yrs",
-        FieldValue::Files(_) => "files",
-        FieldValue::Group(_) => "group",
-        FieldValue::List(_) => "list",
-        FieldValue::Persons(_) => "persons",
-        FieldValue::Languages(_) => "languages",
-        FieldValue::CslStyle(_) => "csl_style",
-        FieldValue::Ddc(_) => "ddc",
-        FieldValue::GndTags(_) => "gnd_tags",
-    }
-}
-
 /// Whether the variant of `value` fits `field_type` (without looking at options, ranges etc.)
 pub fn fits(field_type: &FieldType, value: &FieldValue) -> bool {
-    expected_variant(field_type) == Some(variant(value))
+    FieldValueKind::of_type(field_type) == Some(FieldValueKind::from(value))
 }
 
 pub fn find_field<'a>(fields: &'a [Field], name: &str) -> Option<&'a Field> {
@@ -148,13 +86,13 @@ pub fn find_field<'a>(fields: &'a [Field], name: &str) -> Option<&'a Field> {
 /// Checks a value sent by a client against its field. `required` is not enforced, so sections can
 /// be filled step by step (see [`missing_required`]).
 pub fn validate_value(field: &Field, value: &FieldValue) -> Result<(), ValueError> {
-    let Some(expected) = expected_variant(&field.field_type) else {
+    let Some(expected) = FieldValueKind::of_type(&field.field_type) else {
         return Err(ValueError::NoValue);
     };
-    if expected == "yrs" {
+    if expected == FieldValueKind::Yrs {
         return Err(ValueError::ServerAssigned);
     }
-    if variant(value) != expected {
+    if FieldValueKind::from(value) != expected {
         return Err(ValueError::WrongType { expected });
     }
     let at_most_one = |multiple: bool, len: usize| {
@@ -212,7 +150,7 @@ pub fn validate_value(field: &Field, value: &FieldValue) -> Result<(), ValueErro
         (FieldType::Upload { multiple, .. }, FieldValue::Files(files)) => {
             at_most_one(*multiple, files.len())?
         }
-        (FieldType::FieldGroup { fields }, FieldValue::Group(values)) => {
+        (FieldType::FieldGroup { fields, .. }, FieldValue::Group(values)) => {
             validate_values(fields, values, "")?
         }
         (
@@ -273,7 +211,11 @@ fn validate_choice(
 }
 
 /// Validates the values of a group or list row, errors are prefixed with `prefix` + field name
-fn validate_values(fields: &[Field], values: &FieldValues, prefix: &str) -> Result<(), ValueError> {
+pub fn validate_values(
+    fields: &[Field],
+    values: &FieldValues,
+    prefix: &str,
+) -> Result<(), ValueError> {
     for (name, value) in &values.0 {
         let path = format!("{prefix}{name}");
         let Some(field) = find_field(fields, name) else {
@@ -303,7 +245,7 @@ pub fn compatible_values(fields: &[Field], values: &FieldValues) -> FieldValues 
                     return None;
                 }
                 let value = match (&field.field_type, value) {
-                    (FieldType::FieldGroup { fields }, FieldValue::Group(values)) => {
+                    (FieldType::FieldGroup { fields, .. }, FieldValue::Group(values)) => {
                         FieldValue::Group(compatible_values(fields, values))
                     }
                     (FieldType::List { fields, .. }, FieldValue::List(rows)) => FieldValue::List(
@@ -323,84 +265,163 @@ pub fn compatible_values(fields: &[Field], values: &FieldValues) -> FieldValues 
 pub fn holds_docs(field_type: &FieldType) -> bool {
     match field_type {
         FieldType::BlockEditor => true,
-        FieldType::FieldGroup { fields } => fields.iter().any(|f| holds_docs(&f.field_type)),
+        FieldType::FieldGroup { fields, .. } => fields.iter().any(|f| holds_docs(&f.field_type)),
         _ => false,
     }
 }
 
-/// Yrs document ids are assigned by the server: removes the `BlockEditor` values in `values`
-/// (recursively in field groups) and puts back the ones from `stored`. Used for field groups sent
-/// by clients, which can't change or drop the documents inside them; with `stored` = `None` it only
-/// strips them, before validating.
-pub fn restore_docs(fields: &[Field], values: &mut FieldValues, stored: Option<&FieldValues>) {
+/// Removes the `BlockEditor` values in `values` (recursively in field groups): yrs document ids
+/// are assigned by the server, so clients can't set them.
+fn strip_docs(fields: &[Field], values: &mut FieldValues) {
     for field in fields {
-        let stored_value = stored.and_then(|stored| stored.0.get(&field.name));
-        match &field.field_type {
-            FieldType::BlockEditor => {
+        match (&field.field_type, values.0.get_mut(&field.name)) {
+            (FieldType::BlockEditor, Some(_)) => {
                 values.0.remove(&field.name);
-                if let Some(value @ FieldValue::Yrs(_)) = stored_value {
-                    values.0.insert(field.name.clone(), value.clone());
-                }
             }
-            FieldType::FieldGroup { fields } => {
-                let stored_group = match stored_value {
-                    Some(FieldValue::Group(group)) => Some(group),
-                    _ => None,
-                };
-                match values.0.get_mut(&field.name) {
-                    Some(FieldValue::Group(group)) => restore_docs(fields, group, stored_group),
-                    // not a group, rejected by the validation
-                    Some(_) => {}
-                    None => {
-                        let mut group = FieldValues::default();
-                        restore_docs(fields, &mut group, stored_group);
-                        if !group.0.is_empty() {
-                            values
-                                .0
-                                .insert(field.name.clone(), FieldValue::Group(group));
-                        }
-                    }
-                }
+            (FieldType::FieldGroup { fields, .. }, Some(FieldValue::Group(group))) => {
+                strip_docs(fields, group)
             }
             _ => {}
         }
     }
 }
 
-/// A `required` field without a (compatible) value
-#[derive(Debug, Clone, PartialEq)]
-pub struct MissingField {
-    pub section_id: Uuid,
-    pub view: String,
-    /// Field name, prefixed with the names of the surrounding groups (`group.field`)
-    pub field: String,
+/// Merges the stored values of a field group into the `values` a client sent for it: the
+/// documents of block editors are put back (clients can't change or drop them), and values the
+/// client can't see (their field doesn't exist or they don't fit it, see the compatibility rule)
+/// are kept unless the client sent a value for the same field.
+fn merge_stored(fields: &[Field], values: &mut FieldValues, stored: &FieldValues) {
+    for (name, stored_value) in &stored.0 {
+        let Some(field) = find_field(fields, name) else {
+            values
+                .0
+                .entry(name.clone())
+                .or_insert_with(|| stored_value.clone());
+            continue;
+        };
+        match (&field.field_type, stored_value) {
+            (FieldType::BlockEditor, FieldValue::Yrs(_)) => {
+                values.0.insert(name.clone(), stored_value.clone());
+            }
+            (FieldType::FieldGroup { fields, .. }, FieldValue::Group(stored_group)) => {
+                match values.0.get_mut(name) {
+                    Some(FieldValue::Group(group)) => merge_stored(fields, group, stored_group),
+                    Some(_) => {}
+                    None => {
+                        let mut group = FieldValues::default();
+                        merge_stored(fields, &mut group, stored_group);
+                        // the compatible values of the removed group are dropped
+                        if !group.0.is_empty() {
+                            values.0.insert(name.clone(), FieldValue::Group(group));
+                        }
+                    }
+                }
+            }
+            _ if !fits(&field.field_type, stored_value) => {
+                values
+                    .0
+                    .entry(name.clone())
+                    .or_insert_with(|| stored_value.clone());
+            }
+            _ => {}
+        }
+    }
 }
 
-/// The `required` fields without a value in `section` and all sections below it. Only used for
-/// export warnings, saving never requires values.
-pub fn missing_required(layout: &TemplateLayout, section: &Section) -> Vec<MissingField> {
-    let mut missing = Vec::new();
-    collect_missing(layout, section, &mut missing);
-    missing
+/// Changes a client wants to make to the top level fields of a section, checked by
+/// [`apply_client_values`]
+#[derive(Debug, Default, PartialEq)]
+pub struct ClientWrite {
+    pub set: FieldValues,
+    pub remove: Vec<String>,
 }
 
-fn collect_missing(layout: &TemplateLayout, section: &Section, missing: &mut Vec<MissingField>) {
-    if let Some(view) = layout.view(&section.view) {
-        let values = compatible_values(&view.fields, &section.values);
-        missing_in_fields(&view.fields, &values, "", &mut |field| {
-            missing.push(MissingField {
-                section_id: section.id,
-                view: section.view.clone(),
-                field,
+/// Checks the values a client sent for the top level fields of a section of `view` (`None`
+/// removes a value) and merges them with the `stored` values of the section. Block editor
+/// documents are assigned by the server, so they can't be set; field groups keep their documents
+/// and the values the client can't see (see [`merge_stored`]). Errors are keyed by field name.
+pub fn apply_client_values(
+    view: &View,
+    stored: &FieldValues,
+    patch: impl IntoIterator<Item = (String, Option<FieldValue>)>,
+) -> Result<ClientWrite, BTreeMap<String, String>> {
+    let mut write = ClientWrite::default();
+    let mut errors = BTreeMap::new();
+    for (name, value) in patch {
+        let Some(field) = find_field(&view.fields, &name) else {
+            errors.insert(name.clone(), ValueError::UnknownField(name).to_string());
+            continue;
+        };
+        let FieldType::FieldGroup {
+            fields: group_fields,
+            ..
+        } = &field.field_type
+        else {
+            match value {
+                Some(value) => match validate_value(field, &value) {
+                    Ok(()) => {
+                        write.set.0.insert(name, value);
+                    }
+                    Err(e) => {
+                        errors.insert(name, e.to_string());
+                    }
+                },
+                None if matches!(field.field_type, FieldType::BlockEditor) => {
+                    errors.insert(name, ValueError::ServerAssigned.to_string());
+                }
+                None => write.remove.push(name),
+            }
+            continue;
+        };
+        let mut value = value.unwrap_or_else(|| FieldValue::Group(FieldValues::default()));
+        if let FieldValue::Group(group) = &mut value {
+            strip_docs(group_fields, group);
+        }
+        if let Err(e) = validate_value(field, &value) {
+            errors.insert(name, e.to_string());
+            continue;
+        }
+        if let FieldValue::Group(group) = &mut value
+            && let Some(FieldValue::Group(stored_group)) = stored.0.get(&name)
+        {
+            merge_stored(group_fields, group, stored_group);
+        }
+        match value {
+            FieldValue::Group(group) if group.0.is_empty() => write.remove.push(name),
+            value => {
+                write.set.0.insert(name, value);
+            }
+        }
+    }
+    if errors.is_empty() {
+        Ok(write)
+    } else {
+        Err(errors)
+    }
+}
+
+/// The values of `values` the editor can't show: their field doesn't exist in `fields` (any more)
+/// or they don't fit it, see the compatibility rule in the module docs. Only the top level.
+pub fn incompatible_values(fields: &[Field], values: &FieldValues) -> FieldValues {
+    FieldValues(
+        values
+            .0
+            .iter()
+            .filter(|(name, value)| {
+                find_field(fields, name).is_none_or(|field| !fits(&field.field_type, value))
             })
-        });
-    }
-    for sub_section in section.sub_sections.values() {
-        collect_missing(layout, sub_section, missing);
-    }
-    for child in &section.children {
-        collect_missing(layout, child, missing);
-    }
+            .map(|(name, value)| (name.clone(), value.clone()))
+            .collect(),
+    )
+}
+
+/// The `required` fields of `view` without a value in `values` (the compatible values of a
+/// section, see [`compatible_values`]), with the names of their surrounding groups (`group.field`).
+/// Only used for export warnings, saving never requires values.
+pub fn missing_required(view: &View, values: &FieldValues) -> Vec<String> {
+    let mut missing = Vec::new();
+    missing_in_fields(&view.fields, values, "", &mut |field| missing.push(field));
+    missing
 }
 
 fn missing_in_fields(
@@ -414,7 +435,7 @@ fn missing_in_fields(
         if field.required && value.is_none_or(is_empty) {
             report(format!("{prefix}{}", field.name));
         }
-        if let (FieldType::FieldGroup { fields }, Some(FieldValue::Group(values))) =
+        if let (FieldType::FieldGroup { fields, .. }, Some(FieldValue::Group(values))) =
             (&field.field_type, value)
         {
             missing_in_fields(fields, values, &format!("{prefix}{}.", field.name), report);
@@ -442,6 +463,12 @@ impl TemplateLayout {
     pub fn view(&self, name: &str) -> Option<&View> {
         self.views.iter().find(|view| view.name == name)
     }
+
+    /// Whether sections of `view` may be children of sections of `parent_view`
+    pub fn accepts_child(&self, parent_view: &str, view: &str) -> bool {
+        self.view(parent_view)
+            .is_some_and(|parent| parent.addable_views.iter().any(|v| v == view))
+    }
 }
 
 /// Creates a new section of `view`, including the sections of its (transitive) `sub_views`, and
@@ -464,7 +491,9 @@ fn instantiate_on_path<'a>(
         return None;
     }
     let mut values = FieldValues::default();
-    add_missing_docs(&view.fields, &mut values);
+    for field in &view.fields {
+        add_missing_doc(field, &mut values);
+    }
     let sub_sections = view
         .sub_views
         .iter()
@@ -480,35 +509,65 @@ fn instantiate_on_path<'a>(
     })
 }
 
-/// Gives every `BlockEditor` field in `fields` (also inside field groups) without a value a new
-/// yrs document id. Returns whether a value was added. Values of other variants are kept (see the
-/// compatibility rule), so such a field stays without document.
-fn add_missing_docs(fields: &[Field], values: &mut FieldValues) -> bool {
-    let mut changed = false;
-    for field in fields {
-        match &field.field_type {
-            FieldType::BlockEditor if !values.0.contains_key(&field.name) => {
-                values
-                    .0
-                    .insert(field.name.clone(), FieldValue::Yrs(Uuid::new_v4()));
-                changed = true;
-            }
-            FieldType::FieldGroup { fields } => {
-                let group = values
-                    .0
-                    .entry(field.name.clone())
-                    .or_insert_with(|| FieldValue::Group(FieldValues::default()));
-                if let FieldValue::Group(group_values) = group {
-                    changed |= add_missing_docs(fields, group_values);
-                }
-                // don't store empty groups for groups without block editors
-                if matches!(values.0.get(&field.name), Some(FieldValue::Group(group)) if group.0.is_empty())
-                {
-                    values.0.remove(&field.name);
-                }
-            }
-            _ => {}
+/// Whether the `BlockEditor` field `field` (or one inside the field group `field`) has no
+/// document in `values`
+fn lacks_doc(field: &Field, values: &FieldValues) -> bool {
+    match (&field.field_type, values.0.get(&field.name)) {
+        (FieldType::BlockEditor, Some(FieldValue::Yrs(_))) => false,
+        (FieldType::BlockEditor, _) => true,
+        (FieldType::FieldGroup { fields, .. }, Some(FieldValue::Group(group))) => {
+            fields.iter().any(|field| lacks_doc(field, group))
         }
+        (FieldType::FieldGroup { fields, .. }, _) => {
+            fields.iter().any(|field| holds_docs(&field.field_type))
+        }
+        _ => false,
+    }
+}
+
+/// Gives the `BlockEditor` field `field` (or the ones inside the field group `field`) a new yrs
+/// document id if it has none. A value of another variant in the way (e.g. after a `Text` field
+/// became a block editor) is moved aside to a free key `<name>_previous[_n]`, so it isn't lost
+/// (see the compatibility rule) and shows up as incompatible value. Returns the keys of `values`
+/// that changed.
+fn add_missing_doc(field: &Field, values: &mut FieldValues) -> Vec<String> {
+    if !lacks_doc(field, values) {
+        return vec![];
+    }
+    let mut changed = vec![field.name.clone()];
+    let fits_type = values
+        .0
+        .get(&field.name)
+        .is_none_or(|value| fits(&field.field_type, value));
+    if !fits_type && let Some(previous) = values.0.remove(&field.name) {
+        let key = (1..)
+            .map(|n| match n {
+                1 => format!("{}_previous", field.name),
+                n => format!("{}_previous_{n}", field.name),
+            })
+            .find(|key| !values.0.contains_key(key))
+            .expect("there is a free key");
+        values.0.insert(key.clone(), previous);
+        changed.push(key);
+    }
+    match &field.field_type {
+        FieldType::BlockEditor => {
+            values
+                .0
+                .insert(field.name.clone(), FieldValue::Yrs(Uuid::new_v4()));
+        }
+        FieldType::FieldGroup { fields, .. } => {
+            let group = values
+                .0
+                .entry(field.name.clone())
+                .or_insert_with(|| FieldValue::Group(FieldValues::default()));
+            if let FieldValue::Group(group) = group {
+                for field in fields {
+                    add_missing_doc(field, group);
+                }
+            }
+        }
+        _ => {}
     }
     changed
 }
@@ -523,13 +582,9 @@ pub enum Reconciled {
         slot: String,
         section: Section,
     },
-    /// The top level field `field` of an existing section got a new value (a new yrs document id,
-    /// or a field group containing one)
-    Field {
-        section_id: Uuid,
-        field: String,
-        value: FieldValue,
-    },
+    /// Top level fields of an existing section got new values: a new yrs document id, a field
+    /// group containing one, or an incompatible value moved aside for one
+    Fields { section_id: Uuid, set: FieldValues },
 }
 
 /// Adds what `layout` requires but `tree` lacks: sections of root views and sub views, and yrs
@@ -541,19 +596,67 @@ pub fn reconcile(layout: &TemplateLayout, tree: &mut ProjectViews) -> Vec<Reconc
     for name in &layout.root_views {
         match tree.0.get_mut(name) {
             Some(section) => reconcile_section(layout, section, &mut HashSet::new(), &mut changes),
-            None => {
-                if let Some(section) = instantiate(layout, name) {
-                    changes.push(Reconciled::Section {
-                        parent_id: None,
-                        slot: name.clone(),
-                        section: section.clone(),
-                    });
-                    tree.0.insert(name.clone(), section);
-                }
-            }
+            None => fill_slot(layout, &mut tree.0, name, None, &mut changes),
         }
     }
     changes
+}
+
+/// Whether [`reconcile`] would change something, without changing `tree`
+pub fn needs_reconcile(layout: &TemplateLayout, tree: &ProjectViews) -> bool {
+    layout.root_views.iter().any(|name| match tree.0.get(name) {
+        Some(section) => section_needs_reconcile(layout, section, &mut HashSet::new()),
+        None => layout.view(name).is_some(),
+    })
+}
+
+fn section_needs_reconcile<'a>(
+    layout: &'a TemplateLayout,
+    section: &Section,
+    path: &mut HashSet<&'a str>,
+) -> bool {
+    let Some(view) = layout.view(&section.view) else {
+        return false;
+    };
+    if !path.insert(view.name.as_str()) {
+        return false;
+    }
+    let needs = view
+        .fields
+        .iter()
+        .any(|field| lacks_doc(field, &section.values))
+        || view
+            .sub_views
+            .iter()
+            .any(|name| match section.sub_sections.get(name) {
+                Some(sub_section) => section_needs_reconcile(layout, sub_section, path),
+                None => layout.view(name).is_some(),
+            });
+    path.remove(view.name.as_str());
+    needs
+        || section
+            .children
+            .iter()
+            .any(|child| section_needs_reconcile(layout, child, &mut HashSet::new()))
+}
+
+/// Instantiates the missing section of the root or sub view `name` into `slots` (the root
+/// sections or the sub sections of the section `parent_id`)
+fn fill_slot(
+    layout: &TemplateLayout,
+    slots: &mut HashMap<String, Section>,
+    name: &str,
+    parent_id: Option<Uuid>,
+    changes: &mut Vec<Reconciled>,
+) {
+    if let Some(section) = instantiate(layout, name) {
+        changes.push(Reconciled::Section {
+            parent_id,
+            slot: name.to_string(),
+            section: section.clone(),
+        });
+        slots.insert(name.to_string(), section);
+    }
 }
 
 fn reconcile_section<'a>(
@@ -570,42 +673,32 @@ fn reconcile_section<'a>(
         return;
     }
 
-    for field in &view.fields {
-        let mut values = FieldValues(
-            section
-                .values
-                .0
-                .get(&field.name)
-                .map(|value| HashMap::from([(field.name.clone(), value.clone())]))
-                .unwrap_or_default(),
-        );
-        if add_missing_docs(std::slice::from_ref(field), &mut values) {
-            let value = values
-                .0
-                .remove(&field.name)
-                .expect("added by add_missing_docs");
-            section.values.0.insert(field.name.clone(), value.clone());
-            changes.push(Reconciled::Field {
-                section_id: section.id,
-                field: field.name.clone(),
-                value,
-            });
-        }
+    let changed: Vec<String> = view
+        .fields
+        .iter()
+        .flat_map(|field| add_missing_doc(field, &mut section.values))
+        .collect();
+    if !changed.is_empty() {
+        let set = changed
+            .into_iter()
+            .filter_map(|name| Some((name.clone(), section.values.0.get(&name)?.clone())))
+            .collect();
+        changes.push(Reconciled::Fields {
+            section_id: section.id,
+            set: FieldValues(set),
+        });
     }
 
     for name in &view.sub_views {
         match section.sub_sections.get_mut(name) {
             Some(sub_section) => reconcile_section(layout, sub_section, path, changes),
-            None => {
-                if let Some(sub_section) = instantiate(layout, name) {
-                    changes.push(Reconciled::Section {
-                        parent_id: Some(section.id),
-                        slot: name.clone(),
-                        section: sub_section.clone(),
-                    });
-                    section.sub_sections.insert(name.clone(), sub_section);
-                }
-            }
+            None => fill_slot(
+                layout,
+                &mut section.sub_sections,
+                name,
+                Some(section.id),
+                changes,
+            ),
         }
     }
     path.remove(view.name.as_str());
@@ -616,6 +709,7 @@ fn reconcile_section<'a>(
 }
 
 /// Where a section sits in the tree, used to decide whether it still fits the layout
+#[derive(Debug, Clone, Copy)]
 pub enum Placement<'a> {
     /// Section of the root view `slot`
     Root { slot: &'a str },
@@ -623,6 +717,21 @@ pub enum Placement<'a> {
     Sub { parent_view: &'a str, slot: &'a str },
     /// Child of a section of the view `parent_view`
     Child { parent_view: &'a str },
+}
+
+impl<'a> Placement<'a> {
+    /// The placement of a section with `slot` below a section of `parent_view` (`None` for root
+    /// sections)
+    pub fn of(slot: Option<&'a str>, parent_view: Option<&'a str>) -> Self {
+        match (slot, parent_view) {
+            (Some(slot), None) => Placement::Root { slot },
+            (Some(slot), Some(parent_view)) => Placement::Sub { parent_view, slot },
+            // a child without parent can't exist (only root sections have no parent)
+            (None, parent_view) => Placement::Child {
+                parent_view: parent_view.unwrap_or_default(),
+            },
+        }
+    }
 }
 
 /// Whether a section of `view` at `placement` doesn't fit `layout` (any more), e.g. after
@@ -641,9 +750,7 @@ pub fn orphaned(layout: &TemplateLayout, view: &str, placement: Placement) -> bo
                     .view(parent_view)
                     .is_some_and(|parent| parent.sub_views.iter().any(|v| v == slot))
         }
-        Placement::Child { parent_view } => !layout
-            .view(parent_view)
-            .is_some_and(|parent| parent.addable_views.iter().any(|v| v == view)),
+        Placement::Child { parent_view } => !layout.accepts_child(parent_view, view),
     }
 }
 
@@ -730,6 +837,8 @@ pub struct RoleField<'a> {
     /// Names of the surrounding field groups followed by the field's name
     pub field_path: Vec<String>,
     pub field: &'a Field,
+    /// The role the field was found by, `None` if found by its type
+    pub role: Option<FieldRole>,
 }
 
 /// Finds the field with `role` in `view`, its (transitive) sub views and their field groups
@@ -751,11 +860,12 @@ fn role_field_on_path<'a>(
     if !path.insert(view.name.as_str()) {
         return None;
     }
-    if let Some((field_path, field)) = role_in_fields(&view.fields, role) {
+    if let Some((field_path, field)) = find_in_fields(&view.fields, &|f| f.role == Some(role)) {
         return Some(RoleField {
             sub_path: vec![],
             field_path,
             field,
+            role: Some(role),
         });
     }
     for name in &view.sub_views {
@@ -767,19 +877,67 @@ fn role_field_on_path<'a>(
     None
 }
 
-fn role_in_fields(fields: &[Field], role: FieldRole) -> Option<(Vec<String>, &Field)> {
+/// The first field in `fields` (recursively in field groups) matching `pred`, with its path
+fn find_in_fields<'a>(
+    fields: &'a [Field],
+    pred: &dyn Fn(&Field) -> bool,
+) -> Option<(Vec<String>, &'a Field)> {
     for field in fields {
-        if field.role == Some(role) {
+        if pred(field) {
             return Some((vec![field.name.clone()], field));
         }
-        if let FieldType::FieldGroup { fields } = &field.field_type
-            && let Some((mut path, found)) = role_in_fields(fields, role)
+        if let FieldType::FieldGroup { fields, .. } = &field.field_type
+            && let Some((mut path, found)) = find_in_fields(fields, pred)
         {
             path.insert(0, field.name.clone());
             return Some((path, found));
         }
     }
     None
+}
+
+/// The field with `role` of the first root view that has one, with the name of that root view.
+/// Project-wide values (the project title, settings) are stored there.
+pub fn root_role_field(layout: &TemplateLayout, role: FieldRole) -> Option<(&str, RoleField<'_>)> {
+    layout
+        .root_views
+        .iter()
+        .find_map(|root| Some((root.as_str(), role_field(layout, root, role)?)))
+}
+
+/// The field holding the citation style of the project: the one with the `CslStyle` role, else
+/// the first `CslStyle` field of the root views (also in field groups, not in sub views)
+pub fn csl_style_field(layout: &TemplateLayout) -> Option<(&str, RoleField<'_>)> {
+    root_role_field(layout, FieldRole::CslStyle).or_else(|| {
+        layout.root_views.iter().find_map(|root| {
+            let (field_path, field) = find_in_fields(&layout.view(root)?.fields, &|field| {
+                matches!(field.field_type, FieldType::CslStyle)
+            })?;
+            Some((
+                root.as_str(),
+                RoleField {
+                    sub_path: vec![],
+                    field_path,
+                    field,
+                    role: None,
+                },
+            ))
+        })
+    })
+}
+
+/// The value of the `Title` role of the section, else the label or name of its view
+pub fn section_title(layout: &TemplateLayout, section: &Section) -> String {
+    let title = role_field(layout, &section.view, FieldRole::Title).and_then(|field| {
+        match field.get(section) {
+            Some(FieldValue::Text(text)) if !text.trim().is_empty() => Some(text.clone()),
+            _ => None,
+        }
+    });
+    title.unwrap_or_else(|| match layout.view(&section.view) {
+        Some(view) => view.label.clone().unwrap_or_else(|| view.name.clone()),
+        None => section.view.clone(),
+    })
 }
 
 impl RoleField<'_> {
@@ -813,14 +971,22 @@ impl RoleField<'_> {
             .filter(|value| fits(&self.field.field_type, value))
     }
 
-    /// Sets the field's value in `section`, creating surrounding groups. Returns the id of the
-    /// changed section and the changed top level field with its new value, or `None` if the
-    /// section or a group holding an incompatible value is in the way.
+    /// Sets the field's value in `section`, creating surrounding groups. The value is converted
+    /// to what the field holds (see [`FieldRole::coerce`]). Returns the id of the changed section
+    /// and the changed top level field with its new value, or `None` if the value doesn't fit the
+    /// field, or the section or a group holding an incompatible value is in the way.
     pub fn set(
         &self,
         section: &mut Section,
         value: FieldValue,
     ) -> Option<(Uuid, String, FieldValue)> {
+        let value = match self.role {
+            Some(role) => role.coerce(&self.field.field_type, value)?,
+            None => value,
+        };
+        if !fits(&self.field.field_type, &value) {
+            return None;
+        }
         let (last, groups) = self.field_path.split_last()?;
         let target = self.section_mut(section)?;
         let mut values = &mut target.values;
@@ -866,7 +1032,9 @@ mod tests {
         assert_eq!(validate_value(&text, &FieldValue::Text("x".into())), Ok(()));
         assert_eq!(
             validate_value(&text, &FieldValue::Int(1)),
-            Err(ValueError::WrongType { expected: "text" })
+            Err(ValueError::WrongType {
+                expected: FieldValueKind::Text
+            })
         );
 
         let label = field(json!({"name": "l", "type": "label"}));
@@ -896,7 +1064,9 @@ mod tests {
         ));
         assert_eq!(
             validate_value(&number, &FieldValue::Float(1.0)),
-            Err(ValueError::WrongType { expected: "int" })
+            Err(ValueError::WrongType {
+                expected: FieldValueKind::Int
+            })
         );
         let floating = field(json!({"name": "n", "type": "number", "floating": true, "min": 0.5}));
         assert!(matches!(
@@ -950,7 +1120,7 @@ mod tests {
                 &value(json!({"type": "choice", "value": {"type": "selected", "name": "a"}}))
             ),
             Err(ValueError::WrongType {
-                expected: "choices"
+                expected: FieldValueKind::Choices
             })
         );
 
@@ -1012,7 +1182,9 @@ mod tests {
                 path: "1.g".into(),
                 error: Box::new(ValueError::Nested {
                     path: "n".into(),
-                    error: Box::new(ValueError::WrongType { expected: "int" })
+                    error: Box::new(ValueError::WrongType {
+                        expected: FieldValueKind::Int
+                    })
                 })
             })
         );
@@ -1095,6 +1267,7 @@ mod tests {
         assert!(
             matches!(&changes[..], [Reconciled::Section { parent_id: None, slot, .. }] if slot == "book")
         );
+        assert!(!needs_reconcile(&old, &tree));
         assert!(reconcile(&old, &mut tree).is_empty());
 
         let book_id = tree.0["book"].id;
@@ -1113,6 +1286,7 @@ mod tests {
         new.views[2].fields.push(
             serde_json::from_value(json!({"name": "notes", "type": "block_editor"})).unwrap(),
         );
+        assert!(needs_reconcile(&new, &tree));
         let changes = reconcile(&new, &mut tree);
         assert_eq!(changes.len(), 2, "{changes:?}");
         assert!(changes.iter().any(|change| matches!(
@@ -1121,7 +1295,7 @@ mod tests {
         )));
         assert!(changes.iter().any(|change| matches!(
             change,
-            Reconciled::Field { field, value: FieldValue::Yrs(_), .. } if field == "notes"
+            Reconciled::Fields { set, .. } if matches!(set.0.get("notes"), Some(FieldValue::Yrs(_)))
         )));
         let chapter = &tree.0["book"].children[0];
         assert_eq!(chapter.values.0["old"], FieldValue::Text("kept".into()));
@@ -1243,56 +1417,127 @@ mod tests {
     }
 
     #[test]
-    fn keeps_the_documents_of_field_groups() {
-        let fields: Vec<Field> = serde_json::from_value(json!([
+    fn client_values_keep_documents_and_hidden_group_values() {
+        let view: View = serde_json::from_value(json!({"name": "v", "fields": [
+            {"name": "t", "type": "text"},
+            {"name": "editor", "type": "block_editor"},
             {"name": "g", "type": "field_group", "fields": [
                 {"name": "text", "type": "text"},
+                {"name": "flag", "type": "checkbox"},
                 {"name": "doc", "type": "block_editor"}
             ]}
-        ]))
+        ]}))
         .unwrap();
-        assert!(holds_docs(&fields[0].field_type));
+        assert!(holds_docs(&view.fields[2].field_type));
         let doc = Uuid::new_v4();
         let stored: FieldValues = serde_json::from_value(json!({
-            "g": {"type": "group", "value": {"doc": {"type": "yrs", "value": doc}}}
-        }))
-        .unwrap();
-        let mut sent: FieldValues = serde_json::from_value(json!({
             "g": {"type": "group", "value": {
-                "text": {"type": "text", "value": "x"},
-                "doc": {"type": "yrs", "value": Uuid::new_v4()}
+                "doc": {"type": "yrs", "value": doc},
+                "text": {"type": "text", "value": "old"},
+                // not shown to the client: a removed field and one of another type
+                "removed": {"type": "text", "value": "kept"},
+                "flag": {"type": "text", "value": "kept too"}
             }}
         }))
         .unwrap();
-        restore_docs(&fields, &mut sent, None);
-        assert_eq!(validate_value(&fields[0], &sent.0["g"]), Ok(()));
-        restore_docs(&fields, &mut sent, Some(&stored));
-        let FieldValue::Group(group) = &sent.0["g"] else {
+        let sent = |json: serde_json::Value| -> Vec<(String, Option<FieldValue>)> {
+            serde_json::from_value::<HashMap<String, Option<FieldValue>>>(json)
+                .unwrap()
+                .into_iter()
+                .collect()
+        };
+
+        let write = apply_client_values(
+            &view,
+            &stored,
+            sent(json!({"g": {"type": "group", "value": {
+                "text": {"type": "text", "value": "new"},
+                "doc": {"type": "yrs", "value": Uuid::new_v4()}
+            }}})),
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(&write.set.0["g"]).unwrap(),
+            json!({"type": "group", "value": {
+                "text": {"type": "text", "value": "new"},
+                "doc": {"type": "yrs", "value": doc},
+                "removed": {"type": "text", "value": "kept"},
+                "flag": {"type": "text", "value": "kept too"}
+            }})
+        );
+
+        // removing the group keeps the document and the hidden values
+        let write = apply_client_values(&view, &stored, sent(json!({"g": null}))).unwrap();
+        let FieldValue::Group(group) = &write.set.0["g"] else {
             panic!("group expected")
         };
-        assert_eq!(group.0["doc"], FieldValue::Yrs(doc));
-        assert_eq!(group.0["text"], FieldValue::Text("x".into()));
+        assert_eq!(group.0.len(), 3);
+        assert!(!group.0.contains_key("text"));
 
-        // removing the group keeps the document
-        let mut removed = FieldValues::default();
-        restore_docs(&fields, &mut removed, Some(&stored));
-        assert_eq!(removed, stored);
+        // documents can't be set or removed, invalid values are reported by field
+        let errors = apply_client_values(
+            &view,
+            &stored,
+            sent(json!({
+                "editor": null,
+                "t": {"type": "int", "value": 1},
+                "nope": {"type": "text", "value": "x"}
+            })),
+        )
+        .unwrap_err();
+        assert_eq!(
+            errors.keys().collect::<Vec<_>>(),
+            vec!["editor", "nope", "t"]
+        );
+    }
+
+    #[test]
+    fn block_editors_replacing_other_fields_get_a_document() {
+        let layout = layout(json!({
+            "root_views": ["book"],
+            "views": [{"name": "book", "fields": [{"name": "body", "type": "block_editor"}]}]
+        }));
+        let mut tree = ProjectViews::default();
+        reconcile(&layout, &mut tree);
+        let book = tree.0.get_mut("book").unwrap();
+        // the field was a text field before
+        book.values
+            .0
+            .insert("body".into(), FieldValue::Text("old".into()));
+        book.values
+            .0
+            .insert("body_previous".into(), FieldValue::Int(1));
+
+        assert!(needs_reconcile(&layout, &tree));
+        let changes = reconcile(&layout, &mut tree);
+        let book = &tree.0["book"];
+        assert!(matches!(book.values.0["body"], FieldValue::Yrs(_)));
+        assert_eq!(
+            book.values.0["body_previous_2"],
+            FieldValue::Text("old".into())
+        );
+        assert!(matches!(
+            &changes[..],
+            [Reconciled::Fields { set, .. }] if set.0.len() == 2
+        ));
+        let view = layout.view("book").unwrap();
+        assert_eq!(incompatible_values(&view.fields, &book.values).0.len(), 2);
+        assert!(!needs_reconcile(&layout, &tree));
     }
 
     #[test]
     fn reports_missing_required_fields() {
         let layout = nested_layout();
+        let view = layout.view("book").unwrap();
         let mut book = instantiate(&layout, "book").unwrap();
-        let missing = missing_required(&layout, &book);
-        assert_eq!(missing.len(), 1);
-        assert_eq!(missing[0].field, "title");
+        assert_eq!(missing_required(view, &book.values), vec!["title"]);
         book.values
             .0
             .insert("title".into(), FieldValue::Text("  ".into()));
-        assert_eq!(missing_required(&layout, &book).len(), 1);
+        assert_eq!(missing_required(view, &book.values).len(), 1);
         book.values
             .0
             .insert("title".into(), FieldValue::Text("Book".into()));
-        assert!(missing_required(&layout, &book).is_empty());
+        assert!(missing_required(view, &book.values).is_empty());
     }
 }

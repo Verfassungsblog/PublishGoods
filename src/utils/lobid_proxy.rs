@@ -1,26 +1,15 @@
+use crate::templates_editor::template::GndEntityType;
 use crate::utils::api_helpers::APIResult;
 
-/// lobid type names of the GND entity types (`templates_editor::template::GndEntityType`, in
-/// snake case)
-fn lobid_type(entity_type: &str) -> Option<&'static str> {
-    Some(match entity_type {
-        "person" => "Person",
-        "corporate_body" => "CorporateBody",
-        "conference_or_event" => "ConferenceOrEvent",
-        "place_or_geographic_name" => "PlaceOrGeographicName",
-        "subject_heading" => "SubjectHeading",
-        "work" => "Work",
-        "family" => "Family",
-        _ => return None,
-    })
-}
-
-/// The lobid filter restricting a search to the comma separated entity `types`, `None` for all
+/// The lobid filter restricting a search to the comma separated entity `types` (serde names of
+/// [`GndEntityType`]), `None` for all. Unknown types are ignored.
 fn type_filter(types: Option<&str>) -> Option<String> {
     let types: Vec<String> = types?
         .split(',')
-        .filter_map(lobid_type)
-        .map(|name| format!("type:{name}"))
+        .filter_map(|name| {
+            serde_json::from_value::<GndEntityType>(serde_json::Value::from(name)).ok()
+        })
+        .map(|entity_type| format!("type:{}", entity_type.lobid_name()))
         .collect();
     (!types.is_empty()).then(|| types.join(" OR "))
 }

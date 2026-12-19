@@ -18,6 +18,7 @@ use crate::import::language_detection::{detect_language_for_blocks, detect_langu
 use crate::import::link_converter;
 use crate::import::wordpress::{
     Post, PostDataType, WordpressAPI, WordpressAPIContext, WordpressAPIError, WpAuthorIds, WpBio,
+    WpFields,
 };
 use crate::settings::Settings;
 use crate::storage::BibEntryV3;
@@ -26,6 +27,11 @@ use crate::storage::project_storage::sections::content::current::BlockData;
 use crate::storage::project_storage::sections::content::current::NewContentBlock;
 use crate::storage::project_storage::sections::migration::convert_contentblocks_to_yrs;
 use crate::storage::project_storage::sections::{Section, SectionMetadata};
+use crate::templates_editor::template::{
+    CUSTOM_FIELD_KEY, CUSTOM_FIELD_VALUE, FieldRole, FieldValue, FieldValues, ProjectViews,
+    TemplateLayout,
+};
+use crate::templates_editor::values;
 use crate::utils::dedup::dedup_vec;
 use crate::utils::timeout::{limit_from_seconds, with_timeout};
 use log::{debug, error, warn};
@@ -35,7 +41,7 @@ use rocket::http::ContentType;
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncReadExt;
 use tokio::task::spawn_blocking;
-use vb_exchange::projects::{Biography, Identifier, IdentifierType, Person, PersonScope};
+use vb_exchange::projects::{Biography, Identifier, IdentifierType, Keyword, Person, PersonScope};
 use yrs::{ReadTxn, StateVector, Transact};
 
 /// Where imported media files are stored and how content references them.
@@ -51,10 +57,7 @@ impl MediaStore {
     /// The uploads directory of a project in the project storage.
     pub fn for_project(settings: &Settings, project_id: uuid::Uuid) -> Self {
         MediaStore {
-            dir: PathBuf::from(format!(
-                "{}/projects/{}/uploads",
-                settings.data_path, project_id
-            )),
+            dir: settings.project_uploads_dir(project_id),
             url_prefix: format!("/api/projects/{}/uploads", project_id),
         }
     }
@@ -159,6 +162,9 @@ pub enum ImportError {
     NoImportTarget,
     /// The import took longer than the configured `import_timeout`
     Timeout,
+    /// Values given for the project (of an external rendering job) don't fit the layout of its
+    /// template
+    InvalidProjectValues(String),
 }
 
 impl From<WordpressAPIError> for ImportError {
@@ -174,7 +180,7 @@ impl From<crate::db::repositories::DbError> for ImportError {
 }
 
 /// Where imported sections are stored: below `parent_section_id` in the project, or below the
-/// default target of its layout (see [`crate::import::v2::import_target`])
+/// default target of its layout (see [`import_target`])
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ImportDestination {
     pub project_id: uuid::Uuid,
@@ -618,6 +624,19 @@ impl ImportProcessor {
             import_author_names: job.import_author_names,
             person_project_id: Some(job.project_id),
         };
+        let destination = match self
+            .resolve_destination(ImportDestination {
+                project_id: job.project_id,
+                parent_section_id: job.parent_section_id,
+            })
+            .await
+        {
+            Ok(destination) => destination,
+            Err(e) => {
+                self.update_import_status(&job.id, ImportStatus::Failed(e));
+                return;
+            }
+        };
         for (num, post) in posts.into_iter().enumerate() {
             self.update_import_status(
                 &job.id,
@@ -628,14 +647,7 @@ impl ImportProcessor {
                 let imported = self
                     .build_wp_post_with_authors(post, &api, &media, options)
                     .await?;
-                self.persist_imported(
-                    ImportDestination {
-                        project_id: job.project_id,
-                        parent_section_id: job.parent_section_id,
-                    },
-                    imported,
-                )
-                .await
+                self.persist_imported(&destination, imported).await
             }
             .await;
             if let Err(e) = result {
@@ -719,8 +731,9 @@ impl ImportProcessor {
                 },
             )
             .await?;
+        let destination = self.resolve_destination(destination).await?;
         for section in imported {
-            self.persist_imported(destination, section).await?;
+            self.persist_imported(&destination, section).await?;
         }
         Ok(())
     }
@@ -875,32 +888,51 @@ impl ImportProcessor {
         .await
     }
 
-    /// Persists an [`ImportedSection`] (and the bibliography entries it cites) into a project:
-    /// its values are stored in the fields with the matching roles of the target view (see
-    /// [`crate::import::v2`]), what the layout has no field for is dropped and logged.
-    async fn persist_imported(
+    /// Resolves where sections imported to `destination` go in the layout of the project (see
+    /// [`import_target`]). Once per job, as it reads the whole tree.
+    async fn resolve_destination(
         &self,
         destination: ImportDestination,
-        imported: ImportedSection,
-    ) -> Result<(), ImportError> {
+    ) -> Result<ResolvedDestination, ImportError> {
         use crate::db::repositories::project_sections;
         let project_id = destination.project_id;
-        let layout = project_sections::layout_for(&self.pool, project_id).await?;
-        let tree = project_sections::reconcile(&self.pool, project_id, &layout).await?;
+        let (layout, tree) = project_sections::reconcile_project(&self.pool, project_id).await?;
         let parent = match destination.parent_section_id {
             Some(parent_id) => {
                 Some(project_sections::get(&self.pool, project_id, parent_id).await?)
             }
             None => None,
         };
-        let target = crate::import::v2::import_target(
+        let target = import_target(
             &layout,
             &tree,
             parent
                 .as_ref()
                 .map(|parent| (parent.id, parent.view.as_str())),
         )?;
-        let converted = crate::import::v2::import_into(&layout, &target.view, &imported.section);
+        Ok(ResolvedDestination {
+            project_id,
+            layout,
+            target,
+        })
+    }
+
+    /// Persists an [`ImportedSection`] (and the bibliography entries it cites) into a project:
+    /// its values are stored in the fields with the matching roles of the target view (see
+    /// [`import_into`]), what the layout has no field for is dropped and logged.
+    async fn persist_imported(
+        &self,
+        destination: &ResolvedDestination,
+        imported: ImportedSection,
+    ) -> Result<(), ImportError> {
+        use crate::db::repositories::project_sections;
+        let ResolvedDestination {
+            project_id,
+            layout,
+            target,
+        } = destination;
+        let project_id = *project_id;
+        let converted = import_into(layout, &target.view, &imported.section);
         if !converted.dropped.is_empty() {
             info!(
                 "Import into project {project_id}: the layout has no field for {} of `{}`, dropped.",
@@ -1208,7 +1240,8 @@ impl ImportProcessor {
                 vec![],
             )
             .await?;
-        self.persist_imported(destination, imported).await
+        let destination = self.resolve_destination(destination).await?;
+        self.persist_imported(&destination, imported).await
     }
 
     /// Converts a WordPress post into a section in memory, without persisting it.
@@ -1489,7 +1522,8 @@ impl ImportProcessor {
             )
             .await?;
         debug!("Saving imported section");
-        self.persist_imported(destination, imported).await
+        let destination = self.resolve_destination(destination).await?;
+        self.persist_imported(&destination, imported).await
     }
 
     /// Sanitizes HTML into editor content blocks of `section` and returns it together with the
@@ -1624,7 +1658,8 @@ impl ImportProcessor {
                 convert_links,
             )
             .await?;
-        self.persist_imported(destination, imported).await
+        let destination = self.resolve_destination(destination).await?;
+        self.persist_imported(&destination, imported).await
     }
 
     /// Downloads all referenced external media into the project's uploads directory.
@@ -3072,6 +3107,376 @@ fn html_to_plain_text(html: &str) -> String {
         .join("\n")
         .trim()
         .to_string()
+}
+
+/// Where imported sections are added: as children of `parent_id`, as instances of `view`
+#[derive(Debug, Clone, PartialEq)]
+pub struct ImportTarget {
+    pub parent_id: uuid::Uuid,
+    pub view: String,
+}
+
+/// The first of the `addable_views` of `parent_view` that has a field with the `Content` role
+fn content_view<'a>(layout: &'a TemplateLayout, parent_view: &str) -> Option<&'a str> {
+    layout
+        .view(parent_view)?
+        .addable_views
+        .iter()
+        .find_map(|name| {
+            values::role_field(layout, name, FieldRole::Content).map(|_| name.as_str())
+        })
+}
+
+/// Where to import into: below `parent` (its id and view) if given, else below the first root
+/// section that may contain a view with a `Content` role.
+pub fn import_target(
+    layout: &TemplateLayout,
+    tree: &ProjectViews,
+    parent: Option<(uuid::Uuid, &str)>,
+) -> Result<ImportTarget, ImportError> {
+    if let Some((parent_id, parent_view)) = parent {
+        let view = content_view(layout, parent_view).ok_or(ImportError::NoImportTarget)?;
+        return Ok(ImportTarget {
+            parent_id,
+            view: view.to_string(),
+        });
+    }
+    layout
+        .root_views
+        .iter()
+        .find_map(|root| {
+            let view = content_view(layout, root)?;
+            Some(ImportTarget {
+                parent_id: tree.0.get(root)?.id,
+                view: view.to_string(),
+            })
+        })
+        .ok_or(ImportError::NoImportTarget)
+}
+
+/// An [`ImportDestination`] resolved against the layout of its project, see
+/// [`ImportProcessor::resolve_destination`]
+pub struct ResolvedDestination {
+    pub project_id: uuid::Uuid,
+    pub layout: TemplateLayout,
+    pub target: ImportTarget,
+}
+
+/// A value for the field with a role, with the name of the imported data it comes from
+pub type RoleValue = (FieldRole, FieldValue, &'static str);
+
+/// The values of `metadata` for the fields with the matching roles, each with the name of the
+/// imported data (for the log of what a layout has no field for), and the custom fields without
+/// a role (the WordPress fields are taken out, see [`WpFields::take`]).
+pub fn role_values(
+    metadata: &SectionMetadata,
+) -> (Vec<RoleValue>, HashMap<String, serde_json::Value>) {
+    let text =
+        |value: &str| (!value.trim().is_empty()).then(|| FieldValue::Text(value.to_string()));
+    let mut custom_fields = metadata.custom_fields.clone();
+    let wp = WpFields::take(&mut custom_fields);
+    let doi = metadata
+        .identifiers
+        .iter()
+        .find(|identifier| identifier.identifier_type == IdentifierType::DOI)
+        .map(|identifier| identifier.value.as_str())
+        .or(wp.doi.as_deref());
+    let values = [
+        (FieldRole::Title, text(&metadata.title), "title"),
+        (
+            FieldRole::Subtitle,
+            metadata
+                .subtitle
+                .as_deref()
+                .or(wp.subheadline.as_deref())
+                .and_then(text),
+            "subtitle",
+        ),
+        (
+            FieldRole::Authors,
+            (!metadata.authors.is_empty()).then(|| FieldValue::Persons(metadata.authors.clone())),
+            "authors",
+        ),
+        (
+            FieldRole::WebUrl,
+            metadata.web_url.as_deref().and_then(text),
+            "link",
+        ),
+        (FieldRole::Doi, doi.and_then(text), "doi"),
+        (
+            FieldRole::Published,
+            metadata.published.map(FieldValue::Date),
+            "date",
+        ),
+        (
+            FieldRole::LastModified,
+            metadata.last_changed.map(FieldValue::DateTime),
+            "modified",
+        ),
+        (
+            FieldRole::Language,
+            metadata
+                .lang
+                .map(|language| FieldValue::Languages(vec![language])),
+            "language",
+        ),
+        (
+            FieldRole::WpSlug,
+            wp.slug.as_deref().and_then(text),
+            "wp_slug",
+        ),
+        (
+            FieldRole::WpTags,
+            (!wp.tags.is_empty()).then(|| {
+                FieldValue::GndTags(
+                    wp.tags
+                        .iter()
+                        .map(|title| Keyword {
+                            title: title.clone(),
+                            gnd: None,
+                        })
+                        .collect(),
+                )
+            }),
+            "wp_tags",
+        ),
+        (
+            FieldRole::Copyright,
+            wp.copyright.as_deref().and_then(text),
+            "copyright",
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(role, value, what)| Some((role, value?, what)))
+    .collect();
+    (values, custom_fields)
+}
+
+/// One `key`/`value` row (see [`FieldRole::CustomFields`]) per custom field, ordered by key.
+/// Strings are stored as they are (empty ones too, as an empty value is different from none),
+/// other values as JSON.
+pub fn custom_field_rows(custom_fields: HashMap<String, serde_json::Value>) -> Vec<FieldValues> {
+    let mut custom_fields: Vec<_> = custom_fields.into_iter().collect();
+    custom_fields.sort_by(|a, b| a.0.cmp(&b.0));
+    custom_fields
+        .into_iter()
+        .map(|(key, value)| {
+            let value = match value {
+                serde_json::Value::String(text) => text,
+                value => value.to_string(),
+            };
+            FieldValues(HashMap::from([
+                (CUSTOM_FIELD_KEY.to_string(), FieldValue::Text(key)),
+                (CUSTOM_FIELD_VALUE.to_string(), FieldValue::Text(value)),
+            ]))
+        })
+        .collect()
+}
+
+/// An imported section in the layout of its project
+#[derive(Debug)]
+pub struct ConvertedSection {
+    pub section: crate::templates_editor::template::Section,
+    /// Binary yrs states of the section's documents (its content), by document id
+    pub docs: HashMap<uuid::Uuid, Vec<u8>>,
+    /// Imported data the layout has no field for, for the import log
+    pub dropped: Vec<String>,
+}
+
+/// Creates a section of `view` from an imported section, setting every value through its role
+/// (see [`role_values`]). Custom fields go to the field with the `CustomFields` role. Sub
+/// sections of the import become children if `view` may contain itself, else they are dropped.
+pub fn import_into(layout: &TemplateLayout, view: &str, imported: &Section) -> ConvertedSection {
+    let mut section = values::instantiate(layout, view).expect("the target view exists");
+    let mut docs = HashMap::new();
+    let mut dropped = vec![];
+    let metadata = &imported.metadata;
+
+    let mut set = |role: FieldRole, value: FieldValue| {
+        values::role_field(layout, view, role)
+            .and_then(|field| field.set(&mut section, value))
+            .is_some()
+    };
+    let (role_values, custom_fields) = role_values(metadata);
+    for (role, value, what) in role_values {
+        if !set(role, value) {
+            dropped.push(what.to_string());
+        }
+    }
+    if !metadata.editors.is_empty() {
+        dropped.push("editors".to_string());
+    }
+    if !custom_fields.is_empty() {
+        let mut keys: Vec<String> = custom_fields.keys().cloned().collect();
+        if !set(
+            FieldRole::CustomFields,
+            FieldValue::List(custom_field_rows(custom_fields)),
+        ) {
+            keys.sort();
+            dropped.extend(keys);
+        }
+    }
+
+    match values::role_field(layout, view, FieldRole::Content).and_then(|field| field.get(&section))
+    {
+        Some(FieldValue::Yrs(doc)) => {
+            docs.insert(*doc, imported.content.clone());
+        }
+        _ if !imported.content.is_empty() => dropped.push("content".to_string()),
+        _ => {}
+    }
+
+    let nests = layout.accepts_child(view, view);
+    for sub_section in &imported.sub_sections {
+        if nests {
+            let child = import_into(layout, view, sub_section);
+            docs.extend(child.docs);
+            dropped.extend(child.dropped);
+            section.children.push(child.section);
+        } else {
+            dropped.push(format!("sub section `{}`", sub_section.metadata.title));
+        }
+    }
+    dropped.dedup();
+
+    ConvertedSection {
+        section,
+        docs,
+        dropped,
+    }
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+    use crate::templates_editor::legacy_template::*;
+    use serde_json::json;
+    use uuid::Uuid;
+
+    fn wordpress_post() -> Section {
+        Section {
+            id: Some(Uuid::new_v4()),
+            css_classes: vec![],
+            sub_sections: vec![],
+            content: vec![1, 2, 3],
+            visible_in_toc: true,
+            metadata: SectionMetadata {
+                title: "Post".to_string(),
+                toc_title_subtitle_override: None,
+                subtitle: Some("Sub".to_string()),
+                authors: vec![PersonUuidOrString::NameString("Ada".to_string())],
+                editors: vec![],
+                web_url: Some("https://example.org/post".to_string()),
+                identifiers: vec![Identifier {
+                    id: None,
+                    name: "DOI".to_string(),
+                    value: "10.1/x".to_string(),
+                    identifier_type: IdentifierType::DOI,
+                }],
+                published: chrono::NaiveDate::from_ymd_opt(2026, 1, 2),
+                last_changed: chrono::NaiveDate::from_ymd_opt(2026, 1, 3)
+                    .unwrap()
+                    .and_hms_opt(4, 5, 6),
+                lang: language::Language::from_tag("de-DE"),
+                custom_fields: serde_json::from_value(json!({
+                    "wp_slug": "post",
+                    "wp_tags": [3, 7],
+                    "wp_tags_resolved": ["Law", "Courts"],
+                    "wp_categories": [1],
+                    "wp_acf": {"doi": "10.1/x", "copyright": "CC", "subheadline": "Sub", "image": false, "teaser": "t"}
+                }))
+                .unwrap(),
+            },
+        }
+    }
+
+    #[test]
+    fn imports_wordpress_metadata_through_roles() {
+        let layout = legacy_layout();
+        let imported = import_into(&layout, SECTION_VIEW, &wordpress_post());
+        let values = &imported.section.values.0;
+        let text = |s: &str| FieldValue::Text(s.to_string());
+        assert_eq!(values[TITLE], text("Post"));
+        assert_eq!(values[SUBTITLE], text("Sub"));
+        assert_eq!(values[WEB_URL], text("https://example.org/post"));
+        assert_eq!(values[DOI], text("10.1/x"));
+        assert_eq!(values[COPYRIGHT], text("CC"));
+        assert_eq!(values[WP_SLUG], text("post"));
+        assert!(matches!(&values[WP_TAGS], FieldValue::GndTags(tags) if tags[0].title == "Law"));
+        assert!(matches!(values[PUBLISHED], FieldValue::Date(_)));
+        assert!(matches!(values[LAST_CHANGED], FieldValue::DateTime(_)));
+        assert!(matches!(&values[LANGUAGE], FieldValue::Languages(l) if l.len() == 1));
+        let FieldValue::Yrs(doc) = values[CONTENT] else {
+            panic!("content document expected")
+        };
+        assert_eq!(imported.docs[&doc], vec![1, 2, 3]);
+        assert!(imported.dropped.is_empty(), "{:?}", imported.dropped);
+        // what has no role is kept as custom field
+        assert_eq!(
+            values[CUSTOM_FIELDS],
+            FieldValue::List(custom_field_rows(HashMap::from([
+                ("wp_acf".to_string(), json!({"image": false, "teaser": "t"})),
+                ("wp_categories".to_string(), json!([1])),
+            ])))
+        );
+    }
+
+    #[test]
+    fn values_without_role_are_dropped() {
+        let layout: TemplateLayout = serde_json::from_value(json!({
+            "root_views": ["blog"],
+            "views": [
+                {"name": "blog", "addable_views": ["post"]},
+                {"name": "post", "fields": [
+                    {"name": "headline", "type": "text", "role": "title"},
+                    {"name": "when", "type": "date_time", "role": "published"},
+                    {"name": "tags", "type": "select", "options": [], "allow_other": true, "multiple": true, "role": "wp_tags"},
+                    {"name": "body", "type": "block_editor", "role": "content"}
+                ]}
+            ]
+        }))
+        .unwrap();
+        let tree = ProjectViews(HashMap::from([(
+            "blog".to_string(),
+            values::instantiate(&layout, "blog").unwrap(),
+        )]));
+        let target = import_target(&layout, &tree, None).unwrap();
+        assert_eq!(target.view, "post");
+        assert_eq!(target.parent_id, tree.0["blog"].id);
+
+        let imported = import_into(&layout, "post", &wordpress_post());
+        let values = &imported.section.values.0;
+        assert_eq!(values["headline"], FieldValue::Text("Post".to_string()));
+        assert!(matches!(values["when"], FieldValue::DateTime(_)));
+        assert!(matches!(&values["tags"], FieldValue::Choices(tags) if tags.len() == 2));
+        for dropped in [
+            "subtitle",
+            "authors",
+            "link",
+            "doi",
+            "modified",
+            "language",
+            "wp_slug",
+            "copyright",
+            "wp_acf",
+            "wp_categories",
+        ] {
+            assert!(imported.dropped.contains(&dropped.to_string()), "{dropped}");
+        }
+    }
+
+    #[test]
+    fn layouts_without_content_role_have_no_target() {
+        let layout: TemplateLayout = serde_json::from_value(json!({
+            "root_views": ["meta"],
+            "views": [{"name": "meta", "fields": [{"name": "title", "type": "text"}]}]
+        }))
+        .unwrap();
+        assert!(matches!(
+            import_target(&layout, &ProjectViews::default(), None),
+            Err(ImportError::NoImportTarget)
+        ));
+    }
 }
 
 #[cfg(test)]

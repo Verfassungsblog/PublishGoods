@@ -548,7 +548,11 @@ mod integration_tests {
         let response = put(r#"{"root_views": ["a", "missing"], "views": [{"name": "a", "fields": [{"name": "id", "type": "text"}]}]}"#).await;
         assert_eq!(response.status(), Status::UnprocessableEntity);
         let body: serde_json::Value = response.into_json().await.unwrap();
-        assert_eq!(body["errors"].as_array().unwrap().len(), 2, "{body}");
+        assert_eq!(
+            body["error"]["InvalidValues"].as_array().unwrap().len(),
+            2,
+            "{body}"
+        );
 
         let version_before = version(&w, w.template).await;
         let layout = r#"{"root_views": ["article"], "views": [{"name": "article", "fields": [{"name": "headline", "type": "text", "role": "title"}]}]}"#;

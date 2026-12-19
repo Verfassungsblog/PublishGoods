@@ -351,10 +351,10 @@ async fn migrate_project(
             publish_date, languages, number_of_pages, short_abstract, long_abstract,
             keywords, ddc, license, series, volume, edition, publisher, custom_fields,
             toc_enabled, csl_style, csl_language_code, cover_image_path, backcover_image_path,
-            add_soft_hyphens, identifiers, folder, owner_team_id
+            add_soft_hyphens, identifiers, folder, owner_team_id, v2_migrated
         ) VALUES (
             $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18,
-            $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29
+            $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, false
         )",
     )
     .bind(project_id)

@@ -10,80 +10,30 @@ use crate::projects::websocket::WebsocketManager;
 use crate::settings::Settings;
 use crate::storage::project_storage::current::PersonUuidOrString;
 use crate::templates_editor::template::{
-    FieldRole, FieldType, FieldValue, FieldValues, ProjectViews, Section, TemplateLayout,
+    CUSTOM_FIELD_KEY, CUSTOM_FIELD_VALUE, FieldRole, FieldType, FieldValue, FieldValueKind,
+    FieldValues, ProjectViews, Section, TemplateLayout,
 };
-use crate::templates_editor::values::{self, Placement, ValueError};
-use crate::utils::api_helpers::{APIResponse, ApiError, ApiErrorType};
+use crate::templates_editor::values::{self, Placement};
+use crate::utils::api_helpers::{APIResult, ApiError, ApiErrorType};
 use rocket::State;
-use rocket::http::{ContentType, Status};
-use rocket::request::Request;
-use rocket::response::{self, Responder, Response};
 use rocket::serde::json::Json;
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use std::collections::{BTreeMap, HashMap};
-use std::io::Cursor;
 use std::sync::Arc;
 use uuid::Uuid;
 use vb_exchange::projects::Person;
 
-/// Validation errors of a patch, by section id and field name
+/// Validation errors of a patch, by section id and field name, answered as
+/// [`ApiErrorType::InvalidValues`]
 pub type FieldErrors = BTreeMap<Uuid, BTreeMap<String, String>>;
 
-/// Error of the views API: an [`ApiError`], or validation errors answered with 422 and the errors
-/// as body (`{"errors": {section id: {field: message}}}`)
-#[derive(Debug)]
-pub enum ViewsError {
-    Api(ApiError),
-    Invalid(FieldErrors),
+fn bad_request(message: impl Into<String>) -> ApiError {
+    ApiErrorType::BadRequest(message.into()).into()
 }
 
-impl From<ApiError> for ViewsError {
-    fn from(error: ApiError) -> Self {
-        ViewsError::Api(error)
-    }
-}
-
-impl From<DbError> for ViewsError {
-    fn from(error: DbError) -> Self {
-        ViewsError::Api(error.into())
-    }
-}
-
-impl From<std::io::Error> for ViewsError {
-    fn from(error: std::io::Error) -> Self {
-        ViewsError::Api(error.into())
-    }
-}
-
-impl<'r> Responder<'r, 'static> for ViewsError {
-    fn respond_to(self, request: &'r Request<'_>) -> response::Result<'static> {
-        match self {
-            ViewsError::Api(error) => error.respond_to(request),
-            ViewsError::Invalid(errors) => {
-                #[derive(Serialize)]
-                struct Body {
-                    errors: FieldErrors,
-                }
-                let body = serde_json::to_string(&Body { errors }).expect("serializable");
-                Response::build()
-                    .status(Status::UnprocessableEntity)
-                    .header(ContentType::JSON)
-                    .sized_body(body.len(), Cursor::new(body))
-                    .ok()
-            }
-        }
-    }
-}
-
-pub type ViewsResult<T> = Result<APIResponse<T>, ViewsError>;
-
-fn bad_request(message: impl Into<String>) -> ViewsError {
-    ViewsError::Api(ApiErrorType::BadRequest(message.into()).into())
-}
-
-fn conflict(message: impl Into<String>) -> ViewsError {
-    ViewsError::Api(ApiErrorType::Conflict(message.into()).into())
+fn conflict(message: impl Into<String>) -> ApiError {
+    ApiErrorType::Conflict(message.into()).into()
 }
 
 #[derive(Serialize, Debug)]
@@ -94,10 +44,7 @@ pub struct ProjectLayout {
 
 /// GET /api/projects/<project_id>/layout
 #[get("/api/projects/<_>/layout")]
-pub async fn get_layout(
-    pool: &State<PgPool>,
-    auth: AuthorizedProject,
-) -> ViewsResult<ProjectLayout> {
+pub async fn get_layout(pool: &State<PgPool>, auth: AuthorizedProject) -> APIResult<ProjectLayout> {
     let pool = pool.inner();
     Ok(ProjectLayout {
         template_id: projects::get_template_id(pool, auth.id).await?,
@@ -164,7 +111,7 @@ fn node(
         id: section.id,
         view: section.view.clone(),
         slot,
-        title: section_title(layout, section),
+        title: values::section_title(layout, section),
         orphaned,
         sub: sub
             .into_iter()
@@ -199,27 +146,11 @@ fn node(
     }
 }
 
-/// The value of the `Title` role of the section, else the label or name of its view
-pub fn section_title(layout: &TemplateLayout, section: &Section) -> String {
-    let title = values::role_field(layout, &section.view, FieldRole::Title).and_then(|field| {
-        match field.get(section) {
-            Some(FieldValue::Text(text)) if !text.trim().is_empty() => Some(text.clone()),
-            _ => None,
-        }
-    });
-    title.unwrap_or_else(|| match layout.view(&section.view) {
-        Some(view) => view.label.clone().unwrap_or_else(|| view.name.clone()),
-        None => section.view.clone(),
-    })
-}
-
 /// GET /api/projects/<project_id>/tree
 /// Creates missing sections required by the layout first (see `values::reconcile`).
 #[get("/api/projects/<_>/tree")]
-pub async fn get_tree(pool: &State<PgPool>, auth: AuthorizedProject) -> ViewsResult<Vec<TreeNode>> {
-    let pool = pool.inner();
-    let layout = project_sections::layout_for(pool, auth.id).await?;
-    let tree = project_sections::reconcile(pool, auth.id, &layout).await?;
+pub async fn get_tree(pool: &State<PgPool>, auth: AuthorizedProject) -> APIResult<Vec<TreeNode>> {
+    let (layout, tree) = project_sections::reconcile_project(pool.inner(), auth.id).await?;
     Ok(tree_nodes(&layout, &tree).into())
 }
 
@@ -230,6 +161,9 @@ pub struct SectionValues {
     pub parent_id: Option<Uuid>,
     /// Only the values that fit the view's fields (see `values::compatible_values`)
     pub values: FieldValues,
+    /// The top level values that don't fit the view's fields (any more), e.g. after a field was
+    /// removed from the layout. Kept until the user resolves them, see [`resolve_orphaned_value`].
+    pub orphaned_values: FieldValues,
     /// The persons referenced by id in `values` if requested with `expand=persons`
     #[serde(skip_serializing_if = "Option::is_none")]
     pub persons: Option<HashMap<Uuid, Person>>,
@@ -242,23 +176,20 @@ pub async fn get_section(
     expand: Option<&str>,
     pool: &State<PgPool>,
     auth: AuthorizedProject,
-) -> ViewsResult<SectionValues> {
+) -> APIResult<SectionValues> {
     let pool = pool.inner();
-    let section_id = Uuid::parse_str(section_id).map_err(ApiError::from)?;
+    let section_id = Uuid::parse_str(section_id)?;
     let layout = project_sections::layout_for(pool, auth.id).await?;
     let row = project_sections::get(pool, auth.id, section_id).await?;
-    let values = match layout.view(&row.view) {
-        Some(view) => values::compatible_values(&view.fields, &row.values),
-        None => FieldValues::default(),
+    let (values, orphaned_values) = match layout.view(&row.view) {
+        Some(view) => (
+            values::compatible_values(&view.fields, &row.values),
+            values::incompatible_values(&view.fields, &row.values),
+        ),
+        None => (FieldValues::default(), FieldValues::default()),
     };
     let persons = if expand.is_some_and(|expand| expand.split(',').any(|e| e == "persons")) {
-        let mut persons = HashMap::new();
-        for id in project_sections::person_ids(&values) {
-            if let std::collections::hash_map::Entry::Vacant(entry) = persons.entry(id) {
-                entry.insert(persons_repo::get(pool, id).await?);
-            }
-        }
-        Some(persons)
+        Some(persons_repo::get_many(pool, &project_sections::person_ids(&values)).await?)
     } else {
         None
     };
@@ -267,6 +198,7 @@ pub async fn get_section(
         view: row.view,
         parent_id: row.parent_id,
         values,
+        orphaned_values,
         persons,
     }
     .into())
@@ -278,108 +210,71 @@ pub type SectionsPatch = HashMap<Uuid, HashMap<String, Option<FieldValue>>>;
 /// A checked patch of one section
 struct SectionWrite {
     id: Uuid,
-    set: FieldValues,
-    remove: Vec<String>,
+    view: String,
+    write: values::ClientWrite,
 }
 
 /// PATCH /api/projects/<project_id>/sections
 /// Sets (or with `null` removes) values of fields of several sections in one transaction. Every
-/// value is validated against its field first, invalid values are answered with 422 and the
-/// errors by section and field.
+/// value is validated against its field first; if one is invalid, nothing is written and the
+/// errors are answered by section and field ([`FieldErrors`]).
 #[patch("/api/projects/<_>/sections", data = "<patch>")]
 pub async fn patch_sections(
     patch: Json<SectionsPatch>,
     pool: &State<PgPool>,
     settings: &State<Settings>,
     auth: AuthorizedProject,
-) -> ViewsResult<HashMap<Uuid, FieldValues>> {
+) -> APIResult<HashMap<Uuid, FieldValues>> {
     let pool = pool.inner();
     let project_id = auth.id;
     let layout = project_sections::layout_for(pool, project_id).await?;
+    let patch = patch.into_inner();
+    let ids: Vec<Uuid> = patch.keys().copied().collect();
+    let mut rows: HashMap<Uuid, project_sections::StoredSection> =
+        project_sections::get_many(pool, project_id, &ids)
+            .await?
+            .into_iter()
+            .map(|row| (row.id, row))
+            .collect();
 
     let mut errors = FieldErrors::new();
     let mut writes = Vec::new();
     let mut persons = Vec::new();
-    for (section_id, fields) in patch.into_inner() {
-        let row = project_sections::get(pool, project_id, section_id).await?;
+    let uploads = settings.project_uploads_dir(project_id);
+    for (section_id, fields) in patch {
+        let row = rows
+            .remove(&section_id)
+            .ok_or(DbError::NotFound("section"))?;
         let Some(view) = layout.view(&row.view) else {
             return Err(conflict("the section doesn't fit the template any more"));
         };
-        let mut write = SectionWrite {
-            id: section_id,
-            set: FieldValues::default(),
-            remove: vec![],
+        let write = match values::apply_client_values(view, &row.values, fields) {
+            Ok(write) => write,
+            Err(section_errors) => {
+                errors.insert(section_id, section_errors);
+                continue;
+            }
         };
-        let mut error = |field: &str, message: String| {
-            errors
-                .entry(section_id)
-                .or_default()
-                .insert(field.to_string(), message);
-        };
-        for (name, value) in fields {
-            let Some(field) = values::find_field(&view.fields, &name) else {
-                error(&name, ValueError::UnknownField(name.clone()).to_string());
-                continue;
-            };
-            if matches!(field.field_type, FieldType::BlockEditor) {
-                error(&name, ValueError::ServerAssigned.to_string());
-                continue;
-            }
-            let stored = row.values.0.get(&name);
-            let FieldType::FieldGroup {
-                fields: group_fields,
-            } = &field.field_type
-            else {
-                match value {
-                    Some(value) => match values::validate_value(field, &value) {
-                        Ok(()) => {
-                            write.set.0.insert(name, value);
-                        }
-                        Err(e) => error(&name, e.to_string()),
-                    },
-                    None => write.remove.push(name),
-                }
-                continue;
-            };
-            // groups keep their documents, also when removed
-            let stored_group = match stored {
-                Some(FieldValue::Group(group)) => Some(group),
-                _ => None,
-            };
-            let mut value = value.unwrap_or_else(|| FieldValue::Group(FieldValues::default()));
-            if let FieldValue::Group(group) = &mut value {
-                values::restore_docs(group_fields, group, None);
-            }
-            if let Err(e) = values::validate_value(field, &value) {
-                error(&name, e.to_string());
-                continue;
-            }
-            if let FieldValue::Group(group) = &mut value {
-                values::restore_docs(group_fields, group, stored_group);
-                if group.0.is_empty() {
-                    write.remove.push(name);
-                    continue;
-                }
-            }
-            write.set.0.insert(name, value);
-        }
         persons.extend(project_sections::person_ids(&write.set));
         for (file, path) in values::collect_refs(&write.set).files {
-            let upload = format!(
-                "{}/projects/{project_id}/uploads/{file}",
-                settings.data_path
-            );
-            if !tokio::fs::try_exists(&upload).await.unwrap_or(false) {
-                error(
-                    path.split('.').next().unwrap_or(&path),
+            if !tokio::fs::try_exists(uploads.join(file.to_string()))
+                .await
+                .unwrap_or(false)
+            {
+                errors.entry(section_id).or_default().insert(
+                    path.split('.').next().unwrap_or(&path).to_string(),
                     format!("unknown upload {file}"),
                 );
             }
         }
-        writes.push(write);
+        writes.push(SectionWrite {
+            id: section_id,
+            view: row.view,
+            write,
+        });
     }
     if !errors.is_empty() {
-        return Err(ViewsError::Invalid(errors));
+        return Err(ApiError::invalid_values(errors));
     }
     persons.sort();
     persons.dedup();
@@ -391,29 +286,170 @@ pub async fn patch_sections(
 
     let mut tx = pool.begin().await.map_err(DbError::from)?;
     let mut result = HashMap::new();
-    for write in writes {
+    for SectionWrite { id, view, write } in writes {
         let values = project_sections::write_values(
             &mut tx,
             project_id,
-            write.id,
+            id,
             &write.set,
             &write.remove,
             &layout,
         )
         .await?;
-        result.insert(write.id, values);
+        // answer with what the editor shows, like `get_section`
+        let values = match layout.view(&view) {
+            Some(view) => values::compatible_values(&view.fields, &values),
+            None => values,
+        };
+        result.insert(id, values);
     }
     tx.commit().await.map_err(DbError::from)?;
     crate::db::repositories::folders::touch_project_last_interaction(pool, project_id).await?;
+    Ok(result.into())
+}
 
-    // answer with what the editor shows, like `get_section`
-    for (id, values) in result.iter_mut() {
-        let row = project_sections::get(pool, project_id, *id).await?;
-        if let Some(view) = layout.view(&row.view) {
-            *values = values::compatible_values(&view.fields, values);
+/// What to do with a value that doesn't fit its section's view (any more)
+#[derive(Deserialize, Debug)]
+#[serde(rename_all = "snake_case", tag = "action")]
+pub enum OrphanedValueAction {
+    /// Delete the value (and the document of a block editor value)
+    Delete,
+    /// Append it as row `{key: name of the value, value: the value as text}` to the field with the
+    /// [`FieldRole::CustomFields`] role of the section's view
+    CustomField,
+    /// Move it to the field `field` of the section's view, which must hold the same kind of value
+    MoveTo { field: String },
+}
+
+/// POST /api/projects/<project_id>/sections/<section_id>/orphaned_values/<key>
+/// Resolves a value of the section that doesn't fit its view (see `orphaned_values` of
+/// [`get_section`]). Returns the section like [`get_section`].
+#[post(
+    "/api/projects/<_>/sections/<section_id>/orphaned_values/<key>",
+    data = "<action>"
+)]
+pub async fn resolve_orphaned_value(
+    section_id: &str,
+    key: &str,
+    action: Json<OrphanedValueAction>,
+    pool: &State<PgPool>,
+    settings: &State<Settings>,
+    websocket_manager: &State<Arc<WebsocketManager>>,
+    auth: AuthorizedProject,
+) -> APIResult<SectionValues> {
+    let pool = pool.inner();
+    let project_id = auth.id;
+    let section_id = Uuid::parse_str(section_id)?;
+    let layout = project_sections::layout_for(pool, project_id).await?;
+    let row = project_sections::get(pool, project_id, section_id).await?;
+    let view = layout
+        .view(&row.view)
+        .ok_or_else(|| conflict("the section doesn't fit the template any more"))?;
+    let value = values::incompatible_values(&view.fields, &row.values)
+        .0
+        .remove(key)
+        .ok_or(DbError::NotFound("orphaned value"))?;
+    let docs: Vec<Uuid> = values::collect_refs(&FieldValues(HashMap::from([(
+        key.to_string(),
+        value.clone(),
+    )])))
+    .docs
+    .into_iter()
+    .map(|(doc, _)| doc)
+    .collect();
+
+    let mut set = FieldValues::default();
+    match action.into_inner() {
+        OrphanedValueAction::Delete => {}
+        OrphanedValueAction::CustomField => {
+            if !docs.is_empty() {
+                return Err(conflict(
+                    "a document can't become a custom field, move it to a block editor instead",
+                ));
+            }
+            let (name, rows) = custom_fields_with(view, &row.values, key, &value)
+                .ok_or_else(|| conflict("the view has no field for custom fields"))?;
+            set.0.insert(name, rows);
+        }
+        OrphanedValueAction::MoveTo { field } => {
+            let target = values::find_field(&view.fields, &field)
+                .ok_or_else(|| bad_request(format!("unknown field `{field}`")))?;
+            if FieldValueKind::of_type(&target.field_type) != Some(FieldValueKind::from(&value)) {
+                return Err(bad_request(format!(
+                    "`{field}` doesn't hold values of type `{}`",
+                    FieldValueKind::from(&value)
+                )));
+            }
+            if matches!(target.field_type, FieldType::BlockEditor) {
+                return Err(conflict(
+                    "block editors have their own document, a document can't be moved into one",
+                ));
+            }
+            values::validate_value(target, &value).map_err(|e| {
+                ApiError::invalid_values(BTreeMap::from([(field.clone(), e.to_string())]))
+            })?;
+            set.0.insert(field, value);
         }
     }
-    Ok(result.into())
+
+    let mut tx = pool.begin().await.map_err(DbError::from)?;
+    let values = project_sections::write_values(
+        &mut tx,
+        project_id,
+        section_id,
+        &set,
+        &[key.to_string()],
+        &layout,
+    )
+    .await?;
+    tx.commit().await.map_err(DbError::from)?;
+    // a deleted block editor value takes its document with it
+    delete_docs(settings, websocket_manager, &docs).await;
+
+    Ok(SectionValues {
+        id: row.id,
+        view: row.view.clone(),
+        parent_id: row.parent_id,
+        values: values::compatible_values(&view.fields, &values),
+        orphaned_values: values::incompatible_values(&view.fields, &values),
+        persons: None,
+    }
+    .into())
+}
+
+/// The value of the field with the `CustomFields` role on the top level of `view` with the row
+/// `{key, value as text}` appended, with the name of that field
+fn custom_fields_with(
+    view: &crate::templates_editor::template::View,
+    stored: &FieldValues,
+    key: &str,
+    value: &FieldValue,
+) -> Option<(String, FieldValue)> {
+    let field = view
+        .fields
+        .iter()
+        .find(|field| field.role == Some(FieldRole::CustomFields))?;
+    // the role makes the field a list
+    let mut rows = match stored.0.get(&field.name) {
+        Some(FieldValue::List(rows)) => rows.clone(),
+        _ => vec![],
+    };
+    let text = match value {
+        FieldValue::Text(text) => text.clone(),
+        value => serde_json::to_value(value)
+            .ok()
+            .and_then(|json| json.get("value").cloned())
+            .map(|json| json.to_string())
+            .unwrap_or_default(),
+    };
+    rows.push(FieldValues(HashMap::from([
+        (
+            CUSTOM_FIELD_KEY.to_string(),
+            FieldValue::Text(key.to_string()),
+        ),
+        (CUSTOM_FIELD_VALUE.to_string(), FieldValue::Text(text)),
+    ])));
+    Some((field.name.clone(), FieldValue::List(rows)))
 }
 
 #[derive(Deserialize, Debug)]
@@ -433,15 +469,12 @@ pub async fn add_child(
     child: Json<NewChild>,
     pool: &State<PgPool>,
     auth: AuthorizedProject,
-) -> ViewsResult<TreeNode> {
+) -> APIResult<TreeNode> {
     let pool = pool.inner();
-    let parent_id = Uuid::parse_str(parent_id).map_err(ApiError::from)?;
+    let parent_id = Uuid::parse_str(parent_id)?;
     let layout = project_sections::layout_for(pool, auth.id).await?;
     let parent = project_sections::get(pool, auth.id, parent_id).await?;
-    let accepted = layout
-        .view(&parent.view)
-        .is_some_and(|view| view.addable_views.contains(&child.view));
-    if !accepted {
+    if !layout.accepts_child(&parent.view, &child.view) {
         return Err(bad_request(format!(
             "`{}` can't be added to `{}`",
             child.view, parent.view
@@ -456,28 +489,35 @@ pub async fn add_child(
     Ok(node(&layout, &section, None, false).into())
 }
 
-/// Whether the section is a child or doesn't fit the layout (any more), the sections that may be
-/// deleted
+/// Whether the section may be deleted: a child, or a section that doesn't fit the layout (any
+/// more) itself or below an ancestor that doesn't (like `orphaned` of [`TreeNode`])
 async fn deletable(
     pool: &PgPool,
     project_id: Uuid,
     layout: &TemplateLayout,
-    section: &project_sections::StoredSection,
+    section: project_sections::StoredSection,
 ) -> Result<bool, DbError> {
-    let parent_view = match section.parent_id {
-        Some(parent_id) => Some(
-            project_sections::get(pool, project_id, parent_id)
-                .await?
-                .view,
-        ),
-        None => None,
-    };
-    let placement = match (&section.slot, &parent_view) {
-        (None, _) => return Ok(true),
-        (Some(slot), None) => Placement::Root { slot },
-        (Some(slot), Some(parent_view)) => Placement::Sub { parent_view, slot },
-    };
-    Ok(values::orphaned(layout, &section.view, placement))
+    let mut section = section;
+    loop {
+        if section.slot.is_none() {
+            return Ok(true);
+        }
+        let parent = match section.parent_id {
+            Some(parent_id) => Some(project_sections::get(pool, project_id, parent_id).await?),
+            None => None,
+        };
+        let placement = Placement::of(
+            section.slot.as_deref(),
+            parent.as_ref().map(|parent| parent.view.as_str()),
+        );
+        if values::orphaned(layout, &section.view, placement) {
+            return Ok(true);
+        }
+        match parent {
+            Some(parent) => section = parent,
+            None => return Ok(false),
+        }
+    }
 }
 
 /// DELETE /api/projects/<project_id>/sections/<section_id>
@@ -490,12 +530,12 @@ pub async fn delete_section(
     settings: &State<Settings>,
     websocket_manager: &State<Arc<WebsocketManager>>,
     auth: AuthorizedProject,
-) -> ViewsResult<()> {
+) -> APIResult<()> {
     let pool = pool.inner();
-    let section_id = Uuid::parse_str(section_id).map_err(ApiError::from)?;
+    let section_id = Uuid::parse_str(section_id)?;
     let layout = project_sections::layout_for(pool, auth.id).await?;
     let section = project_sections::get(pool, auth.id, section_id).await?;
-    if !deletable(pool, auth.id, &layout, &section).await? {
+    if !deletable(pool, auth.id, &layout, section).await? {
         return Err(conflict(
             "sections required by the template can't be deleted",
         ));
@@ -535,12 +575,12 @@ pub async fn move_section(
     target: Json<MoveTarget>,
     pool: &State<PgPool>,
     auth: AuthorizedProject,
-) -> ViewsResult<()> {
+) -> APIResult<()> {
     let pool = pool.inner();
-    let section_id = Uuid::parse_str(section_id).map_err(ApiError::from)?;
+    let section_id = Uuid::parse_str(section_id)?;
     let layout = project_sections::layout_for(pool, auth.id).await?;
     let section = project_sections::get(pool, auth.id, section_id).await?;
-    if !section.is_child() {
+    if section.slot.is_some() {
         return Err(conflict("only added sections can be moved"));
     }
     let parent_id = match &*target {
@@ -551,10 +591,7 @@ pub async fn move_section(
         MoveTarget::ChildOf(parent_id) => *parent_id,
     };
     let parent = project_sections::get(pool, auth.id, parent_id).await?;
-    let accepted = layout
-        .view(&parent.view)
-        .is_some_and(|view| view.addable_views.contains(&section.view));
-    if !accepted {
+    if !layout.accepts_child(&parent.view, &section.view) {
         return Err(bad_request(format!(
             "`{}` can't be moved into `{}`",
             section.view, parent.view
@@ -583,7 +620,7 @@ mod integration_tests {
     use argon2::password_hash::SaltString;
     use argon2::password_hash::rand_core::OsRng;
     use argon2::{Argon2, PasswordHasher};
-    use rocket::http::ContentType;
+    use rocket::http::{ContentType, Status};
     use rocket::local::asynchronous::Client;
     use rocket_dyn_templates::Template;
     use serde_json::{Value, json};
@@ -640,6 +677,10 @@ mod integration_tests {
                     add_child,
                     delete_section,
                     move_section,
+                    resolve_orphaned_value,
+                    crate::projects::api::upload_to_project,
+                    crate::projects::api::get_project_upload,
+                    crate::projects::api::delete_project_upload,
                 ],
             );
         let client = Client::tracked(rocket).await.unwrap();
@@ -763,7 +804,7 @@ mod integration_tests {
             )
             .await;
         assert_eq!(status, Status::UnprocessableEntity);
-        let errors = &body["errors"][first_id];
+        let errors = &body["error"]["InvalidValues"][first_id];
         assert!(errors["content"].is_string() && errors["language"].is_string());
         assert!(errors["title"].is_null());
 
@@ -926,6 +967,51 @@ mod integration_tests {
             .find(|node| node["view"] == "article")
             .unwrap();
         assert_eq!(article["orphaned"], true);
+        Ok(())
+    }
+
+    #[sqlx::test]
+    async fn uploads_are_limited_to_the_project_team(pool: PgPool) -> sqlx::Result<()> {
+        let w = world(pool).await;
+        let other_team: Uuid =
+            sqlx::query_scalar("INSERT INTO teams (name) VALUES ('Other') RETURNING id")
+                .fetch_one(&w.pool)
+                .await?;
+        let foreign = Uuid::new_v4();
+        projects::insert(&w.pool, foreign, "Foreign", None, None, None, other_team)
+            .await
+            .unwrap();
+        let file = Uuid::new_v4().to_string();
+        for project in [w.project, foreign] {
+            let dir = w.settings.project_uploads_dir(project);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(&file), b"image").unwrap();
+        }
+        let url = |project: Uuid, file: &str| format!("/api/projects/{project}/uploads/{file}");
+
+        let own = w.client.get(url(w.project, &file)).dispatch().await;
+        assert_eq!(own.status(), Status::Ok);
+        for response in [
+            w.client.get(url(foreign, &file)).dispatch().await,
+            w.client.delete(url(foreign, &file)).dispatch().await,
+            w.client
+                .post(format!("/api/projects/{foreign}/uploads"))
+                .header(ContentType::FormData)
+                .dispatch()
+                .await,
+        ] {
+            assert_eq!(response.status(), Status::NotFound);
+        }
+        assert!(w.settings.project_uploads_dir(foreign).join(&file).exists());
+
+        // only plain file names of the project's own upload directory
+        let escape = w
+            .client
+            .get(url(w.project, "..%2F..%2Fsecret"))
+            .dispatch()
+            .await;
+        assert_eq!(escape.status(), Status::NotFound);
+        let _ = std::fs::remove_dir_all(&w.settings.data_path);
         Ok(())
     }
 }

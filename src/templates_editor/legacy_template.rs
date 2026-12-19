@@ -41,7 +41,6 @@ pub const CSL_STYLE: &str = "csl_style";
 pub const CSL_LANGUAGE: &str = "csl_language";
 pub const COVER_IMAGE: &str = "cover_image";
 pub const BACKCOVER_IMAGE: &str = "backcover_image";
-pub const ADD_SOFT_HYPHENS: &str = "add_soft_hyphens";
 
 pub const TOC_TITLE_SUBTITLE_OVERRIDE: &str = "toc_title_subtitle_override";
 pub const LANGUAGE: &str = "language";
@@ -61,9 +60,8 @@ pub const IDENTIFIER_TYPE: &str = "type";
 pub const IDENTIFIER_VALUE: &str = "value";
 /// Field of a `css_classes` row
 pub const CSS_CLASS: &str = "class";
-/// Fields of a `custom_fields` row
-pub const CUSTOM_FIELD_KEY: &str = "key";
-pub const CUSTOM_FIELD_VALUE: &str = "value";
+/// Fields of a `custom_fields` row, see [`FieldRole::CustomFields`]
+pub use crate::templates_editor::template::{CUSTOM_FIELD_KEY, CUSTOM_FIELD_VALUE};
 
 /// Options of the `type` of an identifier, the snake_case names of
 /// [`vb_exchange::projects::IdentifierType`] (`Other` is stored as free text)
@@ -154,7 +152,7 @@ fn identifiers() -> Field {
 }
 
 fn custom_fields() -> Field {
-    field(
+    let field = field(
         CUSTOM_FIELDS,
         "Custom fields",
         FieldType::List {
@@ -172,7 +170,8 @@ fn custom_fields() -> Field {
             min_rows: None,
             max_rows: None,
         },
-    )
+    );
+    with_role(field, FieldRole::CustomFields)
 }
 
 fn upload(name: &str, label: &str) -> Field {
@@ -212,6 +211,7 @@ pub fn legacy_layout() -> TemplateLayout {
             persons(EDITORS, "Editors"),
             with_role(field(WEB_URL, "Web URL", FieldType::Url), FieldRole::WebUrl),
             identifiers(),
+            with_role(text(DOI, "DOI"), FieldRole::Doi),
             with_role(
                 field(PUBLISHED, "Published", FieldType::Date),
                 FieldRole::Published,
@@ -269,8 +269,14 @@ pub fn legacy_layout() -> TemplateLayout {
         SETTINGS_VIEW,
         "Settings",
         vec![
-            field(TOC_ENABLED, "Table of contents", FieldType::Checkbox),
-            field(CSL_STYLE, "Citation style", FieldType::CslStyle),
+            with_role(
+                field(TOC_ENABLED, "Table of contents", FieldType::Checkbox),
+                FieldRole::TableOfContents,
+            ),
+            with_role(
+                field(CSL_STYLE, "Citation style", FieldType::CslStyle),
+                FieldRole::CslStyle,
+            ),
             with_role(
                 field(
                     CSL_LANGUAGE,
@@ -281,10 +287,6 @@ pub fn legacy_layout() -> TemplateLayout {
             ),
             upload(COVER_IMAGE, "Cover image"),
             upload(BACKCOVER_IMAGE, "Back cover image"),
-            with_role(
-                field(ADD_SOFT_HYPHENS, "Add soft hyphens", FieldType::Checkbox),
-                FieldRole::SoftHyphens,
-            ),
         ],
         &[],
     );
@@ -372,27 +374,16 @@ pub fn legacy_layout() -> TemplateLayout {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::templates_editor::template::TemplateData;
-    use std::collections::HashMap;
-
-    fn template() -> TemplateData {
-        TemplateData {
-            name: "legacy".to_string(),
-            description: String::new(),
-            export_formats: HashMap::new(),
-            layout: legacy_layout(),
-        }
-    }
 
     #[test]
     fn legacy_layout_is_valid() {
-        assert_eq!(template().validate(), Ok(()));
+        assert_eq!(legacy_layout().validate(), Ok(()));
     }
 
     #[test]
     fn legacy_layout_survives_serde() {
-        let json = serde_json::to_value(template()).unwrap();
-        let parsed: TemplateData = serde_json::from_value(json.clone()).unwrap();
+        let json = serde_json::to_value(legacy_layout()).unwrap();
+        let parsed: TemplateLayout = serde_json::from_value(json.clone()).unwrap();
         assert_eq!(serde_json::to_value(parsed).unwrap(), json);
         assert_eq!(
             parsed_root_views(&json),

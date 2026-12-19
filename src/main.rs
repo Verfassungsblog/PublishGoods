@@ -331,6 +331,7 @@ fn app_routes() -> Vec<rocket::Route> {
         projects::api::views::add_child,
         projects::api::views::delete_section,
         projects::api::views::move_section,
+        projects::api::views::resolve_orphaned_value,
         projects::api::patch::patch_project,
         projects::api::list_templates,
         projects::api::list_project_templates,

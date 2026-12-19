@@ -1,18 +1,12 @@
-use crate::storage::project_storage::current::Bibliography;
+//! Rendering of the blocks of block editor documents into HTML: citations, footnotes, endnotes,
+//! custom styles and images.
+
 use crate::storage::project_storage::sections::content::current::{BlockData, NewContentBlock};
-use crate::utils::csl::CslData;
 use base64::Engine;
 use base64::engine::general_purpose;
-use hayagriva::BibliographyDriver;
-use hayagriva::BibliographyRequest;
-use hayagriva::CitationItem;
-use hayagriva::CitationRequest;
-use hayagriva::citationberg::LocaleCode;
 use html5ever::tendril::{StrTendril, TendrilSink};
 use html5ever::{ParseOpts, QualName, parse_document, parse_fragment, serialize};
-use hyphenation::{Hyphenator, Load, Standard};
 use image::{DynamicImage, ImageOutputFormat};
-use language::Language;
 use markup5ever::interface::{NodeOrText, TreeSink};
 use markup5ever::{Attribute, local_name, ns};
 use markup5ever_rcdom::{Handle, NodeData, RcDom, SerializableHandle};
@@ -21,299 +15,13 @@ use std::io::Cursor;
 use std::path::Path;
 use vb_exchange::projects::PreparedContentBlock;
 
-/// Renders formatted citation strings for all bibliography entries in a project according to the current CSL style and language settings.
-///
-/// This function iterates over all bibliography entries from the provided `project` data,
-/// collecting them into a Hayagriva library. It determines the correct CSL style and locale from the
-/// project's settings or falls back to default values from `csl_data` as necessary. For each entry,
-/// it then generates a formatted citation string using the determined CSL style and locale, writing
-/// the output as HTML.
-///
-/// The resulting citations are returned as a `HashMap` mapping each citation key (as a `String`)
-/// to its rendered HTML representation (as a `String`).
-///
-/// # Parameters
-/// - `project`: Reference to the loaded project data, which includes bibliography entries and citation style settings.
-/// - `csl_data`: Shared reference to the loaded CSL style and locale data used for formatting citations.
-///
-/// # Returns
-/// A `HashMap` containing for each citation key its rendered citation as a HTML `String`.
-///
-/// # Warnings
-/// - If a CSL style specified in the project settings cannot be found, a fallback style is used and a warning is logged.
-/// - If any citations exist without a matching entry, a warning is logged for them.
-///
-/// # Panics
-/// - Panics if no CSL style is available in `csl_data`.
-/// For a bibliography with the CSL style `style` (the first available style if `None` or
-/// unknown) and the locale `locale` (`en-us` if `None`).
-pub fn render_citations_with(
-    bibliography: &Bibliography,
-    style: Option<&str>,
-    locale: Option<&str>,
-    csl_data: &CslData,
-) -> HashMap<String, String> {
-    //TODO: remove unused citation entrys to avoid bibliography entries with no citations
-    let mut driver: BibliographyDriver<hayagriva::Entry> = BibliographyDriver::new();
-    let mut res = HashMap::new();
-
-    let mut keys = Vec::new();
-    let mut library = hayagriva::Library::new();
-    for (key, _) in bibliography.entries.iter() {
-        if let Some(entry) = bibliography.get_entry_as_hayagriva(key) {
-            library.push(&entry);
-            keys.push(key.to_string());
-        }
-    }
-
-    let mut items = Vec::new();
-    for entry in library.iter() {
-        items.push(CitationItem::with_entry(entry));
-    }
-
-    let first_style = || {
-        csl_data
-            .styles
-            .iter()
-            .next()
-            .expect("No CSL styles found")
-            .1
-    };
-    let style = match style {
-        None => first_style(),
-        Some(style) => match csl_data.styles.get(style) {
-            None => {
-                eprintln!(
-                    "Couldn't find CSL style with id {}, using first csl style",
-                    style
-                );
-                first_style()
-            }
-            Some(style) => style,
-        },
-    };
-
-    for entry in items {
-        driver.citation(CitationRequest::from_items(
-            vec![entry],
-            style,
-            csl_data.locales.as_slice(),
-        ));
-    }
-
-    let csl_locale = LocaleCode(locale.unwrap_or("en-us").to_string());
-
-    let result = driver.finish(BibliographyRequest {
-        style,
-        locale: Some(csl_locale),
-        locale_files: csl_data.locales.as_slice(),
-    });
-
-    for (i, citation) in result.citations.iter().enumerate() {
-        if let Some(key) = keys.get(i) {
-            // Render citation explicitly as HTML using Hayagriva's writer
-            let mut content = String::new();
-            if let Err(e) = citation
-                .citation
-                .write_buf(&mut content, hayagriva::BufWriteFormat::Html)
-            {
-                eprintln!("Failed to render citation as HTML for key {}: {}", key, e);
-            }
-            res.insert(key.clone(), content);
-        } else {
-            eprintln!(
-                "Citation with index {} has no corresponding bibliography entry",
-                i
-            );
-        }
-    }
-    res
-}
-
-/// Returns the hyphenation dictionary for the given language, if available.
-///
-/// The function attempts to map the provided `Language` enum variant to its corresponding
-/// `hyphenation::Language` variant. If a supported mapping is found, it loads and returns
-/// the hyphenation dictionary using `Standard::from_embedded`.  
-/// If the language is not supported, `None` is returned.
-///
-/// # Arguments
-/// * `language` - A reference to a `Language` enum variant indicating the language for which
-///   the hyphenation dictionary should be retrieved.
-///
-/// # Returns
-/// An `Option<Standard>` instance containing the hyphenation dictionary if available,
-/// or `None` if the language has no hyphenation support.
-///
-pub(crate) fn get_hyphenation_dict(language: &Language) -> Option<Standard> {
-    let lang = match language {
-        Language::AfZa => Some(hyphenation::Language::Afrikaans),
-        Language::SqAl => Some(hyphenation::Language::Albanian),
-        Language::HyAm => Some(hyphenation::Language::Armenian),
-        Language::AsIn => Some(hyphenation::Language::Assamese),
-        Language::EuEs => Some(hyphenation::Language::Basque),
-        Language::BeBy => Some(hyphenation::Language::Belarusian),
-        Language::BnBd => Some(hyphenation::Language::Bengali),
-        Language::BnIn => Some(hyphenation::Language::Bengali),
-        Language::CaEs => Some(hyphenation::Language::Catalan),
-        Language::CaEsValencia => Some(hyphenation::Language::Catalan),
-        Language::ZhCn => Some(hyphenation::Language::Chinese),
-        Language::ZhHk => Some(hyphenation::Language::Chinese),
-        Language::ZhMo => Some(hyphenation::Language::Chinese),
-        Language::ZhSg => Some(hyphenation::Language::Chinese),
-        Language::ZhTw => Some(hyphenation::Language::Chinese),
-        Language::HrBa => Some(hyphenation::Language::Croatian),
-        Language::HrHr => Some(hyphenation::Language::Croatian),
-        Language::CsCz => Some(hyphenation::Language::Czech),
-        Language::DaDk => Some(hyphenation::Language::Danish),
-        Language::NlNl => Some(hyphenation::Language::Dutch),
-        Language::NlBe => Some(hyphenation::Language::Dutch),
-        Language::EnGb => Some(hyphenation::Language::EnglishGB),
-        Language::EnUs => Some(hyphenation::Language::EnglishUS),
-        Language::EtEe => Some(hyphenation::Language::Estonian),
-        Language::FiFi => Some(hyphenation::Language::Finnish),
-        Language::Fr029
-        | Language::FrBe
-        | Language::FrCa
-        | Language::FrCd
-        | Language::FrCh
-        | Language::FrCi
-        | Language::FrCm
-        | Language::FrFr
-        | Language::FrHt
-        | Language::FrLu
-        | Language::FrMa
-        | Language::FrMc
-        | Language::FrMl
-        | Language::FrRe
-        | Language::FrSn => Some(hyphenation::Language::French),
-        Language::GlEs => Some(hyphenation::Language::Galician),
-        Language::KaGe => Some(hyphenation::Language::Georgian),
-        Language::DeDe | Language::DeAt | Language::DeLi | Language::DeLu => {
-            Some(hyphenation::Language::German1996)
-        }
-        Language::DeCh => Some(hyphenation::Language::GermanSwiss),
-        Language::GuIn => Some(hyphenation::Language::Gujarati),
-        Language::HiIn => Some(hyphenation::Language::Hindi),
-        Language::HuHu => Some(hyphenation::Language::Hungarian),
-        Language::IsIs => Some(hyphenation::Language::Icelandic),
-        Language::IdId => Some(hyphenation::Language::Indonesian),
-        Language::GaIe => Some(hyphenation::Language::Irish),
-        Language::ItCh | Language::ItIt => Some(hyphenation::Language::Italian),
-        Language::KnIn => Some(hyphenation::Language::Kannada),
-        Language::LaVa => Some(hyphenation::Language::Latin),
-        Language::LvLv => Some(hyphenation::Language::Latvian),
-        Language::LtLt => Some(hyphenation::Language::Lithuanian),
-        Language::MkMk => Some(hyphenation::Language::Macedonian),
-        Language::MlIn => Some(hyphenation::Language::Malayalam),
-        Language::MrIn => Some(hyphenation::Language::Marathi),
-        Language::MnMn | Language::MnMongMn => Some(hyphenation::Language::Mongolian),
-        Language::NbNo => Some(hyphenation::Language::NorwegianBokmal),
-        Language::NnNo => Some(hyphenation::Language::NorwegianNynorsk),
-        Language::OcFr => Some(hyphenation::Language::Occitan),
-        Language::OrIn => Some(hyphenation::Language::Oriya),
-        Language::PaIn | Language::PaArabPk => Some(hyphenation::Language::Panjabi),
-        Language::PlPl => Some(hyphenation::Language::Polish),
-        Language::PtPt | Language::PtBr => Some(hyphenation::Language::Portuguese),
-        Language::RoMd | Language::RoRo => Some(hyphenation::Language::Romanian),
-        Language::RmCh => Some(hyphenation::Language::Romansh),
-        Language::RuMd | Language::RuRu => Some(hyphenation::Language::Russian),
-        Language::SaIn => Some(hyphenation::Language::Sanskrit),
-        Language::SrCyrlBa | Language::SrCyrlMe | Language::SrCyrlRs => {
-            Some(hyphenation::Language::SerbianCyrillic)
-        }
-        Language::SkSk => Some(hyphenation::Language::Slovak),
-        Language::SlSi => Some(hyphenation::Language::Slovenian),
-        Language::Es419
-        | Language::EsAr
-        | Language::EsBo
-        | Language::EsCl
-        | Language::EsCo
-        | Language::EsCr
-        | Language::EsCu
-        | Language::EsDo
-        | Language::EsEc
-        | Language::EsEs
-        | Language::EsGt
-        | Language::EsHn
-        | Language::EsMx
-        | Language::EsNi
-        | Language::EsPa
-        | Language::EsPe
-        | Language::EsPr
-        | Language::EsPy
-        | Language::EsSv
-        | Language::EsUs
-        | Language::EsUy
-        | Language::EsVe => Some(hyphenation::Language::Spanish),
-        Language::SvFi | Language::SvSe => Some(hyphenation::Language::Swedish),
-        Language::TaIn | Language::TaLk => Some(hyphenation::Language::Tamil),
-        Language::TeIn => Some(hyphenation::Language::Telugu),
-        Language::ThTh => Some(hyphenation::Language::Thai),
-        Language::TrTr => Some(hyphenation::Language::Turkish),
-        Language::TkTm => Some(hyphenation::Language::Turkmen),
-        Language::UkUa => Some(hyphenation::Language::Ukrainian),
-        Language::HsbDe => Some(hyphenation::Language::Uppersorbian),
-        Language::CyGb => Some(hyphenation::Language::Welsh),
-        _ => None,
-    };
-    lang.map(|lang| Standard::from_embedded(lang).unwrap())
-}
-
-/// Hyphenates each word in the provided text using the given hyphenation dictionary,
-/// inserting soft hyphens (`\u{00ad}`) at appropriate positions.
-///
-/// Words that appear to be part of HTML tags or contain certain special characters
-/// (`<`, `>`, `=`, `&`) are excluded from hyphenation and copied verbatim to the output.
-/// The function preserves whitespace between words.
-///
-/// # Arguments
-/// * `text` - The input text as a String, containing words to hyphenate.
-/// * `dict` - A reference to a hyphenation dictionary implementing `hyphenation::Standard`.
-///
-/// # Returns
-/// A new String with hyphenation applied, containing soft hyphens in the hyphenated positions
-/// for eligible words.
-pub fn hyphenate_text(text: String, dict: &hyphenation::Standard) -> String {
-    let mut res = String::new();
-    let mut word_iter = text.split_whitespace().peekable();
-    while let Some(word) = word_iter.next() {
-        if word.starts_with("class=\"")
-            || word.contains("<")
-            || word.contains(">")
-            || word.contains("=")
-            || word.contains("&")
-        {
-            res.push_str(&format!("{} ", word));
-            continue;
-        }
-        let hyphenated = dict.hyphenate(word);
-
-        let mut word_res = String::new();
-        let mut iter = hyphenated.into_iter().segments().peekable();
-        while let Some(segment) = iter.next() {
-            word_res.push_str(segment);
-            if iter.peek().is_some() {
-                word_res.push('\u{00ad}');
-            }
-        }
-
-        res.push_str(&word_res);
-        if word_iter.peek().is_some() {
-            res.push(' ');
-        }
-    }
-    res
-}
-
 /// Renders a content block into an HTML string wrapped within a `PreparedContentBlock`.
 ///
 /// Accepts the content block structure, a mutable storage for endnotes,
-/// a dictionary for text processing, citation mapping, the associated project ID,
-/// and a flag to optionally add soft hyphens during rendering.
+/// citation mapping and the directory of the uploaded images.
 ///
 /// The rendering logic varies depending on the `BlockData` variant of the input block:
-/// - For paragraphs, outputs formatted text with optional soft hyphens and processes endnotes and citations.
+/// - For paragraphs, outputs formatted text and processes endnotes and citations.
 /// - For headings, wraps rendered text in the appropriate heading tag and level.
 /// - For raw HTML, includes the provided HTML string as-is.
 /// - For lists, renders the items as an ordered or unordered list, processing content as plain text.
@@ -326,19 +34,15 @@ pub fn hyphenate_text(text: String, dict: &hyphenation::Standard) -> String {
 /// # Arguments
 /// * `block` - The content block to be rendered.
 /// * `endnote_storage` - A mutable vector for endnote references, used in paragraph and text blocks.
-/// * `dict` - Dictionary used for text rendering and possible hyphenation.
 /// * `citation_bib` - Mapping for citations occurring in the content.
 /// * `uploads_dir` - Directory containing the uploaded image files.
-/// * `add_soft_hyphens` - If true, optionally insert soft hyphens in rendered text for hyphenation if vivliostyle is used (weasyprint supports hyphenation out of the box).
 ///
 /// Returns a `PreparedContentBlock` containing the HTML string and associated metadata.
 pub async fn render_content_block(
     block: NewContentBlock,
     endnote_storage: &mut Vec<(uuid::Uuid, String)>,
-    dict: &Standard,
     citation_bib: &HashMap<String, String>,
     uploads_dir: &Path,
-    add_soft_hyphens: bool,
 ) -> PreparedContentBlock {
     let css_classes_raw = block.css_classes.join(" ");
     let css_classes = if !block.css_classes.is_empty() {
@@ -352,14 +56,7 @@ pub async fn render_content_block(
                 "<p id='{}' {}>{}</p>",
                 block.id,
                 css_classes,
-                render_text(
-                    text,
-                    endnote_storage,
-                    dict,
-                    citation_bib,
-                    add_soft_hyphens,
-                    CitationType::Endnote
-                )
+                render_text(text, endnote_storage, citation_bib, CitationType::Endnote)
             )
         }
         BlockData::Heading { text, level } => {
@@ -368,14 +65,7 @@ pub async fn render_content_block(
                 level,
                 block.id,
                 css_classes,
-                render_text(
-                    text,
-                    endnote_storage,
-                    dict,
-                    citation_bib,
-                    add_soft_hyphens,
-                    CitationType::Endnote
-                ),
+                render_text(text, endnote_storage, citation_bib, CitationType::Endnote),
                 level
             )
         }
@@ -386,14 +76,7 @@ pub async fn render_content_block(
                 res.push_str(&format!(
                     "<li id='{}'>{}</li>",
                     block.id,
-                    render_text(
-                        item,
-                        endnote_storage,
-                        dict,
-                        citation_bib,
-                        add_soft_hyphens,
-                        CitationType::Endnote
-                    )
+                    render_text(item, endnote_storage, citation_bib, CitationType::Endnote)
                 ));
             }
             if style == "ordered" {
@@ -412,20 +95,11 @@ pub async fn render_content_block(
                 block.id,
                 alignment,
                 css_classes_raw,
-                render_text(
-                    text,
-                    endnote_storage,
-                    dict,
-                    citation_bib,
-                    add_soft_hyphens,
-                    CitationType::Endnote
-                ),
+                render_text(text, endnote_storage, citation_bib, CitationType::Endnote),
                 render_text(
                     caption,
                     endnote_storage,
-                    dict,
                     citation_bib,
-                    add_soft_hyphens,
                     CitationType::Endnote
                 )
             )
@@ -500,7 +174,7 @@ fn image_to_base64(img: &DynamicImage) -> Option<String> {
     Some(format!("data:image/png;base64,{}", res_base64))
 }
 
-/// Renders a text string into HTML, handling citations, footnotes, endnotes, and optional soft hyphens.
+/// Renders a text string into HTML, handling citations, footnotes and endnotes.
 ///
 /// This function performs the following steps on the input text:
 /// 1. Converts inline citations (in the form `<citation data-key="...">C</citation>`) into endnote placeholders,
@@ -509,15 +183,11 @@ fn image_to_base64(img: &DynamicImage) -> Option<String> {
 /// 2. Processes elements marked as footnotes or endnotes by replacing `<span>` tags with corresponding HTML for footnotes
 ///    or endnotes. Endnotes are appended to `endnote_storage` with a generated UUID and their content.
 /// 3. Transforms custom inline-style and class tags (`<customstyle>`) into `<span>` elements, including inline CSS and classes.
-/// 4. After all transformations, the function optionally performs soft hyphenation on the final HTML text if
-///    `add_soft_hyphens` is set to true, using the given hyphenation `dict`.
 ///
 /// # Arguments
 /// * `text` - The input text, potentially containing special markers for citations, footnotes, endnotes, and styles.
 /// * `endnote_storage` - Mutable reference to a vector that will be populated with UUIDs and contents of endnotes processed from the text.
-/// * `dict` - Hyphenation dictionary used for soft hyphenation if `add_soft_hyphens` is true.
 /// * `citation_bib` - Bibliography mapping citation keys to citation strings, used for rendering citations found in the text.
-/// * `add_soft_hyphens` - Flag indicating if soft hyphens should be conditionally inserted for hyphenation in the output.
 /// * `citations_as_footnote` - Flag indicating if citations should be rendered as foot- or endnote
 ///
 /// # Returns
@@ -532,9 +202,7 @@ fn image_to_base64(img: &DynamicImage) -> Option<String> {
 pub fn render_text(
     text: String,
     endnote_storage: &mut Vec<(uuid::Uuid, String)>,
-    dict: &Standard,
     citation_bib: &HashMap<String, String>,
-    add_soft_hyphens: bool,
     citations_as: CitationType,
 ) -> String {
     if let Ok(dom) = parse_document(RcDom::default(), ParseOpts::default())
@@ -700,16 +368,7 @@ pub fn render_text(
         }
 
         let html = serialize_dom(dom);
-        return match html {
-            Ok(html) => {
-                if add_soft_hyphens {
-                    hyphenate_text(html, dict)
-                } else {
-                    html
-                }
-            }
-            Err(_error) => "".to_string(),
-        };
+        return html.unwrap_or_default();
     }
     "".to_string()
 }
@@ -1019,21 +678,13 @@ mod tests {
 
         // Prepare minimal inputs
         let mut endnotes: Vec<(uuid::Uuid, String)> = Vec::new();
-        let dict = Standard::from_embedded(hyphenation::Language::EnglishUS).unwrap();
         let mut citation_bib = HashMap::new();
         citation_bib.insert(
             String::from("5136e861-cb95-47d6-8236-a892aee6850c"),
             String::from("RenderedCitation"),
         );
 
-        let _rendered = render_text(
-            html,
-            &mut endnotes,
-            &dict,
-            &citation_bib,
-            false,
-            CitationType::Endnote,
-        );
+        let _rendered = render_text(html, &mut endnotes, &citation_bib, CitationType::Endnote);
 
         assert_eq!(endnotes.len(), 1, "Exactly one endnote should be created");
         let (_id, content) = &endnotes[0];

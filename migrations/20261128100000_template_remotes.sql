@@ -24,7 +24,7 @@ CREATE TYPE git_operation AS ENUM ('push', 'pull');
 -- Only the newest 5 entries per template are kept, see prune_template_git_log.
 CREATE TABLE template_git_log
 (
-    id          bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    id          uuid PRIMARY KEY DEFAULT gen_random_uuid(),
     template_id uuid          NOT NULL
         CONSTRAINT template_git_log_template_remotes_template_id_fk
             REFERENCES template_remotes ON UPDATE CASCADE ON DELETE CASCADE,
@@ -32,10 +32,11 @@ CREATE TABLE template_git_log
     success     boolean       NOT NULL,
     -- why the operation failed, for the user
     message     text,
-    created_at  timestamptz   NOT NULL DEFAULT now()
+    -- the time of the insert itself (not of its transaction), so the entries keep their order
+    created_at  timestamptz   NOT NULL DEFAULT clock_timestamp()
 );
 
-CREATE INDEX template_git_log_template_id_index ON template_git_log (template_id, id DESC);
+CREATE INDEX template_git_log_template_id_index ON template_git_log (template_id, created_at DESC, id);
 
 CREATE FUNCTION prune_template_git_log() RETURNS trigger
     LANGUAGE plpgsql AS
@@ -45,7 +46,7 @@ BEGIN
     WHERE template_id = NEW.template_id
       AND id NOT IN (SELECT id FROM template_git_log
                      WHERE template_id = NEW.template_id
-                     ORDER BY id DESC
+                     ORDER BY created_at DESC, id
                      LIMIT 5);
     RETURN NULL;
 END

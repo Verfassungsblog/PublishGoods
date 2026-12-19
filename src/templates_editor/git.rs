@@ -166,19 +166,30 @@ impl From<tokio::task::JoinError> for GitError {
     }
 }
 
-/// The part of a template that lives in the database, as committed to `template.json`.
-/// Leaves out `version` (changes on every edit), `owner_team_id` (internal) and `id` (differs
-/// between instances sharing a repository through a remote, which would otherwise rewrite the
-/// file back and forth), and orders the export formats, so the file only changes when the
-/// template actually does.
-#[derive(serde::Serialize)]
-struct TemplateSnapshot<'a> {
-    name: &'a str,
-    description: &'a str,
-    export_formats: BTreeMap<&'a str, &'a ExportFormat>,
-    /// `None` until the template is migrated to v2
-    #[serde(skip_serializing_if = "Option::is_none")]
-    layout: Option<&'a TemplateLayout>,
+/// The content of `template.json` ([`METADATA_FILE`]): the part of a template that lives in the
+/// database. Written by [`snapshot`], applied to the database by pulls (see
+/// `remote::read_metadata`). Leaves out `version` (changes on every edit), `owner_team_id`
+/// (internal) and `id` (differs between instances sharing a repository through a remote, which
+/// would otherwise rewrite the file back and forth); unknown fields, like the `id` older
+/// snapshots have, are ignored.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct TemplateFile {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    /// Written ordered by slug, so the file only changes with its content
+    #[serde(default, serialize_with = "ordered")]
+    pub export_formats: HashMap<String, ExportFormat>,
+    /// `None` in snapshots from before v2: a pull keeps the template's layout
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout: Option<TemplateLayout>,
+}
+
+fn ordered<S: serde::Serializer>(
+    formats: &HashMap<String, ExportFormat>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serde::Serialize::serialize(&formats.iter().collect::<BTreeMap<_, _>>(), serializer)
 }
 
 /// Records the current state of the template in its repository, as a commit with `message`.
@@ -218,7 +229,7 @@ async fn try_commit(
 ) -> Result<Option<Oid>, GitError> {
     let template = templates::get(pool, template_id).await?;
     let layout = templates::get_layout(pool, template_id).await?;
-    let json = snapshot(&template, layout.as_ref())?;
+    let json = snapshot(&template, &layout)?;
     let workdir = settings.template_dir(template_id);
     let git_dir = settings.template_git_dir(template_id);
     let config = CommitConfig::new(settings);
@@ -236,17 +247,13 @@ async fn try_commit(
 /// until the template is migrated to v2.
 pub(super) fn snapshot(
     template: &templates::Template,
-    layout: Option<&TemplateLayout>,
+    layout: &TemplateLayout,
 ) -> Result<String, GitError> {
-    let snapshot = TemplateSnapshot {
-        name: &template.name,
-        description: &template.description,
-        export_formats: template
-            .export_formats
-            .iter()
-            .map(|(slug, format)| (slug.as_str(), format))
-            .collect(),
-        layout,
+    let snapshot = TemplateFile {
+        name: template.name.clone(),
+        description: template.description.clone(),
+        export_formats: template.export_formats.clone(),
+        layout: Some(layout.clone()),
     };
     Ok(serde_json::to_string_pretty(&snapshot)?)
 }

@@ -8,18 +8,19 @@
 //! [`ProjectViews`] of that layout. Section contents stay where they are: a section keeps its id,
 //! and its `content` field references the existing CRDT file (see `db::section_content`).
 //!
-//! Runs at startup (see `main.rs`) and is idempotent: a project is converted once, when it has
-//! no `project_sections` yet. Since then the old tables are read only.
+//! Runs at startup (see `main.rs`) and is idempotent: a project is converted once, marked by
+//! `projects.v2_migrated`. Since then the old tables are read only.
 
 use crate::db::repositories::{DbError, project_sections, projects, sections, templates};
+use crate::import::processing::custom_field_rows;
+use crate::import::wordpress::WpFields;
 use crate::settings::Settings;
 use crate::storage::project_storage::current::{PersonUuidOrString, ProjectMetadataV5};
 use crate::storage::project_storage::sections::Section as OldSection;
 use crate::templates_editor::git;
 use crate::templates_editor::legacy_template::*;
 use crate::templates_editor::template::{
-    ChoiceValue, FieldRole, FieldValue, FieldValues, ProjectViews, Section, TemplateData,
-    TemplateLayout, UploadedFile,
+    ChoiceValue, FieldValue, FieldValues, ProjectViews, Section, UploadedFile, describe_errors,
 };
 use crate::templates_editor::values;
 use serde_json::Value as JsonValue;
@@ -28,21 +29,14 @@ use std::collections::HashMap;
 use uuid::Uuid;
 use vb_exchange::projects::{Identifier, IdentifierType, Keyword, License, ProjectSettingsV5};
 
-/// Gives every template without a layout the legacy layout, adds the roles introduced later to
-/// stored legacy layouts, and converts the old data of every project that has no v2 sections
-/// yet.
+/// Gives every template without a layout the legacy layout, and converts the old data of every
+/// project that isn't converted yet. A project whose conversion fails stays hidden (see
+/// `projects.v2_migrated`) and is tried again at the next start.
 pub async fn migrate_to_v2(pool: &PgPool, settings: &Settings) -> Result<(), DbError> {
-    let template = TemplateData {
-        name: String::new(),
-        description: String::new(),
-        export_formats: HashMap::new(),
-        layout: legacy_layout(),
-    };
-    if let Err(errors) = template.validate() {
-        let errors: Vec<String> = errors.iter().map(ToString::to_string).collect();
+    if let Err(errors) = legacy_layout().validate() {
         panic!(
             "The legacy template layout is invalid: {}",
-            errors.join(", ")
+            describe_errors(&errors)
         );
     }
 
@@ -64,93 +58,29 @@ pub async fn migrate_to_v2(pool: &PgPool, settings: &Settings) -> Result<(), DbE
         .await;
     }
 
-    add_legacy_roles(pool, settings).await?;
-
     let mut migrated = 0;
-    for project_id in projects::list_ids_without_sections(pool).await? {
+    for project_id in projects::list_ids_not_migrated(pool).await? {
         match migrate_project(pool, project_id).await {
             Ok(true) => migrated += 1,
             Ok(false) => {}
-            Err(e) => error!("Couldn't migrate project {project_id} to v2: {e:?}"),
+            Err(e) => {
+                error!("Couldn't migrate project {project_id} to v2, it stays hidden: {e:?}");
+                projects::set_migration_error(pool, project_id, &e.to_string()).await?;
+            }
         }
     }
     info!("Migrated {migrated} projects to v2 sections.");
     Ok(())
 }
 
-/// Gives the citation language and soft hyphens fields of stored legacy layouts their roles
-/// (added after the first templates were migrated). Layouts are recognized by their root views and
-/// the role-less fields, layouts edited in a way that makes the roles invalid are left alone.
-async fn add_legacy_roles(pool: &PgPool, settings: &Settings) -> Result<(), DbError> {
-    for template_id in templates::list_ids(pool).await? {
-        let lock = git::lock(template_id).await;
-        let Some(mut layout) = templates::get_layout(pool, template_id).await? else {
-            continue;
-        };
-        if !add_legacy_roles_to(&mut layout) {
-            continue;
-        }
-        templates::set_layout(pool, template_id, &layout).await?;
-        info!("Added the citation language and soft hyphens roles to template {template_id}.");
-        git::commit(
-            pool,
-            settings,
-            template_id,
-            lock,
-            "Add citation language and soft hyphens roles",
-        )
-        .await;
-    }
-    Ok(())
-}
-
-/// See [`add_legacy_roles`], returns whether the layout changed
-fn add_legacy_roles_to(layout: &mut TemplateLayout) -> bool {
-    if layout.root_views != [METADATA_VIEW, SETTINGS_VIEW, CONTENTS_VIEW] {
-        return false;
-    }
-    let mut patched = layout.clone();
-    let Some(view) = patched.views.iter_mut().find(|v| v.name == SETTINGS_VIEW) else {
-        return false;
-    };
-    let mut changed = false;
-    for (name, role) in [
-        (CSL_LANGUAGE, FieldRole::CitationLanguage),
-        (ADD_SOFT_HYPHENS, FieldRole::SoftHyphens),
-    ] {
-        if let Some(field) = view.fields.iter_mut().find(|f| f.name == name)
-            && field.role.is_none()
-            && role.accepts(&field.field_type)
-        {
-            field.role = Some(role);
-            changed = true;
-        }
-    }
-    let valid = TemplateData {
-        name: String::new(),
-        description: String::new(),
-        export_formats: HashMap::new(),
-        layout: patched.clone(),
-    }
-    .validate()
-    .is_ok();
-    if changed && valid {
-        *layout = patched;
-        true
-    } else {
-        false
-    }
-}
-
-/// Converts the old data of a project into v2 sections, returns `false` if it already has
-/// sections (e.g. migrated by another instance in the meantime).
+/// Converts the old data of a project into v2 sections, returns `false` if it is converted
+/// already (e.g. by another instance in the meantime).
 async fn migrate_project(pool: &PgPool, project_id: Uuid) -> Result<bool, DbError> {
     let mut views = build_project_views(pool, project_id).await?;
 
     let mut tx = pool.begin().await?;
     // lock the row, so a concurrent migration (another instance) can't interleave
-    project_sections::lock_project(&mut tx, project_id).await?;
-    if project_sections::has_sections(&mut *tx, project_id).await? {
+    if project_sections::lock_project(&mut tx, project_id).await? {
         return Ok(false);
     }
 
@@ -173,6 +103,7 @@ async fn migrate_project(pool: &PgPool, project_id: Uuid) -> Result<bool, DbErro
     for (slot, section) in &views.0 {
         project_sections::insert_tree(&mut tx, project_id, None, Some(slot), 0.0, section).await?;
     }
+    projects::set_migrated(&mut *tx, project_id).await?;
     tx.commit().await?;
     Ok(true)
 }
@@ -367,10 +298,6 @@ fn settings_values(
             None => insert_unique(custom_fields, column, path),
         }
     }
-    values.set(
-        ADD_SOFT_HYPHENS,
-        FieldValue::Bool(project_settings.add_soft_hyphens),
-    );
     values.into_field_values()
 }
 
@@ -452,53 +379,31 @@ fn section(section: &OldSection) -> Option<Section> {
 /// Moves the metadata the WordPress import stored in `custom_fields` into the fields with the
 /// matching roles. What doesn't fit (e.g. `wp_categories`) stays in `custom_fields`.
 fn take_wordpress_fields(custom_fields: &mut HashMap<String, JsonValue>, values: &mut Values) {
-    if let Some(JsonValue::String(slug)) = custom_fields.get("wp_slug") {
-        values.text(WP_SLUG, Some(slug));
-        custom_fields.remove("wp_slug");
-    }
-
-    if let Some(JsonValue::Array(tags)) = custom_fields.get("wp_tags") {
-        let keywords: Option<Vec<Keyword>> = tags
-            .iter()
-            .map(|tag| match tag {
-                JsonValue::Number(id) => Some(id.to_string()),
-                JsonValue::String(tag) => Some(tag.clone()),
-                _ => None,
-            })
-            .map(|title| title.map(|title| Keyword { title, gnd: None }))
-            .collect();
-        if let Some(keywords) = keywords {
-            values.keywords(WP_TAGS, keywords);
-            custom_fields.remove("wp_tags");
-        }
-    }
-
-    let Some(JsonValue::Object(acf)) = custom_fields.get_mut("wp_acf") else {
-        return;
-    };
-    for (key, field) in [
-        ("doi", DOI),
-        ("copyright", COPYRIGHT),
-        ("subheadline", SUBTITLE),
-    ] {
-        match acf.get(key) {
-            Some(JsonValue::String(text)) if !text.is_empty() => {
-                // keep the subheadline if the section already has a different subtitle
-                match values.0.get(field) {
-                    Some(FieldValue::Text(existing)) if existing == text => {}
-                    Some(_) => continue,
-                    None => values.text(field, Some(text)),
+    let wp = WpFields::take(custom_fields);
+    values.text(WP_SLUG, wp.slug.as_deref());
+    values.keywords(
+        WP_TAGS,
+        wp.tags
+            .into_iter()
+            .map(|title| Keyword { title, gnd: None })
+            .collect(),
+    );
+    values.text(DOI, wp.doi.as_deref());
+    values.text(COPYRIGHT, wp.copyright.as_deref());
+    if let Some(subheadline) = wp.subheadline {
+        match values.0.get(SUBTITLE) {
+            None => values.text(SUBTITLE, Some(&subheadline)),
+            Some(FieldValue::Text(subtitle)) if *subtitle == subheadline => {}
+            // the section has a different subtitle, the subheadline is kept
+            Some(_) => {
+                let acf = custom_fields
+                    .entry("wp_acf".to_string())
+                    .or_insert_with(|| JsonValue::Object(Default::default()));
+                if let JsonValue::Object(acf) = acf {
+                    acf.insert("subheadline".to_string(), JsonValue::String(subheadline));
                 }
-                acf.remove(key);
             }
-            _ => {}
         }
-    }
-    let only_empty = acf.values().all(|value| {
-        matches!(value, JsonValue::Null | JsonValue::Bool(false)) || value.as_str() == Some("")
-    });
-    if only_empty {
-        custom_fields.remove("wp_acf");
     }
 }
 
@@ -563,26 +468,6 @@ fn license_choice(license: &License) -> ChoiceValue {
         License::CC_BY_NC_ND_4 => selected("cc_by_nc_nd_4"),
         License::Other(text) => ChoiceValue::Other { text: text.clone() },
     }
-}
-
-/// One `key`/`value` row per custom field, ordered by key. Strings are stored as they are (empty
-/// ones too, as an empty value is different from none), other values as JSON.
-fn custom_field_rows(custom_fields: HashMap<String, JsonValue>) -> Vec<FieldValues> {
-    let mut custom_fields: Vec<_> = custom_fields.into_iter().collect();
-    custom_fields.sort_by(|a, b| a.0.cmp(&b.0));
-    custom_fields
-        .into_iter()
-        .map(|(key, value)| {
-            let value = match value {
-                JsonValue::String(text) => text,
-                value => value.to_string(),
-            };
-            let mut values = Values::default();
-            values.text(CUSTOM_FIELD_KEY, Some(&key));
-            values.set(CUSTOM_FIELD_VALUE, FieldValue::Text(value));
-            values.into_field_values()
-        })
-        .collect()
 }
 
 #[cfg(test)]
@@ -729,10 +614,6 @@ mod tests {
 
         let values = &views.0[SETTINGS_VIEW].values;
         assert_eq!(get(values, TOC_ENABLED), Some(&FieldValue::Bool(true)));
-        assert_eq!(
-            get(values, ADD_SOFT_HYPHENS),
-            Some(&FieldValue::Bool(false))
-        );
         assert_eq!(
             get(values, CSL_STYLE),
             Some(&FieldValue::CslStyle("oscola".to_string()))
@@ -915,10 +796,7 @@ mod tests {
         assert_eq!(
             get(values, CUSTOM_FIELDS),
             Some(&FieldValue::List(vec![
-                custom_field(
-                    "wp_acf",
-                    r#"{"copyright":null,"crossref_doi":null,"image":false,"link":"","subheadline":"Imported subheadline","titel":""}"#
-                ),
+                custom_field("wp_acf", r#"{"subheadline":"Imported subheadline"}"#),
                 custom_field("wp_categories", "[17265,481]"),
             ]))
         );
@@ -980,14 +858,19 @@ mod tests {
         sections::insert_at_end(&pool, &settings, project, root.id, &child)
             .await
             .unwrap();
+        // projects from before v2
+        sqlx::query("UPDATE projects SET v2_migrated = false")
+            .execute(&pool)
+            .await?;
 
         migrate_to_v2(&pool, &settings).await.unwrap();
 
-        assert!(
+        assert_eq!(
             templates::get_layout(&pool, template)
                 .await
                 .unwrap()
-                .is_some()
+                .root_views,
+            legacy_layout().root_views
         );
         let views = project_sections::get_tree(&pool, project).await.unwrap();
         assert_eq!(
@@ -1016,7 +899,7 @@ mod tests {
 
         // a second run migrates nothing and changes nothing
         assert!(
-            projects::list_ids_without_sections(&pool)
+            projects::list_ids_not_migrated(&pool)
                 .await
                 .unwrap()
                 .is_empty()
@@ -1036,6 +919,82 @@ mod tests {
         let repo = git2::Repository::open_bare(settings.template_git_dir(template)).unwrap();
         let head = repo.head().unwrap().peel_to_commit().unwrap();
         assert_eq!(head.message(), Ok("Migrate to v2 template layout"));
+        let _ = std::fs::remove_dir_all(&settings.data_path);
+        Ok(())
+    }
+
+    #[sqlx::test]
+    async fn failed_migrations_stay_hidden_and_are_retried(pool: PgPool) -> sqlx::Result<()> {
+        let settings = Settings {
+            data_path: std::env::temp_dir()
+                .join(format!("vb-v2-migration-test-{}", Uuid::new_v4()))
+                .to_string_lossy()
+                .into_owned(),
+            ..dummy_settings()
+        };
+        let team = users::ensure_default_team(&pool).await.unwrap();
+        let template = templates::insert(&pool, team, "Broken", "").await.unwrap();
+        let project = Uuid::new_v4();
+        projects::insert(&pool, project, "Book", None, Some(template), None, team)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE projects SET v2_migrated = false")
+            .execute(&pool)
+            .await?;
+        // a layout that can't be read makes the conversion fail
+        sqlx::query("UPDATE project_templates SET layout = '{\"broken\": true}' WHERE id = $1")
+            .bind(template)
+            .execute(&pool)
+            .await?;
+
+        migrate_to_v2(&pool, &settings).await.unwrap();
+        let error: Option<String> =
+            sqlx::query_scalar("SELECT v2_migration_error FROM projects WHERE id = $1")
+                .bind(project)
+                .fetch_one(&pool)
+                .await?;
+        assert!(error.is_some());
+        assert!(
+            !project_sections::has_sections(&pool, project)
+                .await
+                .unwrap()
+        );
+        // hidden: no access, and nothing creates empty sections for it
+        assert!(
+            crate::permissions::resource_team_id(
+                &pool,
+                crate::permissions::ResourceType::Project,
+                project
+            )
+            .await
+            .is_err()
+        );
+        assert!(matches!(
+            project_sections::reconcile(&pool, project, &legacy_layout()).await,
+            Err(DbError::Conflict(_))
+        ));
+        assert!(
+            !project_sections::has_sections(&pool, project)
+                .await
+                .unwrap()
+        );
+
+        // the next start converts it once the cause is fixed
+        templates::set_layout(&pool, template, &legacy_layout())
+            .await
+            .unwrap();
+        migrate_to_v2(&pool, &settings).await.unwrap();
+        assert!(
+            projects::list_ids_not_migrated(&pool)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            project_sections::has_sections(&pool, project)
+                .await
+                .unwrap()
+        );
         let _ = std::fs::remove_dir_all(&settings.data_path);
         Ok(())
     }
@@ -1062,6 +1021,9 @@ mod tests {
         sqlx::query("ALTER TABLE persons_projects ENABLE TRIGGER ALL")
             .execute(&pool)
             .await?;
+        sqlx::query("UPDATE projects SET v2_migrated = false")
+            .execute(&pool)
+            .await?;
 
         assert!(migrate_project(&pool, project).await.unwrap());
         let views = project_sections::get_tree(&pool, project).await.unwrap();
@@ -1074,37 +1036,6 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn adds_roles_to_stored_legacy_layouts() {
-        let mut layout = legacy_layout();
-        let settings = layout
-            .views
-            .iter_mut()
-            .find(|view| view.name == SETTINGS_VIEW)
-            .unwrap();
-        for field in &mut settings.fields {
-            field.role = None;
-        }
-        assert!(add_legacy_roles_to(&mut layout));
-        assert_eq!(
-            serde_json::to_value(&layout).unwrap(),
-            serde_json::to_value(legacy_layout()).unwrap()
-        );
-        assert!(!add_legacy_roles_to(&mut layout), "already patched");
-
-        let mut other = legacy_layout();
-        other.root_views.pop();
-        let settings = other
-            .views
-            .iter_mut()
-            .find(|view| view.name == SETTINGS_VIEW)
-            .unwrap();
-        for field in &mut settings.fields {
-            field.role = None;
-        }
-        assert!(!add_legacy_roles_to(&mut other), "not a legacy layout");
-    }
-
     #[sqlx::test]
     async fn new_templates_get_the_legacy_layout(pool: PgPool) -> sqlx::Result<()> {
         let team = users::ensure_default_team(&pool).await.unwrap();
@@ -1115,10 +1046,7 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
-        let layout = templates::get_layout(&pool, template)
-            .await
-            .unwrap()
-            .unwrap();
+        let layout = templates::get_layout(&pool, template).await.unwrap();
         assert_eq!(layout.root_views, legacy_layout().root_views);
         Ok(())
     }

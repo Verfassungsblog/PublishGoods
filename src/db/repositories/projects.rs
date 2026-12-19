@@ -154,16 +154,41 @@ pub async fn delete<'e>(exec: impl PgExecutor<'e>, id: Uuid) -> Result<(), DbErr
     Ok(())
 }
 
-/// Ids of the projects without v2 sections (not migrated yet)
-pub async fn list_ids_without_sections<'e>(
-    exec: impl PgExecutor<'e>,
-) -> Result<Vec<Uuid>, DbError> {
-    Ok(sqlx::query_scalar(
-        "SELECT id FROM projects p
-         WHERE NOT EXISTS(SELECT 1 FROM project_sections s WHERE s.project_id = p.id)",
+/// Ids of the projects whose old data hasn't been converted into sections yet (see
+/// `db::template_v2_migration`), including the ones whose conversion failed
+pub async fn list_ids_not_migrated<'e>(exec: impl PgExecutor<'e>) -> Result<Vec<Uuid>, DbError> {
+    Ok(
+        sqlx::query_scalar!("SELECT id FROM projects WHERE NOT v2_migrated")
+            .fetch_all(exec)
+            .await?,
     )
-    .fetch_all(exec)
-    .await?)
+}
+
+/// Marks the project as converted into sections
+pub async fn set_migrated<'e>(exec: impl PgExecutor<'e>, id: Uuid) -> Result<(), DbError> {
+    sqlx::query!(
+        "UPDATE projects SET v2_migrated = true, v2_migration_error = NULL WHERE id = $1",
+        id
+    )
+    .execute(exec)
+    .await?;
+    Ok(())
+}
+
+/// Remembers why converting the project into sections failed, it stays hidden
+pub async fn set_migration_error<'e>(
+    exec: impl PgExecutor<'e>,
+    id: Uuid,
+    error: &str,
+) -> Result<(), DbError> {
+    sqlx::query!(
+        "UPDATE projects SET v2_migration_error = $2 WHERE id = $1",
+        id,
+        error
+    )
+    .execute(exec)
+    .await?;
+    Ok(())
 }
 
 /// Fetches a project's description.

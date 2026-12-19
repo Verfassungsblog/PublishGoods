@@ -1,14 +1,10 @@
 import {EditorAPI, Keyword, Person, PersonsAPI, PersonUuidOrString} from "../../../api_requests";
 import {add_search, show_alert} from "../../../tools";
-import {open_person_overlay} from "../../PersonOverlay";
+import {display_name, open_person_overlay} from "../../PersonOverlay";
 import {chip, el, value_of, WidgetFactory} from "./types";
 
 const personsApi = PersonsAPI();
 const editorApi = EditorAPI();
-
-function person_name(person: Person): string {
-    return [person.first_names, person.last_names].filter(Boolean).join(" ");
-}
 
 /**
  * Persons (stored persons or free-form names): chips in display order that can be dragged to
@@ -27,7 +23,7 @@ export const persons: WidgetFactory = (field, value, on_change, ctx) => {
         links.forEach((link, index) => {
             const is_person = "PersonUuid" in link;
             const text = is_person
-                ? (known[link.PersonUuid] ? person_name(known[link.PersonUuid]) : "Unknown person")
+                ? (known[link.PersonUuid] ? display_name(known[link.PersonUuid]) : "Unknown person")
                 : link.NameString;
             const element = chip(text, () => {
                 links.splice(index, 1);
@@ -155,12 +151,7 @@ export const gnd_tag: WidgetFactory = (field, value, on_change) => {
     add_search(
         input,
         results,
-        async (q: string) => {
-            const url = `/api/gnd?q=${encodeURIComponent(q)}` + (types ? `&types=${encodeURIComponent(types)}` : "");
-            const response = await fetch(url);
-            const body = await response.json();
-            return Array.isArray(body?.data) ? body.data : [];
-        },
+        (q: string) => editorApi.searchGnd(q, types || undefined),
         // @ts-ignore
         Handlebars.templates.editor_project_metadata_search_gnd_li,
         (selected: HTMLElement) => {

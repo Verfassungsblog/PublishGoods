@@ -61,10 +61,15 @@ export async function show_view_form(container: HTMLElement, section_id: string,
         try {
             await viewsApi.patch_sections(options.project_id, data);
         } catch (e) {
-            if (e instanceof InvalidValuesError || (e && (e as any).errors)) {
-                // invalid values aren't retried, the user has to correct them
-                for (const [field, message] of Object.entries((e as InvalidValuesError).errors[section_id] || {})) {
+            if (e instanceof InvalidValuesError) {
+                // nothing of the batch was saved: invalid values aren't retried, the user has to
+                // correct them, the valid ones are sent again
+                const errors = (e as InvalidValuesError).errors[section_id] || {};
+                for (const [field, message] of Object.entries(errors)) {
                     show_field_error(field_elements[field], message);
+                }
+                for (const [field, value] of Object.entries(data[section_id] || {})) {
+                    if (!(field in errors)) autopatch.requeue_field(section_id, field, value);
                 }
                 show_alert("Some values couldn't be saved, see the marked fields.", "warning");
                 return;

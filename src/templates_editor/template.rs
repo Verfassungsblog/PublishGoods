@@ -106,9 +106,18 @@ pub enum FieldRole {
     WpTags,
     /// `LanguageSelect` without `multiple`, the language of the citations in exports
     CitationLanguage,
-    /// `Checkbox`, whether exports add soft hyphens
-    SoftHyphens,
+    /// `CslStyle`, the citation style of exports
+    CslStyle,
+    /// `Checkbox`, whether exports have a table of contents
+    TableOfContents,
+    /// `List` with the `Text` fields [`CUSTOM_FIELD_KEY`] and [`CUSTOM_FIELD_VALUE`]: metadata
+    /// without a field of its own, e.g. values of fields removed from the layout
+    CustomFields,
 }
+
+/// Fields of a row of the field with the [`FieldRole::CustomFields`] role
+pub const CUSTOM_FIELD_KEY: &str = "key";
+pub const CUSTOM_FIELD_VALUE: &str = "value";
 
 impl FieldRole {
     /// Whether a field of type `field_type` can hold the values imported for this role
@@ -140,8 +149,52 @@ impl FieldRole {
             FieldRole::CitationLanguage => {
                 matches!(field_type, FieldType::LanguageSelect { multiple: false })
             }
-            FieldRole::SoftHyphens => matches!(field_type, FieldType::Checkbox),
+            FieldRole::CslStyle => matches!(field_type, FieldType::CslStyle),
+            FieldRole::TableOfContents => matches!(field_type, FieldType::Checkbox),
+            FieldRole::CustomFields => match field_type {
+                FieldType::List { fields, .. } => {
+                    [CUSTOM_FIELD_KEY, CUSTOM_FIELD_VALUE].iter().all(|name| {
+                        fields.iter().any(|field| {
+                            field.name == *name
+                                && matches!(field.field_type, FieldType::Text { .. })
+                        })
+                    })
+                }
+                _ => false,
+            },
         }
+    }
+
+    /// Converts a value set through this role (e.g. by an import) to the variant a field of type
+    /// `field_type` holds, `None` if the field can't hold it
+    pub fn coerce(&self, field_type: &FieldType, value: FieldValue) -> Option<FieldValue> {
+        if !self.accepts(field_type) {
+            return None;
+        }
+        let value = match (field_type, value) {
+            (FieldType::DateTime, FieldValue::Date(date)) => {
+                FieldValue::DateTime(date.and_hms_opt(0, 0, 0)?)
+            }
+            (FieldType::Date, FieldValue::DateTime(date_time)) => {
+                FieldValue::Date(date_time.date())
+            }
+            (FieldType::Select { multiple: true, .. }, FieldValue::GndTags(tags)) => {
+                FieldValue::Choices(
+                    tags.into_iter()
+                        .map(|tag| ChoiceValue::Other { text: tag.title })
+                        .collect(),
+                )
+            }
+            (
+                FieldType::LanguageSelect { multiple: false },
+                FieldValue::Languages(mut languages),
+            ) => {
+                languages.truncate(1);
+                FieldValue::Languages(languages)
+            }
+            (_, value) => value,
+        };
+        (FieldValueKind::of_type(field_type) == Some(FieldValueKind::from(&value))).then_some(value)
     }
 }
 
@@ -214,7 +267,16 @@ pub enum FieldType {
         multiple: bool,
     },
     /// Fields shown together, `fields` must not be empty. Value: the values for `fields`
-    FieldGroup { fields: Vec<Field> },
+    FieldGroup {
+        fields: Vec<Field>,
+        /// The editor shows the group as a container that can be collapsed, with the field's
+        /// label as header
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        collapsible: bool,
+        /// A `collapsible` group starts collapsed
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        collapsed: bool,
+    },
     /// Value: array of rows, each row consisting of the values for `fields`. `fields` must not be
     /// empty
     List {
@@ -271,6 +333,21 @@ pub enum GndEntityType {
     Family,
 }
 
+impl GndEntityType {
+    /// The name of the type in lobid
+    pub fn lobid_name(&self) -> &'static str {
+        match self {
+            GndEntityType::Person => "Person",
+            GndEntityType::CorporateBody => "CorporateBody",
+            GndEntityType::ConferenceOrEvent => "ConferenceOrEvent",
+            GndEntityType::PlaceOrGeographicName => "PlaceOrGeographicName",
+            GndEntityType::SubjectHeading => "SubjectHeading",
+            GndEntityType::Work => "Work",
+            GndEntityType::Family => "Family",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SelectOption {
     /// Unique within the field, stored as the value
@@ -285,9 +362,11 @@ fn default_lines() -> usize {
     1
 }
 
-/// Error in the definition of a [`TemplateData`]
+/// Error in the definition of a [`TemplateLayout`]
 #[derive(Debug, Clone, PartialEq)]
 pub enum TemplateError {
+    /// A project needs at least one root view to hold its content
+    NoRootViews,
     DuplicateView(String),
     /// A view is listed more than once in the same `root_views`, `sub_views` or `addable_views`
     DuplicateViewReference {
@@ -391,6 +470,7 @@ pub const RESERVED_FIELD_NAMES: [&str; 5] = ["id", "view", "sub", "children", "o
 impl fmt::Display for TemplateError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            TemplateError::NoRootViews => write!(f, "the template needs at least one root view"),
             TemplateError::DuplicateView(view) => {
                 write!(f, "view `{view}` is defined more than once")
             }
@@ -490,20 +570,32 @@ impl fmt::Display for TemplateError {
 
 impl std::error::Error for TemplateError {}
 
-impl TemplateData {
+/// The errors as one message
+pub fn describe_errors(errors: &[TemplateError]) -> String {
+    errors
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+impl TemplateLayout {
     /// Checks the constraints that can't be expressed by the types, e.g. that referenced views exist
     pub fn validate(&self) -> Result<(), Vec<TemplateError>> {
         let mut errors = Vec::new();
+        if self.root_views.is_empty() {
+            errors.push(TemplateError::NoRootViews);
+        }
 
         let mut views = HashMap::new();
-        for view in &self.layout.views {
+        for view in &self.views {
             if views.insert(view.name.as_str(), view).is_some() {
                 errors.push(TemplateError::DuplicateView(view.name.clone()));
             }
         }
 
-        check_view_references(None, &self.layout.root_views, &mut errors);
-        for name in &self.layout.root_views {
+        check_view_references(None, &self.root_views, &mut errors);
+        for name in &self.root_views {
             if !views.contains_key(name.as_str()) {
                 errors.push(TemplateError::UnknownView {
                     referenced_by: None,
@@ -513,7 +605,7 @@ impl TemplateData {
         }
 
         let mut roles = HashMap::new();
-        for view in &self.layout.views {
+        for view in &self.views {
             check_view_references(Some(&view.name), &view.sub_views, &mut errors);
             check_view_references(Some(&view.name), &view.addable_views, &mut errors);
             for name in view.sub_views.iter().chain(&view.addable_views) {
@@ -527,7 +619,7 @@ impl TemplateData {
                     referenced_by: view.name.clone(),
                     view: name.clone(),
                 };
-                if self.layout.root_views.contains(name) && !errors.contains(&error) {
+                if self.root_views.contains(name) && !errors.contains(&error) {
                     errors.push(error);
                 }
             }
@@ -549,7 +641,7 @@ impl TemplateData {
 
         // A section is created together with the sections of its sub views, so a role must be
         // unique across the view and all of its (transitive) sub views
-        for view in &self.layout.views {
+        for view in &self.views {
             check_sub_view_roles(
                 &views,
                 &roles,
@@ -688,13 +780,11 @@ fn validate_fields(
         }
 
         match &field.field_type {
-            FieldType::Text { lines, .. } => {
-                if *lines == 0 {
-                    errors.push(err(|view, field| TemplateError::InvalidLines {
-                        view,
-                        field,
-                    }));
-                }
+            FieldType::Text { lines, .. } if *lines == 0 => {
+                errors.push(err(|view, field| TemplateError::InvalidLines {
+                    view,
+                    field,
+                }));
             }
             FieldType::Number {
                 floating,
@@ -753,7 +843,7 @@ fn validate_fields(
                     }
                 }
             }
-            FieldType::FieldGroup { fields } => {
+            FieldType::FieldGroup { fields, .. } => {
                 if fields.is_empty() {
                     errors.push(err(|view, field| TemplateError::NoFields { view, field }));
                 }
@@ -809,8 +899,13 @@ pub struct Section {
 #[serde(transparent)]
 pub struct FieldValues(pub HashMap<String, FieldValue>);
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, strum::EnumDiscriminants)]
 #[serde(tag = "type", content = "value", rename_all = "snake_case")]
+#[strum_discriminants(
+    name(FieldValueKind),
+    derive(strum::IntoStaticStr),
+    strum(serialize_all = "snake_case")
+)]
 pub enum FieldValue {
     /// `Text` (regardless of `html`), `Email`, `Telephone`, `Url` and `Color`
     Text(String),
@@ -851,6 +946,48 @@ pub enum FieldValue {
     /// identifier with the GND id (e.g. `4027833-3`) as value, `None` for free text (only allowed
     /// if `allow_non_gnd` is set)
     GndTags(Vec<Keyword>),
+}
+
+impl FieldValueKind {
+    /// The kind of value a field of type `field_type` holds, `None` for fields without a value
+    pub fn of_type(field_type: &FieldType) -> Option<Self> {
+        Some(match field_type {
+            FieldType::Label => return None,
+            FieldType::Text { .. }
+            | FieldType::Email
+            | FieldType::Telephone
+            | FieldType::Url
+            | FieldType::Color => FieldValueKind::Text,
+            FieldType::Number {
+                floating: false, ..
+            } => FieldValueKind::Int,
+            FieldType::Number { floating: true, .. } => FieldValueKind::Float,
+            FieldType::Date => FieldValueKind::Date,
+            FieldType::DateTime => FieldValueKind::DateTime,
+            FieldType::Time => FieldValueKind::Time,
+            FieldType::Checkbox => FieldValueKind::Bool,
+            FieldType::Radio { .. }
+            | FieldType::Select {
+                multiple: false, ..
+            } => FieldValueKind::Choice,
+            FieldType::Select { multiple: true, .. } => FieldValueKind::Choices,
+            FieldType::BlockEditor => FieldValueKind::Yrs,
+            FieldType::Upload { .. } => FieldValueKind::Files,
+            FieldType::FieldGroup { .. } => FieldValueKind::Group,
+            FieldType::List { .. } => FieldValueKind::List,
+            FieldType::Persons { .. } => FieldValueKind::Persons,
+            FieldType::LanguageSelect { .. } => FieldValueKind::Languages,
+            FieldType::CslStyle => FieldValueKind::CslStyle,
+            FieldType::Ddc => FieldValueKind::Ddc,
+            FieldType::GndTag { .. } => FieldValueKind::GndTags,
+        })
+    }
+}
+
+impl fmt::Display for FieldValueKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.into())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -913,7 +1050,7 @@ mod tests {
         }, {
             "name": "chapter",
         }]));
-        assert_eq!(template.validate(), Ok(()));
+        assert_eq!(template.layout.validate(), Ok(()));
         let cover = &template.layout.views[1].fields[4];
         assert!(matches!(
             cover.field_type,
@@ -953,7 +1090,7 @@ mod tests {
             "name": "a",
             "sub_views": ["root"],
         }]));
-        let errors = template.validate().unwrap_err();
+        let errors = template.layout.validate().unwrap_err();
         let view = || "root".to_string();
         let field = |name: &str| name.to_string();
         for expected in [
@@ -1032,7 +1169,7 @@ mod tests {
             "addable_views": ["root"],
             "fields": [{"name": "title", "type": "text", "role": "title"}],
         }]));
-        let errors = template.validate().unwrap_err();
+        let errors = template.layout.validate().unwrap_err();
         let view = || "root".to_string();
         let field = |name: &str| name.to_string();
         for expected in [
@@ -1144,7 +1281,7 @@ mod tests {
             {"name": "c", "fields": [{"name": "title", "type": "text", "role": "title"}]},
         ]));
         assert_eq!(
-            template.validate(),
+            template.layout.validate(),
             Err(vec![TemplateError::DuplicateRole {
                 view: "c".to_string(),
                 field: "title".to_string()

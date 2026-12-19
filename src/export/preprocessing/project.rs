@@ -1,16 +1,16 @@
-//! Prepares the content of a v2 project ([`ProjectViews`] of a [`TemplateLayout`]) as context
-//! of the Handlebars templates ([`PreparedProjectV2`], see there for its shape).
+//! Prepares the content of a project ([`ProjectViews`] of a [`TemplateLayout`]) as context of
+//! the Handlebars templates ([`PreparedProjectV2`], see there for its shape).
 //!
-//! Settings are found through the layout, not by field name: the CSL style is the first
-//! `csl_style` field with a value in the root sections, the citation language the
-//! `CitationLanguage` role (else the `Language` role of the root sections), soft hyphens the
-//! `SoftHyphens` role. Sections and values that don't fit the layout are left out.
+//! Settings are found through the layout, not by field name: the CSL style through
+//! [`values::csl_style_field`], the citation language the `CitationLanguage` role (else the
+//! `Language` role of the root sections). Sections and values that don't fit the layout are left
+//! out.
 
-use crate::db::repositories::persons;
-use crate::export::preprocessing::{
-    get_hyphenation_dict, hyphenate_text, render_citations_with, render_content_block,
-    unescape_html,
-};
+use super::citations::render_citations;
+use super::content::{render_content_block, unescape_html};
+use crate::db::repositories::{persons, project_sections};
+use crate::db::section_content;
+use crate::settings::Settings;
 use crate::storage::project_storage::current::{Bibliography, PersonUuidOrString};
 use crate::storage::project_storage::sections::content::current::decode_yjs_content;
 use crate::templates_editor::template::{
@@ -20,41 +20,33 @@ use crate::templates_editor::template::{
 use crate::templates_editor::values::{self, Placement};
 use crate::utils::csl::CslData;
 use async_recursion::async_recursion;
-use hyphenation::{Load, Standard};
-use language::Language;
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use uuid::Uuid;
 use vb_exchange::projects::{
-    DetailedDate, Person, PersonOrString, PreparedChoice, PreparedContent, PreparedDateTime,
-    PreparedEndnote, PreparedFile, PreparedProjectInfo, PreparedProjectV2, PreparedSectionV2,
-    PreparedValue, PreparedValues,
+    DetailedDate, Person, PersonOrString, PreparedChoice, PreparedContent, PreparedEndnote,
+    PreparedFile, PreparedProjectInfo, PreparedProjectV2, PreparedSectionV2, PreparedValue,
+    PreparedValues,
 };
 
 /// Where the binary states of the yrs documents of block editors come from
 pub enum DocSource {
-    /// Files at `<data_path>/sections/<doc id>`, for projects in the database
-    Files { data_path: String },
+    /// The document files of the instance (see [`section_content`]), for projects in the database
+    Files(Box<Settings>),
     /// In memory, for projects that only exist in memory (external rendering jobs)
     Memory(HashMap<Uuid, Vec<u8>>),
 }
 
 impl DocSource {
-    async fn read(&self, id: Uuid) -> Vec<u8> {
+    async fn read(&self, id: Uuid) -> std::io::Result<Vec<u8>> {
         match self {
-            DocSource::Files { data_path } => tokio::fs::read(
-                PathBuf::from(data_path)
-                    .join("sections")
-                    .join(id.to_string()),
-            )
-            .await
-            .unwrap_or_default(),
-            DocSource::Memory(docs) => docs.get(&id).cloned().unwrap_or_default(),
+            DocSource::Files(settings) => section_content::read(settings, id).await,
+            DocSource::Memory(docs) => Ok(docs.get(&id).cloned().unwrap_or_default()),
         }
     }
 }
 
-/// A v2 project to export
+/// A project to export
 pub struct ExportProject {
     pub info: PreparedProjectInfo,
     pub layout: TemplateLayout,
@@ -75,118 +67,88 @@ pub struct PrepareContext<'a> {
     pub filter: Option<&'a [Uuid]>,
 }
 
-/// Project-wide settings found through the layout
-struct Settings {
-    citations: HashMap<String, String>,
-    soft_hyphens: bool,
-    /// Language of the root sections, for hyphenation of sections without language
-    language: Option<Language>,
-}
-
 struct Preparer<'a> {
     ctx: &'a PrepareContext<'a>,
     layout: &'a TemplateLayout,
-    settings: Settings,
+    citations: HashMap<String, String>,
+    /// The persons referenced by the project, loaded up front
+    persons: HashMap<Uuid, Person>,
     warnings: Vec<String>,
     /// Persons of every persons field by field name, in order of appearance
     aggregated: HashMap<String, Vec<PersonOrString>>,
-    /// Hyphenation dictionaries by language tag
-    dicts: HashMap<Option<String>, Standard>,
 }
 
-pub async fn prepare_project_v2(
+pub async fn prepare_project(
     project: ExportProject,
     ctx: &PrepareContext<'_>,
 ) -> PreparedProjectV2 {
     let layout = &project.layout;
-    let roots: Vec<&Section> = layout
+    // keyed by slot, which is the root view the section was created for
+    let roots: Vec<(&String, &Section)> = layout
         .root_views
         .iter()
-        .filter_map(|name| project.views.0.get(name))
-        .filter(|section| {
-            !values::orphaned(
-                layout,
-                &section.view,
-                Placement::Root {
-                    slot: &section.view,
-                },
-            )
+        .filter_map(|name| project.views.0.get_key_value(name))
+        .filter(|(slot, section)| {
+            !values::orphaned(layout, &section.view, Placement::Root { slot })
         })
         .collect();
 
-    let csl_style = roots.iter().find_map(|section| {
-        let view = layout.view(&section.view)?;
-        let values = values::compatible_values(&view.fields, &section.values);
-        first_of_type(
-            &view.fields,
-            &values,
-            &|field_type, value| match (field_type, value) {
-                (FieldType::CslStyle, FieldValue::CslStyle(style)) if !style.is_empty() => {
-                    Some(style.clone())
-                }
-                _ => None,
-            },
-        )
+    let csl_style = values::csl_style_field(layout).and_then(|(root, field)| {
+        match field.get(project.views.0.get(root)?)? {
+            FieldValue::CslStyle(style) if !style.is_empty() => Some(style.clone()),
+            _ => None,
+        }
     });
-    let root_role = |role| {
-        roots
-            .iter()
-            .find_map(|section| role_value(layout, section, role).cloned())
-    };
-    let language = match root_role(FieldRole::Language) {
+    let root_languages = |role| match values::root_role_field(layout, role)
+        .and_then(|(root, field)| field.get(project.views.0.get(root)?))
+    {
         Some(FieldValue::Languages(languages)) => languages.first().copied(),
         _ => None,
     };
-    let citation_language = match root_role(FieldRole::CitationLanguage) {
-        Some(FieldValue::Languages(languages)) => languages.first().copied(),
-        _ => None,
-    }
-    .or(language);
-    let soft_hyphens = matches!(
-        root_role(FieldRole::SoftHyphens),
-        Some(FieldValue::Bool(true))
-    );
-
-    let citations = render_citations_with(
+    let language = root_languages(FieldRole::Language);
+    let citation_language = root_languages(FieldRole::CitationLanguage).or(language);
+    let citations = render_citations(
         &project.bibliography,
         csl_style.as_deref(),
         citation_language.map(|l| l.as_tag()),
         ctx.csl_data,
     );
 
+    // persons of the database are loaded at once
+    let mut person_ids: Vec<Uuid> = roots
+        .iter()
+        .flat_map(|(_, section)| project_sections::tree_person_ids(section))
+        .filter(|id| !ctx.in_memory_persons.contains_key(id))
+        .collect();
+    person_ids.sort();
+    person_ids.dedup();
+    let mut warnings = vec![];
+    let persons = persons::get_many(ctx.pool, &person_ids)
+        .await
+        .unwrap_or_else(|e| {
+            warnings.push(format!("The persons couldn't be loaded: {e}"));
+            HashMap::new()
+        });
+
     let mut preparer = Preparer {
         ctx,
         layout,
-        settings: Settings {
-            citations,
-            soft_hyphens,
-            language,
-        },
-        warnings: vec![],
+        citations,
+        persons,
+        warnings,
         aggregated: HashMap::new(),
-        dicts: HashMap::new(),
     };
 
     let mut views = HashMap::new();
-    for root in roots {
-        let mut root = root.clone();
-        if let Some(filter) = ctx.filter {
-            root.children.retain(|child| filter.contains(&child.id));
-        }
-        let prepared = preparer.section(&root, None).await;
-        views.insert(root.view.clone(), prepared);
+    for (slot, root) in roots {
+        let prepared = preparer.section(root, ctx.filter).await;
+        views.insert(slot.clone(), prepared);
     }
 
     let mut aggregated = preparer.aggregated;
     for persons in aggregated.values_mut() {
-        let mut unique = Vec::with_capacity(persons.len());
-        for person in persons.drain(..) {
-            if !unique.contains(&person) {
-                unique.push(person);
-            }
-        }
-        unique.sort();
-        *persons = unique;
+        persons.sort();
+        persons.dedup();
     }
 
     PreparedProjectV2 {
@@ -197,93 +159,48 @@ pub async fn prepare_project_v2(
     }
 }
 
-/// The value of the field with `role` in the section (or its sub sections), if it fits the field
-fn role_value<'s>(
-    layout: &TemplateLayout,
-    section: &'s Section,
-    role: FieldRole,
-) -> Option<&'s FieldValue> {
-    values::role_field(layout, &section.view, role)?.get(section)
-}
-
-/// The first value in `fields` (recursively in groups) for which `pick` returns something
-fn first_of_type<T>(
-    fields: &[Field],
-    values: &FieldValues,
-    pick: &dyn Fn(&FieldType, &FieldValue) -> Option<T>,
-) -> Option<T> {
-    fields.iter().find_map(|field| {
-        let value = values.0.get(&field.name)?;
-        match (&field.field_type, value) {
-            (FieldType::FieldGroup { fields }, FieldValue::Group(values)) => {
-                first_of_type(fields, values, pick)
-            }
-            (field_type, value) => pick(field_type, value),
-        }
-    })
-}
-
 impl Preparer<'_> {
-    /// `language` is the language of the nearest ancestor that has one
+    /// Only the children in `filter` are prepared, if given
     #[async_recursion]
     async fn section(
         &mut self,
         section: &Section,
-        language: Option<Language>,
+        filter: Option<&'async_recursion [Uuid]>,
     ) -> PreparedSectionV2 {
         let layout = self.layout;
         let view = layout
             .view(&section.view)
             .expect("only sections of known views are prepared");
-        let language = match role_value(layout, section, FieldRole::Language) {
-            Some(FieldValue::Languages(languages)) if !languages.is_empty() => Some(languages[0]),
-            _ => language.or(self.settings.language),
-        };
-
-        // only this section, its sub sections and children report their own
-        let own = Section {
-            sub_sections: HashMap::new(),
-            children: vec![],
-            ..section.clone()
-        };
-        for missing in values::missing_required(layout, &own) {
-            let title = crate::projects::api::views::section_title(layout, section);
-            self.warnings.push(format!(
-                "`{title}` ({}): the required field `{}` has no value",
-                missing.view, missing.field
-            ));
-        }
 
         let values = values::compatible_values(&view.fields, &section.values);
-        let hyphenate: Vec<String> = [FieldRole::Title, FieldRole::Subtitle]
-            .into_iter()
-            .filter(|_| self.settings.soft_hyphens)
-            .filter_map(|role| {
-                let field = values::role_field(layout, &section.view, role)?;
-                (field.sub_path.is_empty() && field.field_path.len() == 1)
-                    .then(|| field.field_path[0].clone())
-            })
-            .collect();
-        let mut prepared = self.values(&view.fields, &values, language).await;
-        for name in hyphenate {
-            if let Some(PreparedValue::Text(text)) = prepared.get_mut(&name) {
-                let dict = self.dict(language);
-                *text = hyphenate_text(std::mem::take(text), dict);
-            }
+        for field in values::missing_required(view, &values) {
+            let title = values::section_title(layout, section);
+            self.warnings.push(format!(
+                "`{title}` ({}): the required field `{field}` has no value",
+                section.view
+            ));
         }
+        let prepared = self.values(&view.fields, &values).await;
 
         let mut sub = HashMap::new();
-        for name in &view.sub_views {
-            if let Some(sub_section) = section.sub_sections.get(name)
-                && sub_section.view == *name
-            {
-                sub.insert(name.clone(), self.section(sub_section, language).await);
+        for (slot, sub_section) in &section.sub_sections {
+            let placement = Placement::Sub {
+                parent_view: &section.view,
+                slot,
+            };
+            if !values::orphaned(layout, &sub_section.view, placement) {
+                sub.insert(slot.clone(), self.section(sub_section, None).await);
             }
         }
         let mut children = vec![];
         for child in &section.children {
-            if view.addable_views.contains(&child.view) && layout.view(&child.view).is_some() {
-                children.push(self.section(child, language).await);
+            let placement = Placement::Child {
+                parent_view: &section.view,
+            };
+            if filter.is_none_or(|filter| filter.contains(&child.id))
+                && !values::orphaned(layout, &child.view, placement)
+            {
+                children.push(self.section(child, None).await);
             }
         }
 
@@ -296,45 +213,22 @@ impl Preparer<'_> {
         }
     }
 
-    fn dict(&mut self, language: Option<Language>) -> &Standard {
-        let key = language.map(|language| language.as_tag().to_string());
-        self.dicts.entry(key).or_insert_with(|| {
-            language
-                .as_ref()
-                .and_then(get_hyphenation_dict)
-                .unwrap_or_else(|| {
-                    Standard::from_embedded(hyphenation::Language::EnglishUS)
-                        .expect("embedded dictionary")
-                })
-        })
-    }
-
     /// Prepares values that fit `fields` (see `values::compatible_values`)
     #[async_recursion]
-    async fn values(
-        &mut self,
-        fields: &[Field],
-        values: &FieldValues,
-        language: Option<Language>,
-    ) -> PreparedValues {
+    async fn values(&mut self, fields: &[Field], values: &FieldValues) -> PreparedValues {
         let mut prepared = PreparedValues::new();
         for field in fields {
             let Some(value) = values.0.get(&field.name) else {
                 continue;
             };
-            if let Some(value) = self.value(field, value, language).await {
+            if let Some(value) = self.value(field, value).await {
                 prepared.insert(field.name.clone(), value);
             }
         }
         prepared
     }
 
-    async fn value(
-        &mut self,
-        field: &Field,
-        value: &FieldValue,
-        language: Option<Language>,
-    ) -> Option<PreparedValue> {
+    async fn value(&mut self, field: &Field, value: &FieldValue) -> Option<PreparedValue> {
         Some(match value {
             FieldValue::Text(text) | FieldValue::CslStyle(text) | FieldValue::Ddc(text) => {
                 PreparedValue::Text(text.clone())
@@ -343,12 +237,8 @@ impl Preparer<'_> {
             FieldValue::Float(float) => PreparedValue::Float(*float),
             FieldValue::Bool(bool) => PreparedValue::Bool(*bool),
             FieldValue::Date(date) => PreparedValue::Date(DetailedDate::from(*date)),
-            FieldValue::DateTime(date_time) => PreparedValue::DateTime(PreparedDateTime {
-                date: DetailedDate::from(date_time.date()),
-                time: date_time.format("%H:%M").to_string(),
-                iso: date_time.format("%Y-%m-%dT%H:%M:%S").to_string(),
-            }),
-            FieldValue::Time(time) => PreparedValue::Text(time.format("%H:%M:%S").to_string()),
+            FieldValue::DateTime(date_time) => PreparedValue::DateTime((*date_time).into()),
+            FieldValue::Time(time) => PreparedValue::Time((*time).into()),
             FieldValue::Choice(choice) => PreparedValue::Choice(prepared_choice(field, choice)),
             FieldValue::Choices(choices) => PreparedValue::Choices(
                 choices
@@ -356,7 +246,7 @@ impl Preparer<'_> {
                     .map(|choice| prepared_choice(field, choice))
                     .collect(),
             ),
-            FieldValue::Yrs(id) => PreparedValue::Content(self.content(*id, language).await),
+            FieldValue::Yrs(id) => PreparedValue::Content(self.content(*id).await),
             FieldValue::Files(files) => PreparedValue::Files(
                 files
                     .iter()
@@ -368,10 +258,10 @@ impl Preparer<'_> {
                     .collect(),
             ),
             FieldValue::Group(values) => {
-                let FieldType::FieldGroup { fields } = &field.field_type else {
+                let FieldType::FieldGroup { fields, .. } = &field.field_type else {
                     return None;
                 };
-                PreparedValue::Group(self.values(fields, values, language).await)
+                PreparedValue::Group(self.values(fields, values).await)
             }
             FieldValue::List(rows) => {
                 let FieldType::List { fields, .. } = &field.field_type else {
@@ -379,12 +269,12 @@ impl Preparer<'_> {
                 };
                 let mut prepared = Vec::with_capacity(rows.len());
                 for row in rows {
-                    prepared.push(self.values(fields, row, language).await);
+                    prepared.push(self.values(fields, row).await);
                 }
                 PreparedValue::List(prepared)
             }
             FieldValue::Persons(links) => {
-                let persons = self.persons(links).await;
+                let persons = self.persons(links);
                 self.aggregated
                     .entry(field.name.clone())
                     .or_default()
@@ -396,20 +286,21 @@ impl Preparer<'_> {
         })
     }
 
-    async fn persons(&mut self, links: &[PersonUuidOrString]) -> Vec<PersonOrString> {
+    fn persons(&mut self, links: &[PersonUuidOrString]) -> Vec<PersonOrString> {
         let mut persons = Vec::with_capacity(links.len());
         for link in links {
             match link {
                 PersonUuidOrString::PersonUuid(id) => {
-                    let person = match self.ctx.in_memory_persons.get(id) {
-                        Some(person) => Ok(person.clone()),
-                        None => persons::get(self.ctx.pool, *id).await,
-                    };
-                    match person {
-                        Ok(person) => persons.push(PersonOrString::Person(person.into())),
-                        Err(e) => self
+                    match self
+                        .ctx
+                        .in_memory_persons
+                        .get(id)
+                        .or_else(|| self.persons.get(id))
+                    {
+                        Some(person) => persons.push(PersonOrString::Person(person.clone().into())),
+                        None => self
                             .warnings
-                            .push(format!("The person {id} couldn't be loaded: {e}")),
+                            .push(format!("The person {id} couldn't be loaded")),
                     }
                 }
                 PersonUuidOrString::NameString(name) => {
@@ -421,14 +312,13 @@ impl Preparer<'_> {
     }
 
     /// Renders the blocks of a document, endnotes are numbered per document
-    async fn content(&mut self, id: Uuid, language: Option<Language>) -> PreparedContent {
-        let state = self.ctx.docs.read(id).await;
+    async fn content(&mut self, id: Uuid) -> PreparedContent {
+        let state = self.ctx.docs.read(id).await.unwrap_or_else(|e| {
+            self.warnings
+                .push(format!("The document {id} couldn't be read: {e}"));
+            vec![]
+        });
         let blocks = decode_yjs_content(&state).unwrap_or_default();
-        let soft_hyphens = self.settings.soft_hyphens;
-        let uploads_dir = self.ctx.uploads_dir;
-        // the dictionary is borrowed from `self`, the citations too
-        self.dict(language);
-        let dict = &self.dicts[&language.map(|language| language.as_tag().to_string())];
         let mut endnote_storage: Vec<(Uuid, String)> = vec![];
         let mut prepared_blocks = Vec::with_capacity(blocks.len());
         for block in blocks {
@@ -436,10 +326,8 @@ impl Preparer<'_> {
                 render_content_block(
                     block,
                     &mut endnote_storage,
-                    dict,
-                    &self.settings.citations,
-                    uploads_dir,
-                    soft_hyphens,
+                    &self.citations,
+                    self.ctx.uploads_dir,
                 )
                 .await,
             );
@@ -554,7 +442,6 @@ mod tests {
         let settings = ProjectSettingsV5 {
             toc_enabled: true,
             cover_image_path: Some(cover.to_string()),
-            add_soft_hyphens: false,
             ..Default::default()
         };
         let sections = vec![
@@ -597,7 +484,7 @@ mod tests {
             in_memory_persons: &no_persons,
             filter,
         };
-        let prepared = prepare_project_v2(project(), &ctx(None)).await;
+        let prepared = prepare_project(project(), &ctx(None)).await;
         let json = serde_json::to_value(&prepared).unwrap();
 
         assert_eq!(json["project"]["title"], "Book");
@@ -635,7 +522,7 @@ mod tests {
         // the filter applies to the children of the root sections
         let second = sections[1].id.unwrap();
         let filter = [second];
-        let prepared = prepare_project_v2(project(), &ctx(Some(&filter))).await;
+        let prepared = prepare_project(project(), &ctx(Some(&filter))).await;
         let json = serde_json::to_value(&prepared).unwrap();
         let chapters = json["views"]["contents"]["children"].as_array().unwrap();
         assert_eq!(chapters.len(), 1);

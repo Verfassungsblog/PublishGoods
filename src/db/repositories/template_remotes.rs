@@ -1,13 +1,15 @@
 //! `template_remotes`: the git remote of a template, see [`crate::templates_editor::remote`].
 
 use super::DbError;
+use crate::projects::api::Patch;
 use chrono::{DateTime, Utc};
+use sqlx::PgPool;
 use sqlx::postgres::PgExecutor;
 use uuid::Uuid;
 
 /// The git remote of a template, with its deploy key. Deliberately not `Serialize`: the private
 /// key must never end up in a response or a log.
-#[derive(sqlx::FromRow)]
+#[derive(Clone, sqlx::FromRow)]
 pub struct TemplateRemote {
     pub template_id: Uuid,
     pub url: String,
@@ -57,56 +59,96 @@ pub async fn auto_push_enabled<'e>(
     Ok(enabled.unwrap_or(false))
 }
 
-/// Adds the remote of a template that has none, with its deploy key.
+/// Adds the remote of a template that has none, with its deploy key. `last_push_at` and
+/// `last_pull_at` of `remote` are ignored.
 pub async fn create<'e>(
     exec: impl PgExecutor<'e>,
-    template_id: Uuid,
-    url: &str,
-    branch: &str,
-    auto_push: bool,
-    public_key: &str,
-    private_key: &str,
+    remote: &TemplateRemote,
 ) -> Result<TemplateRemote, DbError> {
     Ok(sqlx::query_as(
-        "INSERT INTO template_remotes (template_id, url, branch, auto_push, public_key, private_key)
-         VALUES ($1, $2, $3, $4, $5, $6)
+        "INSERT INTO template_remotes
+             (template_id, url, branch, auto_push, public_key, private_key, host_key_sha256)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)
          RETURNING *",
     )
-    .bind(template_id)
-    .bind(url)
-    .bind(branch)
-    .bind(auto_push)
-    .bind(public_key)
-    .bind(private_key)
+    .bind(remote.template_id)
+    .bind(&remote.url)
+    .bind(&remote.branch)
+    .bind(remote.auto_push)
+    .bind(&remote.public_key)
+    .bind(&remote.private_key)
+    .bind(&remote.host_key_sha256)
     .fetch_one(exec)
     .await?)
 }
 
-/// Changes the remote of a template. It keeps its deploy key, so changing the branch doesn't
-/// invalidate the key registered at the remote. `forget_host_key` drops the remembered host key,
-/// for a remote on another host.
-pub async fn update<'e>(
-    exec: impl PgExecutor<'e>,
+/// Changes of a template's remote, see [`update`]. `None` leaves a field as it is.
+#[derive(Debug, Default)]
+pub struct PatchTemplateRemote {
+    pub url: Option<String>,
+    pub branch: Option<String>,
+    pub auto_push: Option<bool>,
+    /// New deploy key: public and private key, OpenSSH format
+    pub key: Option<(String, String)>,
+    /// `Some(None)` forgets the remembered host key, e.g. for a remote on another host
+    pub host_key_sha256: Option<Option<Vec<u8>>>,
+}
+
+impl Patch<PatchTemplateRemote, TemplateRemote> for TemplateRemote {
+    fn patch(&mut self, patch: PatchTemplateRemote) -> TemplateRemote {
+        let mut remote = self.clone();
+        if let Some(url) = patch.url {
+            remote.url = url;
+        }
+        if let Some(branch) = patch.branch {
+            remote.branch = branch;
+        }
+        if let Some(auto_push) = patch.auto_push {
+            remote.auto_push = auto_push;
+        }
+        if let Some((public_key, private_key)) = patch.key {
+            remote.public_key = public_key;
+            remote.private_key = private_key;
+        }
+        if let Some(host_key_sha256) = patch.host_key_sha256 {
+            remote.host_key_sha256 = host_key_sha256;
+        }
+        remote
+    }
+}
+
+/// Applies `patch` to the remote of a template, with the row locked so concurrent changes of
+/// other fields aren't lost. Returns the changed remote.
+pub async fn update(
+    pool: &PgPool,
     template_id: Uuid,
-    url: &str,
-    branch: &str,
-    auto_push: bool,
-    forget_host_key: bool,
+    patch: PatchTemplateRemote,
 ) -> Result<TemplateRemote, DbError> {
-    sqlx::query_as(
+    let mut tx = pool.begin().await?;
+    let mut remote: TemplateRemote =
+        sqlx::query_as("SELECT * FROM template_remotes WHERE template_id = $1 FOR UPDATE")
+            .bind(template_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or(DbError::NotFound("template remote"))?;
+    let remote = remote.patch(patch);
+    let remote = sqlx::query_as(
         "UPDATE template_remotes
-         SET url = $2, branch = $3, auto_push = $4,
-             host_key_sha256 = CASE WHEN $5 THEN NULL ELSE host_key_sha256 END
+         SET url = $2, branch = $3, auto_push = $4, public_key = $5, private_key = $6,
+             host_key_sha256 = $7
          WHERE template_id = $1 RETURNING *",
     )
     .bind(template_id)
-    .bind(url)
-    .bind(branch)
-    .bind(auto_push)
-    .bind(forget_host_key)
-    .fetch_optional(exec)
-    .await?
-    .ok_or(DbError::NotFound("template remote"))
+    .bind(&remote.url)
+    .bind(&remote.branch)
+    .bind(remote.auto_push)
+    .bind(&remote.public_key)
+    .bind(&remote.private_key)
+    .bind(&remote.host_key_sha256)
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(remote)
 }
 
 /// Removes the remote of a template. Fails with [`DbError::NotFound`] if it has none.
@@ -115,43 +157,6 @@ pub async fn delete<'e>(exec: impl PgExecutor<'e>, template_id: Uuid) -> Result<
         .bind(template_id)
         .execute(exec)
         .await?;
-    if result.rows_affected() == 0 {
-        return Err(DbError::NotFound("template remote"));
-    }
-    Ok(())
-}
-
-/// Replaces the deploy key of a template's remote.
-pub async fn set_key<'e>(
-    exec: impl PgExecutor<'e>,
-    template_id: Uuid,
-    public_key: &str,
-    private_key: &str,
-) -> Result<TemplateRemote, DbError> {
-    sqlx::query_as(
-        "UPDATE template_remotes SET public_key = $2, private_key = $3
-         WHERE template_id = $1 RETURNING *",
-    )
-    .bind(template_id)
-    .bind(public_key)
-    .bind(private_key)
-    .fetch_optional(exec)
-    .await?
-    .ok_or(DbError::NotFound("template remote"))
-}
-
-/// Remembers (`Some`) or forgets (`None`) the host key of a template's remote.
-pub async fn set_host_key<'e>(
-    exec: impl PgExecutor<'e>,
-    template_id: Uuid,
-    host_key_sha256: Option<&[u8]>,
-) -> Result<(), DbError> {
-    let result =
-        sqlx::query("UPDATE template_remotes SET host_key_sha256 = $2 WHERE template_id = $1")
-            .bind(template_id)
-            .bind(host_key_sha256)
-            .execute(exec)
-            .await?;
     if result.rows_affected() == 0 {
         return Err(DbError::NotFound("template remote"));
     }
@@ -211,7 +216,7 @@ pub async fn log<'e>(
 ) -> Result<Vec<GitLogEntry>, DbError> {
     Ok(sqlx::query_as(
         "SELECT operation, success, message, created_at FROM template_git_log
-         WHERE template_id = $1 ORDER BY id DESC",
+         WHERE template_id = $1 ORDER BY created_at DESC, id",
     )
     .bind(template_id)
     .fetch_all(exec)

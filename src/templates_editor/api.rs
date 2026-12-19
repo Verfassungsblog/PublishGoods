@@ -3,8 +3,7 @@ use crate::permissions::AuthorizedTemplate;
 use crate::settings::Settings;
 use crate::storage::ProjectTemplateV2;
 use crate::templates_editor::git;
-use crate::templates_editor::legacy_template::legacy_layout;
-use crate::templates_editor::template::{TemplateData, TemplateLayout};
+use crate::templates_editor::template::TemplateLayout;
 use crate::utils::api_helpers::{APIResult, ApiError, ApiErrorType};
 use rocket::State;
 use rocket::form::Form;
@@ -12,6 +11,7 @@ use rocket::fs::{NamedFile, TempFile};
 use rocket::http::Status;
 use rocket::serde::json::Json;
 use sqlx::PgPool;
+use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::path::PathBuf;
@@ -76,7 +76,7 @@ pub async fn update_template(
 ) -> APIResult<()> {
     let template_id = auth.id;
 
-    let template = template.into_inner();
+    let mut template = template.into_inner();
 
     // Check if id in template matches id in url
     if template_id != template.id {
@@ -87,13 +87,9 @@ pub async fn update_template(
         .into());
     }
 
-    if !template
-        .export_formats
-        .values()
-        .all(|format| is_valid_name(&format.slug))
-    {
-        return Err(ApiErrorType::BadRequest("Invalid Slug".to_string()).into());
-    }
+    // Formats saved before slugs were validated may have unusable ones: derive valid slugs for
+    // them instead of making the whole template unsaveable.
+    let renamed = normalize_export_format_slugs(&mut template.export_formats);
     let name = checked_template_name(&template.name)?;
 
     let lock = git::lock(template_id).await;
@@ -106,6 +102,9 @@ pub async fn update_template(
         &template.export_formats,
     )
     .await?;
+    for (old_slug, new_slug) in renamed {
+        move_legacy_format_dir(settings, template_id, &old_slug, &new_slug).await;
+    }
 
     git::commit(pool.inner(), settings, template_id, lock, "Update template").await;
 
@@ -121,12 +120,6 @@ pub fn checked_template_name(name: &str) -> Result<&str, ApiError> {
     }
 }
 
-#[derive(serde::Deserialize)]
-pub struct TemplateMetadata {
-    pub name: String,
-    pub description: String,
-}
-
 /// POST /api/templates/<_>/metadata
 /// Updates the name and description of a template. Unlike [`update_template`], it leaves the
 /// export formats alone, so an editor with an outdated copy of them (e.g. opened before a pull)
@@ -134,14 +127,17 @@ pub struct TemplateMetadata {
 #[post("/api/templates/<_>/metadata", data = "<metadata>")]
 pub async fn update_template_metadata(
     auth: AuthorizedTemplate,
-    metadata: Json<TemplateMetadata>,
+    metadata: Json<templates::PatchTemplateMetadata>,
     pool: &State<PgPool>,
     settings: &State<Settings>,
 ) -> APIResult<()> {
     let template_id = auth.id;
-    let name = checked_template_name(&metadata.name)?;
+    let mut patch = metadata.into_inner();
+    if let Some(name) = &patch.name {
+        patch.name = Some(checked_template_name(name)?.to_string());
+    }
     let lock = git::lock(template_id).await;
-    templates::update_metadata(pool.inner(), template_id, name, &metadata.description).await?;
+    templates::update_metadata(pool.inner(), template_id, patch).await?;
     git::commit(pool.inner(), settings, template_id, lock, "Update template").await;
     Ok(().into())
 }
@@ -220,20 +216,105 @@ pub fn is_valid_name(name: &str) -> bool {
         && !git::is_git_dir_name(name)
 }
 
-/// Safely combines a base path with a user input path. The input is sanitized, see
-/// [`sanitize_path`], and must consist of plain components only, none of them a `.git` name: files
-/// there would silently be left out of the template's history, see [`git::is_git_dir_name`].
-pub fn safe_path_combine(base_path: impl AsRef<Path>, user_input: &str) -> Result<PathBuf, ()> {
-    // Check what is actually used: sanitizing can turn `.g!it` into `.git`.
-    let sanitized_input = sanitize_path(user_input);
-    let is_safe = |c: Component| match c {
-        Component::Normal(name) => !name.to_str().is_some_and(git::is_git_dir_name),
-        _ => false,
+/// Derives a valid slug from an invalid `slug`: the part of it [`sanitize_path`] keeps (the
+/// directory the format's files were stored in so far), else one made from the format's `name`,
+/// else `"format"`.
+fn generate_slug(slug: &str, name: &str) -> String {
+    let from_name = name.trim().replace(char::is_whitespace, "-");
+    [slug, &from_name]
+        .into_iter()
+        .map(|s| sanitize_path(s).replace('/', "-"))
+        .find(|candidate| is_valid_name(candidate))
+        .unwrap_or_else(|| "format".to_string())
+}
+
+/// Replaces every invalid slug in `formats` by a generated one that is unique among the
+/// formats (valid slugs are never touched) and re-keys the map accordingly. Returns the
+/// `(old, new)` slug pairs that changed.
+fn normalize_export_format_slugs(
+    formats: &mut HashMap<String, ExportFormat>,
+) -> Vec<(String, String)> {
+    let (valid, mut invalid): (Vec<_>, Vec<_>) = std::mem::take(formats)
+        .into_values()
+        .partition(|format| is_valid_name(&format.slug));
+    formats.extend(
+        valid
+            .into_iter()
+            .map(|format| (format.slug.clone(), format)),
+    );
+    invalid.sort_by(|a, b| a.slug.cmp(&b.slug));
+
+    let mut renamed = Vec::new();
+    for mut format in invalid {
+        let old_slug = format.slug.clone();
+        let base = generate_slug(&old_slug, &format.name);
+        let mut slug = base.clone();
+        let mut counter = 2;
+        while formats.contains_key(&slug) {
+            slug = format!("{base}-{counter}");
+            counter += 1;
+        }
+        format.slug = slug.clone();
+        formats.insert(slug.clone(), format);
+        renamed.push((old_slug, slug));
+    }
+    renamed
+}
+
+/// Moves the files of a format whose invalid slug was replaced to the directory of its new
+/// slug. Best effort: the old directory is where [`sanitize_path`] put the files, which is
+/// usually already the new one. Never overwrites an existing directory.
+async fn move_legacy_format_dir(
+    settings: &Settings,
+    template_id: Uuid,
+    old_slug: &str,
+    new_slug: &str,
+) {
+    let base = formats_dir(settings, template_id);
+    let (Ok(old_path), Ok(new_path)) = (
+        safe_path_combine(&base, old_slug),
+        safe_new_path_combine(&base, new_slug),
+    ) else {
+        return;
     };
-    if sanitized_input.is_empty() || !Path::new(&sanitized_input).components().all(is_safe) {
+    if old_path == new_path
+        || !tokio::fs::try_exists(&old_path).await.unwrap_or(false)
+        || tokio::fs::try_exists(&new_path).await.unwrap_or(true)
+    {
+        return;
+    }
+    if let Err(e) = tokio::fs::rename(&old_path, &new_path).await {
+        error!(
+            "Couldn't move files of export format {old_slug:?} to {new_slug:?} in template {template_id}: {e}"
+        );
+    }
+}
+
+/// Safely combines a base path with a user input path. The input is sanitized, see
+/// [`sanitize_path`], and must consist of plain components only. `.git` names are allowed, so
+/// existing files there can still be read, deleted and moved away; see [`safe_new_path_combine`]
+/// for paths that are written to.
+pub fn safe_path_combine(base_path: impl AsRef<Path>, user_input: &str) -> Result<PathBuf, ()> {
+    let sanitized_input = sanitize_path(user_input);
+    let is_plain = |c: Component| matches!(c, Component::Normal(_));
+    if sanitized_input.is_empty() || !Path::new(&sanitized_input).components().all(is_plain) {
         return Err(());
     }
     Ok(base_path.as_ref().join(sanitized_input))
+}
+
+/// Like [`safe_path_combine`], for paths a template file is written to (created, edited or
+/// moved to): rejects paths with a `.git` component, see [`git::is_git_dir_name`]. Such files
+/// would silently be left out of the template's history.
+pub fn safe_new_path_combine(base_path: impl AsRef<Path>, user_input: &str) -> Result<PathBuf, ()> {
+    // Check what is actually used: sanitizing can turn `.g!it` into `.git`.
+    if sanitize_path(user_input)
+        .split('/')
+        .any(git::is_git_dir_name)
+    {
+        return Err(());
+    }
+    safe_path_combine(base_path, user_input)
 }
 
 /// Records a change of the template: new version, and a commit of the current state to its git
@@ -389,7 +470,7 @@ async fn update_file(
     content: String,
 ) -> APIResult<()> {
     let dir = settings.template_dir(template_id).join(prefix);
-    let Ok(full_path) = safe_path_combine(&dir, &path.to_string_lossy()) else {
+    let Ok(full_path) = safe_new_path_combine(&dir, &path.to_string_lossy()) else {
         eprintln!("Error updating asset, invalid path.");
         return Err(ApiErrorType::BadRequest("Invalid path".to_string()).into());
     };
@@ -430,7 +511,7 @@ async fn move_asset_in(
 
     let (Ok(old_path), Ok(new_path)) = (
         safe_path_combine(&base_path, &asset.old_path),
-        safe_path_combine(&base_path, &asset.new_path),
+        safe_new_path_combine(&base_path, &asset.new_path),
     ) else {
         eprintln!("Error moving asset, invalid path.");
         return Err(ApiErrorType::BadRequest("Invalid path".to_string()).into());
@@ -504,67 +585,28 @@ async fn delete_and_record(
     result.map_err(Into::into)
 }
 
-/// Error of a layout update: 400 if the body isn't a layout, 422 with the list of violated
-/// constraints if it is one but invalid
-#[derive(Debug)]
-pub enum LayoutError {
-    Api(ApiError),
-    Invalid(Vec<String>),
-}
-
-impl From<ApiError> for LayoutError {
-    fn from(error: ApiError) -> Self {
-        LayoutError::Api(error)
-    }
-}
-
-impl From<crate::db::repositories::DbError> for LayoutError {
-    fn from(error: crate::db::repositories::DbError) -> Self {
-        LayoutError::Api(error.into())
-    }
-}
-
-impl<'r> rocket::response::Responder<'r, 'static> for LayoutError {
-    fn respond_to(self, request: &'r rocket::Request<'_>) -> rocket::response::Result<'static> {
-        match self {
-            LayoutError::Api(error) => error.respond_to(request),
-            LayoutError::Invalid(errors) => {
-                let body = serde_json::json!({ "errors": errors }).to_string();
-                rocket::Response::build()
-                    .status(Status::UnprocessableEntity)
-                    .header(rocket::http::ContentType::JSON)
-                    .sized_body(body.len(), std::io::Cursor::new(body))
-                    .ok()
-            }
-        }
-    }
-}
-
 /// GET /api/templates/<_>/layout
-/// The layout of the template (the views of its projects), the legacy layout if it has none yet
+/// The layout of the template (the views of its projects)
 #[get("/api/templates/<_>/layout")]
 pub async fn get_layout(
     auth: AuthorizedTemplate,
     pool: &State<PgPool>,
 ) -> APIResult<TemplateLayout> {
-    Ok(templates::get_layout(pool.inner(), auth.id)
-        .await?
-        .unwrap_or_else(legacy_layout)
-        .into())
+    Ok(templates::get_layout(pool.inner(), auth.id).await?.into())
 }
 
 /// PUT /api/templates/<_>/layout
 /// Replaces the layout with the JSON body. A body that isn't a layout is rejected with 400 (with
-/// line and column), an invalid layout with 422 and the list of errors. Projects pick the change
-/// up when they are opened: missing sections are created, values of removed fields are kept but
-/// hidden.
+/// line and column), an invalid layout with 422 and the list of errors as
+/// [`ApiErrorType::InvalidValues`]. Projects pick the change up when they are opened: missing
+/// sections are created, values of removed fields are kept but hidden.
 #[put("/api/templates/<_>/layout", data = "<body>")]
 pub async fn put_layout(
     auth: AuthorizedTemplate,
     body: String,
     pool: &State<PgPool>,
     settings: &State<Settings>,
-) -> Result<crate::utils::api_helpers::APIResponse<()>, LayoutError> {
+) -> APIResult<()> {
     let template_id = auth.id;
     let layout: TemplateLayout = serde_json::from_str(&body).map_err(|e| {
         ApiError::from(ApiErrorType::BadRequest(format!(
@@ -573,21 +615,13 @@ pub async fn put_layout(
             e.column()
         )))
     })?;
-    let template = templates::get(pool.inner(), template_id).await?;
-    let data = TemplateData {
-        name: template.name,
-        description: template.description,
-        export_formats: template.export_formats,
-        layout,
-    };
-    if let Err(errors) = data.validate() {
-        return Err(LayoutError::Invalid(
-            errors.iter().map(ToString::to_string).collect(),
-        ));
+    if let Err(errors) = layout.validate() {
+        let errors: Vec<String> = errors.iter().map(ToString::to_string).collect();
+        return Err(ApiError::invalid_values(errors));
     }
 
     let lock = git::lock(template_id).await;
-    templates::set_layout(pool.inner(), template_id, &data.layout).await?;
+    templates::set_layout(pool.inner(), template_id, &layout).await?;
     record_change(pool.inner(), settings, template_id, lock, "Update layout").await?;
     Ok(().into())
 }
@@ -638,16 +672,65 @@ mod tests {
         assert_eq!(sanitize_path("/a/./b//c"), "a/b/c");
     }
 
+    fn format(slug: &str, name: &str) -> ExportFormat {
+        ExportFormat {
+            slug: slug.to_string(),
+            name: name.to_string(),
+            export_steps: vec![],
+            output_files: vec![],
+            preview_pdf_path: None,
+        }
+    }
+
     #[test]
-    fn test_paths_reject_git_dir_components() {
+    fn test_generate_slug() {
+        assert_eq!(generate_slug("print pdf", "Print"), "printpdf");
+        assert_eq!(generate_slug("a/b", "x"), "a-b");
+        assert_eq!(generate_slug("..", "My Format"), "My-Format");
+        assert_eq!(generate_slug("///", "!!!"), "format");
+    }
+
+    #[test]
+    fn test_normalize_export_format_slugs() {
+        let mut formats = HashMap::new();
+        for f in [
+            format("pdf", "Pdf"),
+            format("p df", "A"),
+            format("pdf ", "B"),
+            format("", "Epub"),
+        ] {
+            formats.insert(f.slug.clone(), f);
+        }
+
+        let renamed = normalize_export_format_slugs(&mut formats);
+
+        assert_eq!(formats.len(), 4);
+        assert!(
+            formats
+                .iter()
+                .all(|(k, f)| *k == f.slug && is_valid_name(k))
+        );
+        assert_eq!(formats["pdf"].name, "Pdf");
+        assert_eq!(renamed.len(), 3);
+        assert!(formats.contains_key("Epub"));
+    }
+
+    #[test]
+    fn test_new_paths_reject_git_dir_components() {
         let base = "/data/templates/t/assets";
         for reserved in [".git/config", "a/.GIT/b", ".git", "a/.git.", "a/.g!it/x"] {
-            assert_eq!(safe_path_combine(base, reserved), Err(()), "{reserved:?}");
+            assert_eq!(
+                safe_new_path_combine(base, reserved),
+                Err(()),
+                "{reserved:?}"
+            );
             assert!(checked_new_name(reserved).is_err(), "{reserved:?}");
         }
+        // existing files there can still be read, deleted and moved away
+        assert!(safe_path_combine(base, ".git/config").is_ok());
         // other names git treats specially are ordinary template files
         for name in [".gitignore", "a/.gitattributes", ".github/x", "a/b.css"] {
-            assert!(safe_path_combine(base, name).is_ok(), "{name:?}");
+            assert!(safe_new_path_combine(base, name).is_ok(), "{name:?}");
             assert!(checked_new_name(name).is_ok(), "{name:?}");
         }
         assert!(checked_new_name("").is_err());
@@ -960,7 +1043,8 @@ pub async fn add_export_format(
     }
 
     // Add folder in file system
-    let Ok(new_path) = safe_path_combine(formats_dir(settings, template_id), &format.slug) else {
+    let Ok(new_path) = safe_new_path_combine(formats_dir(settings, template_id), &format.slug)
+    else {
         eprintln!("Error creating export Format, invalid slug.");
         return Err(ApiErrorType::BadRequest("Invalid Slug".to_string()).into());
     };
@@ -1031,7 +1115,7 @@ pub async fn update_export_format_metadata(
         let base_path = formats_dir(settings, template_id);
         let (Ok(old_path), Ok(new_path)) = (
             safe_path_combine(&base_path, &old_slug),
-            safe_path_combine(&base_path, &new_slug),
+            safe_new_path_combine(&base_path, &new_slug),
         ) else {
             return Err(ApiErrorType::BadRequest("Invalid Slug".to_string()).into());
         };

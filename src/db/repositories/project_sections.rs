@@ -34,29 +34,12 @@ pub struct StoredSection {
     /// Root view name for root sections, sub view name for sub sections, `None` for children
     pub slot: Option<String>,
     pub view: String,
-    #[serde(skip)]
-    pub position: f64,
     #[sqlx(rename = "field_values", json)]
     pub values: FieldValues,
 }
 
-impl StoredSection {
-    pub fn is_child(&self) -> bool {
-        self.slot.is_none()
-    }
-}
-
-/// `SELECT` of a [`StoredSection`], followed by `$rest`
-macro_rules! select_section {
-    ($rest:literal) => {
-        concat!(
-            "SELECT id, parent_id, slot, view, position, field_values FROM project_sections ",
-            $rest
-        )
-    };
-}
-
-/// The layout of a project's template, or the [`legacy_layout`] if it has no template.
+/// The layout of a project's template (see `templates::get_layout`), or the [`legacy_layout`]
+/// if it has no template.
 pub async fn layout_for<'e>(
     exec: impl PgExecutor<'e>,
     project_id: Uuid,
@@ -68,12 +51,8 @@ pub async fn layout_for<'e>(
     .bind(project_id)
     .fetch_optional(exec)
     .await?;
-    match layout {
-        None => Err(DbError::NotFound("project")),
-        Some((Some(Json(layout)),)) => Ok(layout),
-        // no template, or a template not migrated yet
-        Some((None,)) => Ok(legacy_layout()),
-    }
+    let (layout,) = layout.ok_or(DbError::NotFound("project"))?;
+    Ok(layout.map_or_else(legacy_layout, |Json(layout)| layout))
 }
 
 /// Whether the project has any sections (i.e. has been created or migrated as v2 project)
@@ -89,44 +68,55 @@ pub async fn has_sections<'e>(
     )
 }
 
-/// Every section row of the project, children ordered by position
-pub async fn get_rows<'e>(
-    exec: impl PgExecutor<'e>,
-    project_id: Uuid,
-) -> Result<Vec<StoredSection>, DbError> {
-    Ok(sqlx::query_as(select_section!(
-        "WHERE project_id = $1 ORDER BY position, created_at, id"
-    ))
-    .bind(project_id)
-    .fetch_all(exec)
-    .await?)
-}
-
 /// One section row, scoped to the project
 pub async fn get<'e>(
     exec: impl PgExecutor<'e>,
     project_id: Uuid,
     id: Uuid,
 ) -> Result<StoredSection, DbError> {
-    sqlx::query_as(select_section!("WHERE project_id = $1 AND id = $2"))
-        .bind(project_id)
-        .bind(id)
-        .fetch_optional(exec)
-        .await?
-        .ok_or(DbError::NotFound("section"))
+    sqlx::query_as(
+        "SELECT id, parent_id, slot, view, field_values FROM project_sections
+         WHERE project_id = $1 AND id = $2",
+    )
+    .bind(project_id)
+    .bind(id)
+    .fetch_optional(exec)
+    .await?
+    .ok_or(DbError::NotFound("section"))
 }
 
-/// The whole content of the project
+/// The section rows with the given ids, scoped to the project (ids of other projects are left
+/// out)
+pub async fn get_many<'e>(
+    exec: impl PgExecutor<'e>,
+    project_id: Uuid,
+    ids: &[Uuid],
+) -> Result<Vec<StoredSection>, DbError> {
+    Ok(sqlx::query_as(
+        "SELECT id, parent_id, slot, view, field_values FROM project_sections
+         WHERE project_id = $1 AND id = ANY($2)",
+    )
+    .bind(project_id)
+    .bind(ids)
+    .fetch_all(exec)
+    .await?)
+}
+
+/// The whole content of the project. Rows whose parent is missing can't exist (foreign key),
+/// rows on a cycle are left out.
 pub async fn get_tree<'e>(
     exec: impl PgExecutor<'e>,
     project_id: Uuid,
 ) -> Result<ProjectViews, DbError> {
-    Ok(build_tree(get_rows(exec, project_id).await?))
-}
+    let rows: Vec<StoredSection> = sqlx::query_as(
+        "SELECT id, parent_id, slot, view, field_values FROM project_sections
+         WHERE project_id = $1 ORDER BY position, created_at, id",
+    )
+    .bind(project_id)
+    .fetch_all(exec)
+    .await?;
 
-/// Assembles rows (ordered by position) into the tree. Rows whose parent is missing can't
-/// exist (foreign key), rows on a cycle are left out.
-pub fn build_tree(rows: Vec<StoredSection>) -> ProjectViews {
+    // rows are ordered by position, so children keep their order
     let mut by_parent: HashMap<Option<Uuid>, Vec<StoredSection>> = HashMap::new();
     for row in rows {
         by_parent.entry(row.parent_id).or_default().push(row);
@@ -153,16 +143,16 @@ pub fn build_tree(rows: Vec<StoredSection>) -> ProjectViews {
         section
     }
     let roots = by_parent.remove(&None).unwrap_or_default();
-    ProjectViews(
+    Ok(ProjectViews(
         roots
             .into_iter()
             .filter_map(|row| Some((row.slot.clone()?, build(row, &mut by_parent))))
             .collect(),
-    )
+    ))
 }
 
-/// Inserts `section` with its whole subtree. `slot` must be set for root and sub sections,
-/// `position` is only used for children.
+/// Inserts `section` with its whole subtree (and the references of its values) at once. `slot`
+/// must be set for root and sub sections, `position` is only used for children.
 pub async fn insert_tree(
     conn: &mut PgConnection,
     project_id: Uuid,
@@ -171,24 +161,26 @@ pub async fn insert_tree(
     position: f64,
     section: &Section,
 ) -> Result<(), DbError> {
-    // iterative, so the future doesn't have to be boxed for recursion
+    #[derive(Default)]
+    struct Rows<'a> {
+        ids: Vec<Uuid>,
+        parents: Vec<Option<Uuid>>,
+        slots: Vec<Option<String>>,
+        views: Vec<&'a str>,
+        positions: Vec<f64>,
+        values: Vec<Json<&'a FieldValues>>,
+    }
+    let mut rows = Rows::default();
+    let mut refs: Vec<(Uuid, values::Refs)> = vec![];
     let mut stack = vec![(parent_id, slot.map(str::to_string), position, section)];
     while let Some((parent_id, slot, position, section)) = stack.pop() {
-        sqlx::query(
-            "INSERT INTO project_sections (id, project_id, parent_id, slot, view, position, field_values)
-             VALUES ($1, $2, $3, $4, $5, $6, $7)",
-        )
-        .bind(section.id)
-        .bind(project_id)
-        .bind(parent_id)
-        .bind(&slot)
-        .bind(&section.view)
-        .bind(position)
-        .bind(Json(&section.values))
-        .execute(&mut *conn)
-        .await?;
-        sync_refs(conn, project_id, section.id, &section.values).await?;
-
+        rows.ids.push(section.id);
+        rows.parents.push(parent_id);
+        rows.slots.push(slot);
+        rows.views.push(&section.view);
+        rows.positions.push(position);
+        rows.values.push(Json(&section.values));
+        refs.push((section.id, values::collect_refs(&section.values)));
         for (slot, sub_section) in &section.sub_sections {
             stack.push((Some(section.id), Some(slot.clone()), 0.0, sub_section));
         }
@@ -201,7 +193,23 @@ pub async fn insert_tree(
             ));
         }
     }
-    Ok(())
+    // the foreign key to the parent is checked at the end of the statement
+    sqlx::query(
+        "INSERT INTO project_sections (id, project_id, parent_id, slot, view, position, field_values)
+         SELECT id, $1, parent, slot, view, pos, vals
+         FROM UNNEST($2::uuid[], $3::uuid[], $4::text[], $5::text[], $6::float8[], $7::jsonb[])
+             AS t(id, parent, slot, view, pos, vals)",
+    )
+    .bind(project_id)
+    .bind(&rows.ids)
+    .bind(&rows.parents)
+    .bind(&rows.slots)
+    .bind(&rows.views)
+    .bind(&rows.positions)
+    .bind(&rows.values)
+    .execute(&mut *conn)
+    .await?;
+    insert_refs(conn, project_id, refs).await
 }
 
 /// Creates the sections of a new project: one per root view of `layout` (with their sub views),
@@ -214,15 +222,10 @@ pub async fn create_for_project(
 ) -> Result<ProjectViews, DbError> {
     let mut tree = ProjectViews::default();
     values::reconcile(layout, &mut tree);
-    if let Some(root) = layout
-        .root_views
-        .iter()
-        .find(|root| values::role_field(layout, root, FieldRole::Title).is_some())
+    if let Some((root, field)) = values::root_role_field(layout, FieldRole::Title)
+        && let Some(section) = tree.0.get_mut(root)
     {
-        let field = values::role_field(layout, root, FieldRole::Title).expect("found above");
-        if let Some(section) = tree.0.get_mut(root) {
-            field.set(section, FieldValue::Text(title.to_string()));
-        }
+        field.set(section, FieldValue::Text(title.to_string()));
     }
     for (slot, section) in &tree.0 {
         insert_tree(conn, project_id, None, Some(slot), 0.0, section).await?;
@@ -230,49 +233,83 @@ pub async fn create_for_project(
     Ok(tree)
 }
 
-/// Rewrites the side tables of a section from its values
-async fn sync_refs(
+/// Adds the side table rows of the references of fresh sections
+async fn insert_refs(
     conn: &mut PgConnection,
     project_id: Uuid,
-    section_id: Uuid,
-    values: &FieldValues,
+    refs: Vec<(Uuid, values::Refs)>,
 ) -> Result<(), DbError> {
-    let refs = values::collect_refs(values);
-    sqlx::query("DELETE FROM project_section_persons WHERE section_id = $1")
-        .bind(section_id)
-        .execute(&mut *conn)
-        .await?;
-    if !refs.persons.is_empty() {
-        let (ids, paths): (Vec<Uuid>, Vec<String>) = refs.persons.into_iter().unzip();
+    // (section ids, referenced ids, field paths)
+    type Columns = (Vec<Uuid>, Vec<Uuid>, Vec<String>);
+    let (mut persons, mut docs): (Columns, Columns) = Default::default();
+    for (section_id, refs) in refs {
+        for (columns, refs) in [(&mut persons, refs.persons), (&mut docs, refs.docs)] {
+            for (id, path) in refs {
+                columns.0.push(section_id);
+                columns.1.push(id);
+                columns.2.push(path);
+            }
+        }
+    }
+    if !persons.0.is_empty() {
+        let (sections, ids, paths) = persons;
         sqlx::query(
             "INSERT INTO project_section_persons (section_id, person_id, field_path)
-             SELECT $1, * FROM UNNEST($2::uuid[], $3::text[])",
+             SELECT * FROM UNNEST($1::uuid[], $2::uuid[], $3::text[])",
         )
-        .bind(section_id)
+        .bind(&sections)
         .bind(&ids)
         .bind(&paths)
         .execute(&mut *conn)
         .await?;
     }
-
-    sqlx::query("DELETE FROM project_section_docs WHERE section_id = $1")
-        .bind(section_id)
-        .execute(&mut *conn)
-        .await?;
-    if !refs.docs.is_empty() {
-        let (ids, paths): (Vec<Uuid>, Vec<String>) = refs.docs.into_iter().unzip();
+    if !docs.0.is_empty() {
+        let (sections, ids, paths) = docs;
         sqlx::query(
             "INSERT INTO project_section_docs (doc_id, section_id, project_id, field_path)
-             SELECT d, $1, $2, p FROM UNNEST($3::uuid[], $4::text[]) AS t(d, p)",
+             SELECT d, s, $1, p FROM UNNEST($2::uuid[], $3::uuid[], $4::text[]) AS t(s, d, p)",
         )
-        .bind(section_id)
         .bind(project_id)
+        .bind(&sections)
         .bind(&ids)
         .bind(&paths)
         .execute(&mut *conn)
         .await?;
     }
     Ok(())
+}
+
+/// Rewrites the side tables of a section whose values changed from `old` to `new`, only the
+/// tables whose references changed
+async fn sync_refs(
+    conn: &mut PgConnection,
+    project_id: Uuid,
+    section_id: Uuid,
+    old: &FieldValues,
+    new: &FieldValues,
+) -> Result<(), DbError> {
+    let (old, new) = (values::collect_refs(old), values::collect_refs(new));
+    let mut fresh = values::Refs::default();
+    if sorted(old.persons) != sorted(new.persons.clone()) {
+        sqlx::query("DELETE FROM project_section_persons WHERE section_id = $1")
+            .bind(section_id)
+            .execute(&mut *conn)
+            .await?;
+        fresh.persons = new.persons;
+    }
+    if sorted(old.docs) != sorted(new.docs.clone()) {
+        sqlx::query("DELETE FROM project_section_docs WHERE section_id = $1")
+            .bind(section_id)
+            .execute(&mut *conn)
+            .await?;
+        fresh.docs = new.docs;
+    }
+    insert_refs(conn, project_id, vec![(section_id, fresh)]).await
+}
+
+fn sorted<T: Ord>(mut items: Vec<T>) -> Vec<T> {
+    items.sort();
+    items
 }
 
 /// Sets the top level fields in `set` and removes the ones in `remove`, merging into the stored
@@ -290,10 +327,13 @@ pub async fn write_values(
     remove: &[String],
     layout: &TemplateLayout,
 ) -> Result<FieldValues, DbError> {
-    let row: Option<(Json<FieldValues>, String)> = sqlx::query_as(
-        "UPDATE project_sections SET field_values = (field_values || $3) - $4::text[], updated_at = now()
-         WHERE project_id = $1 AND id = $2
-         RETURNING field_values, view",
+    let row: Option<(Json<FieldValues>, Json<FieldValues>, String)> = sqlx::query_as(
+        "UPDATE project_sections s
+         SET field_values = (s.field_values || $3) - $4::text[], updated_at = now()
+         FROM (SELECT id, field_values FROM project_sections
+               WHERE project_id = $1 AND id = $2 FOR UPDATE) old
+         WHERE s.id = old.id
+         RETURNING s.field_values, old.field_values, s.view",
     )
     .bind(project_id)
     .bind(id)
@@ -301,10 +341,10 @@ pub async fn write_values(
     .bind(remove)
     .fetch_optional(&mut *conn)
     .await?;
-    let Some((Json(values), view)) = row else {
+    let Some((Json(values), Json(old), view)) = row else {
         return Err(DbError::NotFound("section"));
     };
-    sync_refs(conn, project_id, id, &values).await?;
+    sync_refs(conn, project_id, id, &old, &values).await?;
 
     if let Some((title_view, title)) = title_field(layout) {
         let top = &title.field_path[0];
@@ -338,11 +378,13 @@ pub async fn write_values(
 /// The view holding the title of the project (the `Title` role of the first root view that has
 /// one, possibly in a sub view) and where to find it
 fn title_field(layout: &TemplateLayout) -> Option<(String, values::RoleField<'_>)> {
-    layout.root_views.iter().find_map(|root| {
-        let field = values::role_field(layout, root, FieldRole::Title)?;
-        let view = field.sub_path.last().unwrap_or(root).clone();
-        Some((view, field))
-    })
+    let (root, field) = values::root_role_field(layout, FieldRole::Title)?;
+    let view = field
+        .sub_path
+        .last()
+        .map_or(root, String::as_str)
+        .to_string();
+    Some((view, field))
 }
 
 /// Id of the section holding the project title, see [`title_field`]
@@ -351,14 +393,9 @@ async fn title_section(
     project_id: Uuid,
     layout: &TemplateLayout,
 ) -> Result<Option<Uuid>, DbError> {
-    let Some(root) = layout
-        .root_views
-        .iter()
-        .find(|root| values::role_field(layout, root, FieldRole::Title).is_some())
-    else {
+    let Some((root, field)) = values::root_role_field(layout, FieldRole::Title) else {
         return Ok(None);
     };
-    let field = values::role_field(layout, root, FieldRole::Title).expect("found above");
     let mut id: Option<Uuid> = sqlx::query_scalar(
         "SELECT id FROM project_sections WHERE project_id = $1 AND parent_id IS NULL AND slot = $2",
     )
@@ -400,36 +437,46 @@ async fn position_after(
     after: Uuid,
     moving: Option<Uuid>,
 ) -> Result<f64, DbError> {
-    for attempt in 0..2 {
-        let after_position: f64 = sqlx::query_scalar(
-            "SELECT position FROM project_sections
-             WHERE project_id = $1 AND parent_id = $2 AND id = $3 AND slot IS NULL",
-        )
-        .bind(project_id)
-        .bind(parent_id)
-        .bind(after)
-        .fetch_optional(&mut *conn)
-        .await?
-        .ok_or(DbError::NotFound("section"))?;
-        let next: Option<f64> = sqlx::query_scalar(
-            "SELECT position FROM project_sections
-             WHERE parent_id = $1 AND slot IS NULL AND position > $2 AND id IS DISTINCT FROM $3
-             ORDER BY position LIMIT 1",
-        )
-        .bind(parent_id)
-        .bind(after_position)
-        .bind(moving)
-        .fetch_optional(&mut *conn)
-        .await?;
-        match next {
-            None => return Ok(after_position + POSITION_GAP),
-            Some(next) if next - after_position >= 1e-6 || attempt == 1 => {
-                return Ok((after_position + next) / 2.0);
-            }
-            Some(_) => renormalize_children(conn, parent_id).await?,
+    let (after_position, next) = neighbours(conn, project_id, parent_id, after, moving).await?;
+    match next {
+        None => Ok(after_position + POSITION_GAP),
+        Some(next) if next - after_position >= 1e-6 => Ok((after_position + next) / 2.0),
+        Some(_) => {
+            renormalize_children(conn, parent_id).await?;
+            let (after_position, next) =
+                neighbours(conn, project_id, parent_id, after, moving).await?;
+            Ok(next.map_or(after_position + POSITION_GAP, |next| {
+                (after_position + next) / 2.0
+            }))
         }
     }
-    unreachable!("returns in the second attempt")
+}
+
+/// The position of the child `after` of `parent_id`, and of the child following it (leaving out
+/// `moving`)
+async fn neighbours(
+    conn: &mut PgConnection,
+    project_id: Uuid,
+    parent_id: Uuid,
+    after: Uuid,
+    moving: Option<Uuid>,
+) -> Result<(f64, Option<f64>), DbError> {
+    sqlx::query_as(
+        "SELECT a.position,
+                (SELECT n.position FROM project_sections n
+                 WHERE n.parent_id = $2 AND n.slot IS NULL AND n.position > a.position
+                   AND n.id IS DISTINCT FROM $4
+                 ORDER BY n.position LIMIT 1)
+         FROM project_sections a
+         WHERE a.project_id = $1 AND a.parent_id = $2 AND a.id = $3 AND a.slot IS NULL",
+    )
+    .bind(project_id)
+    .bind(parent_id)
+    .bind(after)
+    .bind(moving)
+    .fetch_optional(&mut *conn)
+    .await?
+    .ok_or(DbError::NotFound("section"))
 }
 
 /// Re-spaces the children of `parent_id` to `1000, 2000, …`
@@ -622,6 +669,16 @@ pub async fn all_doc_ids<'e>(
     )
 }
 
+/// The layout of the project and its complete tree, see [`reconcile`]
+pub async fn reconcile_project(
+    pool: &PgPool,
+    project_id: Uuid,
+) -> Result<(TemplateLayout, ProjectViews), DbError> {
+    let layout = layout_for(pool, project_id).await?;
+    let tree = reconcile(pool, project_id, &layout).await?;
+    Ok((layout, tree))
+}
+
 /// Adds what the layout requires but the project lacks (see [`values::reconcile`]) and returns
 /// the complete tree. Only locks and writes if something is missing.
 pub async fn reconcile(
@@ -630,12 +687,17 @@ pub async fn reconcile(
     layout: &TemplateLayout,
 ) -> Result<ProjectViews, DbError> {
     let mut tree = get_tree(pool, project_id).await?;
-    if values::reconcile(layout, &mut tree.clone()).is_empty() {
+    if !values::needs_reconcile(layout, &tree) {
         return Ok(tree);
     }
 
     let mut tx = pool.begin().await?;
-    lock_project(&mut tx, project_id).await?;
+    if !lock_project(&mut tx, project_id).await? {
+        // its old data would be hidden for good behind the new sections
+        return Err(DbError::Conflict(
+            "the project hasn't been converted to v2 yet".to_string(),
+        ));
+    }
     tree = get_tree(&mut *tx, project_id).await?;
     let changes = values::reconcile(layout, &mut tree);
     apply_reconciled(&mut tx, project_id, &changes, layout).await?;
@@ -643,14 +705,16 @@ pub async fn reconcile(
     Ok(tree)
 }
 
-/// Locks the project row until the end of the transaction, `NotFound` if it doesn't exist
-pub async fn lock_project(conn: &mut PgConnection, project_id: Uuid) -> Result<(), DbError> {
-    sqlx::query("SELECT 1 FROM projects WHERE id = $1 FOR UPDATE")
-        .bind(project_id)
-        .fetch_optional(&mut *conn)
-        .await?
-        .ok_or(DbError::NotFound("project"))?;
-    Ok(())
+/// Locks the project row until the end of the transaction, `NotFound` if it doesn't exist.
+/// Returns whether the project has been converted to v2 (see `db::template_v2_migration`).
+pub async fn lock_project(conn: &mut PgConnection, project_id: Uuid) -> Result<bool, DbError> {
+    sqlx::query_scalar!(
+        "SELECT v2_migrated FROM projects WHERE id = $1 FOR UPDATE",
+        project_id
+    )
+    .fetch_optional(&mut *conn)
+    .await?
+    .ok_or(DbError::NotFound("project"))
 }
 
 /// Writes the changes of [`values::reconcile`]
@@ -667,13 +731,8 @@ pub async fn apply_reconciled(
                 slot,
                 section,
             } => insert_tree(conn, project_id, *parent_id, Some(slot), 0.0, section).await?,
-            Reconciled::Field {
-                section_id,
-                field,
-                value,
-            } => {
-                let set = FieldValues(HashMap::from([(field.clone(), value.clone())]));
-                write_values(conn, project_id, *section_id, &set, &[], layout).await?;
+            Reconciled::Fields { section_id, set } => {
+                write_values(conn, project_id, *section_id, set, &[], layout).await?;
             }
         }
     }
@@ -782,7 +841,10 @@ mod tests {
         assert_eq!(tree.0.len(), 3);
         let again = reconcile(&pool, project, &layout).await.unwrap();
         assert_eq!(tree, again);
-        assert_eq!(get_rows(&pool, project).await.unwrap().len(), 3);
+        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM project_sections")
+            .fetch_one(&pool)
+            .await?;
+        assert_eq!(rows, 3);
         Ok(())
     }
 

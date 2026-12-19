@@ -1,5 +1,7 @@
 // Import API functions
-import {GitStatus, PdfVariant, ProjectTemplateV2, TemplateAPI, TemplateGitAPI} from "./api_requests";
+import {
+    GitStatus, InvalidValuesError, PdfVariant, ProjectTemplateV2, TemplateAPI, TemplateGitAPI, TemplateLayout
+} from "./api_requests";
 import * as Tools from "./tools";
 
 import {basicSetup, EditorView} from "codemirror"
@@ -866,10 +868,9 @@ async function show_layout() {
     current_export_format = null;
     clear_git_hash();
     const main = document.getElementById("template_editor_main_panel");
-    let layout: any;
+    let layout: TemplateLayout;
     try {
-        const response = await fetch(`/api/templates/${template_data.id}/layout`);
-        layout = (await response.json()).data;
+        layout = await template_api.get_layout(template_data.id);
     } catch (e) {
         console.error(e);
         Tools.show_alert("Couldn't load the layout.", "danger");
@@ -889,25 +890,17 @@ async function show_layout() {
     save_btn.addEventListener("click", async () => {
         save_btn.disabled = true;
         errors.classList.add("hide");
-        const response = await fetch(`/api/templates/${template_data.id}/layout`, {
-            method: "PUT",
-            headers: {"Content-Type": "application/json"},
-            body: layout_editor.state.doc.toString(),
-        });
-        if (response.ok) {
+        let messages: string[];
+        try {
+            await template_api.put_layout(template_data.id, layout_editor.state.doc.toString());
             Tools.show_alert("Layout saved.", "success");
             return;
+        } catch (e) {
+            messages = e instanceof InvalidValuesError
+                ? (e as InvalidValuesError<string[]>).errors
+                : [(e as Error).message];
         }
         save_btn.disabled = false;
-        let body: any = null;
-        try {
-            body = await response.json();
-        } catch (e) {
-            // no JSON body
-        }
-        const messages: string[] = response.status === 422 && body?.errors
-            ? body.errors
-            : [body?.error_description || `Couldn't save the layout (${response.status}).`];
         errors.innerHTML = "";
         const list = document.createElement("ul");
         list.className = "mb-0";

@@ -15,7 +15,6 @@
 //! names (`persons_projects.name` / `persons_sections.name`) are not persons and have no scope.
 
 use super::{DbError, project_sections};
-use crate::projects::api::views::section_title;
 use crate::templates_editor::template::{FieldValues, Section, TemplateLayout};
 use crate::templates_editor::values;
 use sqlx::PgPool;
@@ -102,6 +101,45 @@ pub async fn get(pool: &PgPool, id: Uuid) -> Result<Person, DbError> {
 
     person.bios = Some(fetch_bios(pool, id).await?);
     Ok(person)
+}
+
+/// The persons with the given ids, with their biographies. Ids without person are left out.
+pub async fn get_many(pool: &PgPool, ids: &[Uuid]) -> Result<HashMap<Uuid, Person>, DbError> {
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let persons: Vec<Person> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {PERSON_COLUMNS} FROM persons WHERE id = ANY($1)"
+    )))
+    .bind(ids)
+    .fetch_all(pool)
+    .await?;
+
+    #[derive(sqlx::FromRow)]
+    struct PersonBio {
+        person_id: Uuid,
+        #[sqlx(flatten)]
+        bio: Biography,
+    }
+    let bios: Vec<PersonBio> = sqlx::query_as(
+        "SELECT person_id, content, language FROM biographies WHERE person_id = ANY($1)",
+    )
+    .bind(ids)
+    .fetch_all(pool)
+    .await?;
+    let mut persons: HashMap<Uuid, Person> = persons
+        .into_iter()
+        .filter_map(|mut person| {
+            person.bios = Some(vec![]);
+            Some((person.id?, person))
+        })
+        .collect();
+    for PersonBio { person_id, bio } in bios {
+        if let Some(bios) = persons.get_mut(&person_id).and_then(|p| p.bios.as_mut()) {
+            bios.push(bio);
+        }
+    }
+    Ok(persons)
 }
 
 /// Checks whether a person with the given id exists.
@@ -396,7 +434,7 @@ pub async fn usage(pool: &PgPool, id: Uuid) -> Result<Vec<PersonUsage>, DbError>
             None => (None, None),
             Some(_) => (
                 Some(section_id),
-                Some(section_title(&layouts[&project_id], &section)),
+                Some(values::section_title(&layouts[&project_id], &section)),
             ),
         };
         usages.push(PersonUsage {
@@ -426,9 +464,13 @@ pub async fn convert_links_to_names(
     .fetch_optional(&mut *conn)
     .await?
     .ok_or(DbError::NotFound("person"))?;
-    // locks the sections, so concurrent patches can't add the link back in between
-    let sections: Vec<(Uuid, Uuid, Json<FieldValues>)> = sqlx::query_as(
-        "SELECT s.project_id, s.id, s.field_values FROM project_sections s
+    // locks the sections, so concurrent patches can't add the link back in between. The top
+    // level fields holding the link come from the side table (`field_path` starts with them).
+    let sections: Vec<(Uuid, Uuid, Json<FieldValues>, Vec<String>)> = sqlx::query_as(
+        "SELECT s.project_id, s.id, s.field_values,
+                ARRAY(SELECT DISTINCT split_part(p.field_path, '.', 1) FROM project_section_persons p
+                      WHERE p.section_id = s.id AND p.person_id = $1)
+         FROM project_sections s
          WHERE s.id IN (SELECT section_id FROM project_section_persons WHERE person_id = $1)
          FOR UPDATE",
     )
@@ -436,29 +478,28 @@ pub async fn convert_links_to_names(
     .fetch_all(&mut *conn)
     .await?;
 
+    let mut layouts: HashMap<Uuid, TemplateLayout> = HashMap::new();
     let mut converted = 0;
-    for (project_id, section_id, Json(values)) in sections {
-        let changed: FieldValues = FieldValues(
-            values
-                .0
-                .into_iter()
-                .filter_map(|(field, mut value)| {
-                    let mut single = FieldValues(HashMap::from([(field.clone(), value.clone())]));
-                    if values::replace_person(&mut single, id, &name) {
-                        value = single.0.remove(&field).expect("still there");
-                        Some((field, value))
-                    } else {
-                        None
-                    }
-                })
-                .collect(),
-        );
+    for (project_id, section_id, Json(mut values), fields) in sections {
+        let mut changed = FieldValues::default();
+        for field in fields {
+            if let Some((field, mut value)) = values.0.remove_entry(&field) {
+                let mut single = FieldValues(HashMap::from([(field.clone(), value)]));
+                values::replace_person(&mut single, id, &name);
+                value = single.0.remove(&field).expect("still there");
+                changed.0.insert(field, value);
+            }
+        }
         if changed.0.is_empty() {
             continue;
         }
-        let layout = project_sections::layout_for(&mut *conn, project_id).await?;
-        project_sections::write_values(conn, project_id, section_id, &changed, &[], &layout)
-            .await?;
+        let layout = match layouts.entry(project_id) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(project_sections::layout_for(&mut *conn, project_id).await?)
+            }
+        };
+        project_sections::write_values(conn, project_id, section_id, &changed, &[], layout).await?;
         converted += 1;
     }
     Ok(converted)

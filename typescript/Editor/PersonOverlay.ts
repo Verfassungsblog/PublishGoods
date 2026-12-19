@@ -20,7 +20,7 @@ function bio_textareas(): HTMLTextAreaElement[] {
     return Array.from(document.querySelectorAll<HTMLTextAreaElement>("#overlay_person_biographies .person_biography"));
 }
 
-function display_name(person: Person): string {
+export function display_name(person: Person): string {
     return [person.first_names, person.last_names].filter(Boolean).join(" ");
 }
 

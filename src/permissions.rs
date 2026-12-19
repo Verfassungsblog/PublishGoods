@@ -64,8 +64,9 @@ pub async fn resource_team_id(
         .fetch_optional(pool)
         .await
         .map_err(crate::db::repositories::DbError::from)?,
+        // projects not converted to v2 yet (see `db::template_v2_migration`) are hidden
         ResourceType::Project => sqlx::query_scalar!(
-            "SELECT owner_team_id FROM projects WHERE id = $1",
+            "SELECT owner_team_id FROM projects WHERE id = $1 AND v2_migrated",
             resource_id
         )
         .fetch_optional(pool)
