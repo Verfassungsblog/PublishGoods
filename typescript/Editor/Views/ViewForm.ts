@@ -81,10 +81,19 @@ export async function show_view_form(container: HTMLElement, section_id: string,
                 // nothing of the batch was saved: invalid values aren't retried, the user has to
                 // correct them, the valid ones are sent again
                 const errors = (e as InvalidValuesError).errors[section_id] || {};
+                const sent = data[section_id] || {};
                 for (const [field, message] of Object.entries(errors)) {
                     show_field_error(field_elements[field], message);
                 }
-                for (const [field, value] of Object.entries(data[section_id] || {})) {
+                // an error of a field that wasn't sent can't be corrected by sending the others
+                // again, they would fail the same way
+                const unknown = Object.entries(errors).filter(([field]) => !(field in sent));
+                if (unknown.length > 0) {
+                    console.error("Errors of values that weren't sent", unknown);
+                    show_alert("Some values couldn't be saved: " + unknown.map(([field, message]) => `${field}: ${message}`).join(", "), "danger");
+                    return;
+                }
+                for (const [field, value] of Object.entries(sent)) {
                     if (!(field in errors)) autopatch.requeue_field(section_id, field, value);
                 }
                 show_alert("Some values couldn't be saved, see the marked fields.", "warning");

@@ -243,6 +243,9 @@ export const upload: WidgetFactory = (field, value, on_change, ctx) => {
                 files.splice(index, 1);
                 render();
                 send();
+                // the server keeps the file while a value still references it, it is deleted with
+                // the saved removal of its last reference then. This deletes a file whose
+                // reference was never saved.
                 try {
                     await editorApi.deleteProjectUpload(ctx.project_id, file.id);
                 } catch (e) {

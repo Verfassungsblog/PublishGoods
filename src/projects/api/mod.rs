@@ -1,4 +1,4 @@
-use crate::db::repositories::{project_sections, templates};
+use crate::db::repositories::{DbError, project_sections, templates};
 use crate::permissions::AuthorizedProject;
 use crate::projects::websocket::WebsocketManager;
 use crate::session::session_guard::Session;
@@ -31,14 +31,17 @@ pub async fn delete_project(
     let pool = pool.inner();
 
     // Document contents live in a flat directory keyed by document id, untouched by the
-    // cascading SQL delete below — enumerate and remove those files first. If the lookup
-    // fails we bail out here rather than deleting the project anyway: doing so with an
-    // (incorrectly) empty id list would orphan the on-disk content files with no DB row left
-    // to ever reference them again for cleanup.
+    // cascading SQL delete below — enumerate them first. If the lookup fails we bail out here
+    // rather than deleting the project anyway: doing so with an (incorrectly) empty id list
+    // would orphan the on-disk content files with no DB row left to ever reference them again
+    // for cleanup.
     let docs = project_sections::all_doc_ids(pool, project_id).await?;
-    views::delete_docs(settings.inner(), websocket_manager.inner(), &docs).await;
 
     crate::db::repositories::projects::delete(pool, project_id).await?;
+
+    // Only now that the documents don't belong to a project any more, a still connected client
+    // can't load and save them again after they were evicted.
+    views::delete_docs(settings.inner(), websocket_manager.inner(), &docs).await;
 
     // Best-effort cleanup of the project's upload directory (unrelated to the DB row).
     let uploads_path = format!("{}/projects/{}", settings.data_path, project_id);
@@ -136,15 +139,33 @@ pub async fn upload_to_project(
 
 /// Delete a uploaded file
 /// DELETE /api/projects/<project_id>/uploads/<filename>
+/// A file still referenced by a value of the project is kept, e.g. if the write removing the
+/// reference hasn't been saved (yet): it is deleted with its last reference, see
+/// [`views::delete_uploads`].
 #[delete("/api/projects/<_>/uploads/<filename>")]
 pub async fn delete_project_upload(
     filename: &str,
     settings: &State<Settings>,
+    pool: &State<sqlx::PgPool>,
     auth: AuthorizedProject,
 ) -> APIResult<()> {
     let path = upload_path(settings, auth.id, filename)
         .ok_or_else(|| ApiErrorType::UnparsableParameter("filename".to_string()))?;
-    tokio::fs::remove_file(path).await?;
+    // no value may reference the file until it is deleted
+    let mut tx = pool.begin().await.map_err(DbError::from)?;
+    project_sections::lock_project(&mut tx, auth.id).await?;
+    if let Ok(file) = uuid::Uuid::parse_str(filename)
+        && project_sections::unreferenced_files(&mut *tx, auth.id, &[file])
+            .await?
+            .is_empty()
+    {
+        return Ok(().into());
+    }
+    match tokio::fs::remove_file(path).await {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+        _ => {}
+    }
+    tx.commit().await.map_err(DbError::from)?;
     Ok(().into())
 }
 

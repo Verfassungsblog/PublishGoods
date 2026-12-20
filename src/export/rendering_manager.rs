@@ -94,6 +94,9 @@ pub struct RenderingManager {
     pub csl_data: Arc<CslData>,
     /// Archive of rendering requests, storing their UUIDs with corresponding rendering status
     pub requests_archive: RwLock<HashMap<uuid::Uuid, RenderingStatus>>,
+    /// The project of each request in `requests_archive` created by a user (not by external
+    /// rendering jobs), to check the access to its status and result
+    pub request_projects: RwLock<HashMap<uuid::Uuid, uuid::Uuid>>,
     /// Queue of rendering requests, storing each local rendering request in the order they are to be processed.
     pub rendering_queue: RwLock<VecDeque<LocalRenderingRequest>>,
     /// Atomic counter managing round-robin selection of the next rendering server to be used for distributing rendering tasks.
@@ -122,6 +125,7 @@ impl RenderingManager {
             pool,
             csl_data,
             requests_archive: RwLock::new(HashMap::new()),
+            request_projects: RwLock::new(HashMap::new()),
             rendering_queue: RwLock::new(VecDeque::new()),
             next_rendering_server_to_use: Arc::new(AtomicU64::new(0)),
             client_config,

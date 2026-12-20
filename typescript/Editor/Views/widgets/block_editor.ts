@@ -36,10 +36,19 @@ export const block_editor: WidgetFactory = (field, value, on_change, ctx) => {
 
     let editor: EditorJS | null = null;
     let binding: ReturnType<typeof createEditorBinding> | null = null;
+    let destroyed = false;
+    // the document's first update may arrive before EditorJS exists (the websocket connects
+    // right away), it is rendered once the binding is created
+    let received_update = false;
     const yjs = YjsBinding(ctx.project_id, doc_id);
+    yjs.on('update', () => {
+        received_update = true;
+        binding?.initialRender();
+    });
 
     // EditorJS needs its holder in the document, which happens after the widget is returned
-    requestAnimationFrame(() => {
+    const frame = requestAnimationFrame(() => {
+        if (destroyed) return;
         editor = new EditorJS({
             holder,
             tools: {
@@ -72,10 +81,12 @@ export const block_editor: WidgetFactory = (field, value, on_change, ctx) => {
             onChange: (api, event) => binding?.onBlockEventEditorJS(api, event),
         });
         binding = createEditorBinding(yjs.getDoc(), editor);
-        yjs.on('update', () => binding?.initialRender());
+        if (received_update) binding.initialRender();
     });
 
     ctx.on_destroy(() => {
+        destroyed = true;
+        cancelAnimationFrame(frame);
         binding?.destroy();
         yjs.destroy();
         const current = editor as any;

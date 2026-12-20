@@ -281,7 +281,7 @@ mod inner {
             owner: Uuid,
             request: ExternalAPIRenderingRequest,
         ) -> Result<ExternalAPIRenderingStatus, SubmitError> {
-            self.validate(&request).await?;
+            self.validate(owner, &request).await?;
 
             let job_id = request.job_id;
             match self.job_archive.entry(job_id) {
@@ -305,7 +305,11 @@ mod inner {
             })
         }
 
-        async fn validate(&self, request: &ExternalAPIRenderingRequest) -> Result<(), SubmitError> {
+        async fn validate(
+            &self,
+            owner: Uuid,
+            request: &ExternalAPIRenderingRequest,
+        ) -> Result<(), SubmitError> {
             let invalid = |msg: &str| Err(SubmitError::Invalid(msg.to_string()));
 
             // `data_source` is validated once, by the import manager, when the job actually runs.
@@ -341,6 +345,22 @@ mod inner {
                         })?;
                 if let Err(msg) = validate_project_values(&layout, &request.project_values) {
                     return invalid(&format!("project_values: {msg}"));
+                }
+                // the job renders the details of the persons referenced by id
+                let persons: Vec<Uuid> = request
+                    .project_values
+                    .values()
+                    .flat_map(crate::db::repositories::project_sections::person_ids)
+                    .collect();
+                if crate::permissions::has_permission_for_persons(
+                    &self.rendering_manager.pool,
+                    &persons,
+                    owner,
+                )
+                .await
+                .is_err()
+                {
+                    return invalid("project_values: unknown person");
                 }
             }
             Ok(())

@@ -29,14 +29,6 @@ use vb_exchange::projects::Person;
 /// [`ApiErrorType::InvalidValues`]
 pub type FieldErrors = BTreeMap<Uuid, BTreeMap<String, String>>;
 
-fn bad_request(message: impl Into<String>) -> ApiError {
-    ApiErrorType::BadRequest(message.into()).into()
-}
-
-fn conflict(message: impl Into<String>) -> ApiError {
-    ApiErrorType::Conflict(message.into()).into()
-}
-
 #[derive(Serialize, Debug)]
 pub struct ProjectLayout {
     pub template_id: Option<Uuid>,
@@ -223,12 +215,15 @@ struct SectionWrite {
     id: Uuid,
     view: String,
     write: values::ClientWrite,
+    /// The values before the write
+    stored: FieldValues,
 }
 
 /// PATCH /api/projects/<project_id>/sections
 /// Sets (or with `null` removes) values of fields of several sections in one transaction. Every
 /// value is validated against its field first; if one is invalid, nothing is written and the
-/// errors are answered by section and field ([`FieldErrors`]).
+/// errors are answered by section and field ([`FieldErrors`]). Uploaded files no value references
+/// any more are deleted.
 #[patch("/api/projects/<_>/sections", data = "<patch>")]
 pub async fn patch_sections(
     patch: Json<SectionsPatch>,
@@ -240,10 +235,13 @@ pub async fn patch_sections(
     let project_id = auth.id;
     let patch = patch.into_inner();
     let ids: Vec<Uuid> = patch.keys().copied().collect();
-    let (layout, rows) = tokio::try_join!(
-        project_sections::layout_for(pool, project_id),
-        project_sections::get_many(pool, project_id, &ids),
-    )?;
+    // the values are merged with the stored ones (see `values::apply_client_values`) and written
+    // as whole top level values, so nothing may change them in between, e.g. a reconcile adding a
+    // document to a group
+    let mut tx = pool.begin().await.map_err(DbError::from)?;
+    project_sections::lock_project(&mut tx, project_id).await?;
+    let layout = project_sections::layout_for(&mut *tx, project_id).await?;
+    let rows = project_sections::get_many(&mut *tx, project_id, &ids).await?;
     let mut rows: HashMap<Uuid, project_sections::StoredSection> =
         rows.into_iter().map(|row| (row.id, row)).collect();
 
@@ -256,7 +254,10 @@ pub async fn patch_sections(
             .remove(&section_id)
             .ok_or(DbError::NotFound("section"))?;
         let Some(view) = layout.view(&row.view) else {
-            return Err(conflict("the section doesn't fit the template any more"));
+            return Err(ApiErrorType::Conflict(
+                "the section doesn't fit the template any more".into(),
+            )
+            .into());
         };
         let write = match values::apply_client_values(view, &row.values, fields) {
             Ok(write) => write,
@@ -265,8 +266,21 @@ pub async fn patch_sections(
                 continue;
             }
         };
-        persons.extend(project_sections::person_ids(&write.set));
-        for (file, path) in values::collect_refs(&write.set).files {
+        // only references the client added are checked: the written values also hold stored
+        // ones the client can't change (moved aside or kept in groups), which may reference a
+        // file or person that is gone and must not make the field unsaveable
+        let stored = values::collect_refs(&row.values);
+        let refs = values::collect_refs(&write.set);
+        persons.extend(
+            refs.persons
+                .into_iter()
+                .map(|(id, _)| id)
+                .filter(|id| !stored.persons.iter().any(|(stored, _)| stored == id)),
+        );
+        for (file, path) in refs.files {
+            if stored.files.iter().any(|(stored, _)| *stored == file) {
+                continue;
+            }
             if !tokio::fs::try_exists(uploads.join(file.to_string()))
                 .await
                 .unwrap_or(false)
@@ -281,6 +295,7 @@ pub async fn patch_sections(
             id: section_id,
             view: row.view,
             write,
+            stored: row.values,
         });
     }
     if !errors.is_empty() {
@@ -292,11 +307,17 @@ pub async fn patch_sections(
         .into_iter()
         .map(PersonUuidOrString::PersonUuid)
         .collect();
-    crate::persons::ensure_linkable(pool, project_id, &links, "person").await?;
+    crate::persons::ensure_linkable(&mut *tx, project_id, &links, "person").await?;
 
-    let mut tx = pool.begin().await.map_err(DbError::from)?;
     let mut result = HashMap::new();
-    for SectionWrite { id, view, write } in writes {
+    let mut removed_files = Vec::new();
+    for SectionWrite {
+        id,
+        view,
+        write,
+        stored,
+    } in writes
+    {
         let values = project_sections::write_values(
             &mut tx,
             project_id,
@@ -306,6 +327,7 @@ pub async fn patch_sections(
             &layout,
         )
         .await?;
+        removed_files.extend(values::removed_files(&stored, &values));
         // answer with what the editor shows, like `get_section`
         let values = match layout.view(&view) {
             Some(view) => values::split_values(&view.fields, values).0,
@@ -313,7 +335,10 @@ pub async fn patch_sections(
         };
         result.insert(id, values);
     }
+    let removed_files =
+        project_sections::unreferenced_files(&mut *tx, project_id, &removed_files).await?;
     tx.commit().await.map_err(DbError::from)?;
+    delete_uploads(settings, project_id, &removed_files).await;
     crate::db::repositories::folders::touch_project_last_interaction(pool, project_id).await?;
     Ok(result.into())
 }
@@ -350,13 +375,16 @@ pub async fn resolve_orphaned_value(
     let pool = pool.inner();
     let project_id = auth.id;
     let section_id = Uuid::parse_str(section_id)?;
-    let (layout, row) = tokio::try_join!(
-        project_sections::layout_for(pool, project_id),
-        project_sections::get(pool, project_id, section_id),
-    )?;
-    let view = layout
-        .view(&row.view)
-        .ok_or_else(|| conflict("the section doesn't fit the template any more"))?;
+    // like `patch_sections`: the stored values must not change until they are written
+    let mut tx = pool.begin().await.map_err(DbError::from)?;
+    project_sections::lock_project(&mut tx, project_id).await?;
+    let layout = project_sections::layout_for(&mut *tx, project_id).await?;
+    let row = project_sections::get(&mut *tx, project_id, section_id).await?;
+    let view = layout.view(&row.view).ok_or_else(|| {
+        ApiError::from(ApiErrorType::Conflict(
+            "the section doesn't fit the template any more".into(),
+        ))
+    })?;
     let value = row
         .values
         .0
@@ -384,15 +412,21 @@ pub async fn resolve_orphaned_value(
         OrphanedValueAction::Delete => {}
         OrphanedValueAction::CustomField => {
             if !docs.is_empty() {
-                return Err(conflict(
-                    "a document can't become a custom field, move it to a block editor instead",
-                ));
+                return Err(ApiErrorType::Conflict(
+                    "a document can't become a custom field, move it to a block editor instead"
+                        .into(),
+                )
+                .into());
             }
             let field = view
                 .fields
                 .iter()
                 .find(|field| field.role == Some(FieldRole::CustomFields))
-                .ok_or_else(|| conflict("the view has no field for custom fields"))?;
+                .ok_or_else(|| {
+                    ApiError::from(ApiErrorType::Conflict(
+                        "the view has no field for custom fields".into(),
+                    ))
+                })?;
             // the role makes the field a list
             let mut rows = match row.values.0.get(&field.name) {
                 Some(FieldValue::List(rows)) if key != field.name => rows.clone(),
@@ -423,18 +457,22 @@ pub async fn resolve_orphaned_value(
                 .insert(field.name.clone(), FieldValue::List(rows));
         }
         OrphanedValueAction::MoveTo { field } => {
-            let target = values::find_field(&view.fields, &field)
-                .ok_or_else(|| bad_request(format!("unknown field `{field}`")))?;
+            let target = values::find_field(&view.fields, &field).ok_or_else(|| {
+                ApiError::from(ApiErrorType::BadRequest(format!("unknown field `{field}`")))
+            })?;
             if !values::fits(&target.field_type, &value) {
-                return Err(bad_request(format!(
+                return Err(ApiErrorType::BadRequest(format!(
                     "`{field}` doesn't hold values of type `{}`",
                     FieldValueKind::from(&value)
-                )));
+                ))
+                .into());
             }
             if matches!(target.field_type, FieldType::BlockEditor) || !docs.is_empty() {
-                return Err(conflict(
-                    "block editors have their own document, a document can't be moved into one",
-                ));
+                return Err(ApiErrorType::Conflict(
+                    "block editors have their own document, a document can't be moved into one"
+                        .into(),
+                )
+                .into());
             }
             // like a client write: an incompatible value of the target is moved aside, a field
             // group keeps its documents and the values the editor can't show
@@ -447,7 +485,6 @@ pub async fn resolve_orphaned_value(
         write.remove.push(key.to_string());
     }
 
-    let mut tx = pool.begin().await.map_err(DbError::from)?;
     let values = project_sections::write_values(
         &mut tx,
         project_id,
@@ -457,11 +494,15 @@ pub async fn resolve_orphaned_value(
         &layout,
     )
     .await?;
+    let removed_files = values::removed_files(&row.values, &values);
+    let removed_files =
+        project_sections::unreferenced_files(&mut *tx, project_id, &removed_files).await?;
     tx.commit().await.map_err(DbError::from)?;
-    // a deleted block editor value takes its document with it
+    // a deleted block editor value takes its document with it, a deleted upload its file
     if deleted {
         delete_docs(settings, websocket_manager, &docs).await;
     }
+    delete_uploads(settings, project_id, &removed_files).await;
 
     Ok(SectionValues::new(&layout, row, values).into())
 }
@@ -489,13 +530,18 @@ pub async fn add_child(
     let layout = project_sections::layout_for(pool, auth.id).await?;
     let parent = project_sections::get(pool, auth.id, parent_id).await?;
     if !layout.accepts_child(&parent.view, &child.view) {
-        return Err(bad_request(format!(
+        return Err(ApiErrorType::BadRequest(format!(
             "`{}` can't be added to `{}`",
             child.view, parent.view
-        )));
+        ))
+        .into());
     }
-    let section = values::instantiate(&layout, &child.view)
-        .ok_or_else(|| bad_request(format!("unknown view `{}`", child.view)))?;
+    let section = values::instantiate(&layout, &child.view).ok_or_else(|| {
+        ApiError::from(ApiErrorType::BadRequest(format!(
+            "unknown view `{}`",
+            child.view
+        )))
+    })?;
 
     let mut tx = pool.begin().await.map_err(DbError::from)?;
     project_sections::add_child(&mut tx, auth.id, parent_id, child.after, &section).await?;
@@ -537,8 +583,8 @@ async fn deletable(
 }
 
 /// DELETE /api/projects/<project_id>/sections/<section_id>
-/// Deletes a child (or a section that doesn't fit the layout any more) with its subtree and the
-/// files of its documents.
+/// Deletes a child (or a section that doesn't fit the layout any more) with its subtree, the
+/// files of its documents and the uploaded files nothing else references.
 #[delete("/api/projects/<_>/sections/<section_id>")]
 pub async fn delete_section(
     section_id: &str,
@@ -552,16 +598,34 @@ pub async fn delete_section(
     let layout = project_sections::layout_for(pool, auth.id).await?;
     let section = project_sections::get(pool, auth.id, section_id).await?;
     if !deletable(pool, auth.id, &layout, section).await? {
-        return Err(conflict(
-            "sections required by the template can't be deleted",
-        ));
+        return Err(ApiErrorType::Conflict(
+            "sections required by the template can't be deleted".into(),
+        )
+        .into());
     }
 
     let mut tx = pool.begin().await.map_err(DbError::from)?;
-    let docs = project_sections::delete_subtree(&mut tx, auth.id, section_id).await?;
+    // no patch may add a reference to a file between checking and deleting it
+    project_sections::lock_project(&mut tx, auth.id).await?;
+    let deleted = project_sections::delete_subtree(&mut tx, auth.id, section_id).await?;
+    let files = project_sections::unreferenced_files(&mut *tx, auth.id, &deleted.files).await?;
     tx.commit().await.map_err(DbError::from)?;
-    delete_docs(settings, websocket_manager, &docs).await;
+    delete_docs(settings, websocket_manager, &deleted.docs).await;
+    delete_uploads(settings, auth.id, &files).await;
     Ok(().into())
+}
+
+/// Deletes uploaded files of the project whose last reference was removed (see
+/// [`project_sections::unreferenced_files`])
+pub async fn delete_uploads(settings: &Settings, project_id: Uuid, files: &[Uuid]) {
+    let dir = settings.project_uploads_dir(project_id);
+    for file in files {
+        if let Err(e) = tokio::fs::remove_file(dir.join(file.to_string())).await
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            warn!("Couldn't delete the uploaded file {file} of project {project_id}: {e}");
+        }
+    }
 }
 
 /// Closes and deletes the files of the documents of deleted sections
@@ -597,21 +661,26 @@ pub async fn move_section(
     let layout = project_sections::layout_for(pool, auth.id).await?;
     let section = project_sections::get(pool, auth.id, section_id).await?;
     if section.slot.is_some() {
-        return Err(conflict("only added sections can be moved"));
+        return Err(ApiErrorType::Conflict("only added sections can be moved".into()).into());
     }
     let parent_id = match &*target {
         MoveTarget::After(after) => project_sections::get(pool, auth.id, *after)
             .await?
             .parent_id
-            .ok_or_else(|| conflict("sections can only be moved next to children"))?,
+            .ok_or_else(|| {
+                ApiError::from(ApiErrorType::Conflict(
+                    "sections can only be moved next to children".into(),
+                ))
+            })?,
         MoveTarget::ChildOf(parent_id) => *parent_id,
     };
     let parent = project_sections::get(pool, auth.id, parent_id).await?;
     if !layout.accepts_child(&parent.view, &section.view) {
-        return Err(bad_request(format!(
+        return Err(ApiErrorType::BadRequest(format!(
             "`{}` can't be moved into `{}`",
             section.view, parent.view
-        )));
+        ))
+        .into());
     }
 
     let mut tx = pool.begin().await.map_err(DbError::from)?;
@@ -1320,6 +1389,131 @@ mod integration_tests {
             section["orphaned_values"]["rows_previous_2"]["value"][0]["b"]["value"],
             "B"
         );
+        Ok(())
+    }
+
+    /// Only references the client adds are checked: a stored value it can't see (here a hidden
+    /// group value) referencing a missing upload doesn't make its field unsaveable
+    #[sqlx::test]
+    async fn hidden_dangling_refs_dont_block_writes(pool: PgPool) -> sqlx::Result<()> {
+        let w = world(pool).await;
+        use_layout(
+            &w,
+            json!({"root_views": ["book"], "views": [{"name": "book", "fields": [
+                {"name": "media", "type": "field_group", "fields": [
+                    {"name": "caption", "type": "text"},
+                    {"name": "image", "type": "upload"}
+                ]}
+            ]}]}),
+        )
+        .await;
+        let (book, _) = book_section(&w).await;
+        let missing =
+            |id: Uuid| json!({"type": "files", "value": [{"id": id, "filename": "a.png"}]});
+        sqlx::query("UPDATE project_sections SET field_values = $2 WHERE id = $1")
+            .bind(Uuid::parse_str(&book).unwrap())
+            .bind(json!({"media": {"type": "group", "value": {"cover": missing(Uuid::new_v4())}}}))
+            .execute(&w.pool)
+            .await?;
+
+        let caption = json!({"type": "text", "value": "Caption"});
+        let (status, body) = w
+            .send(
+                rocket::http::Method::Patch,
+                "/sections",
+                json!({&book: {"media": {"type": "group", "value": {"caption": caption}}}}),
+            )
+            .await;
+        assert_eq!(status, Status::Ok, "{body}");
+        let stored: Value =
+            sqlx::query_scalar("SELECT field_values FROM project_sections WHERE id = $1")
+                .bind(Uuid::parse_str(&book).unwrap())
+                .fetch_one(&w.pool)
+                .await?;
+        assert_eq!(stored["media"]["value"]["caption"], caption);
+        assert!(!stored["media"]["value"]["cover"].is_null());
+
+        // a missing upload the client adds is still rejected
+        let (status, body) = w
+            .send(
+                rocket::http::Method::Patch,
+                "/sections",
+                json!({&book: {"media": {"type": "group", "value": {"image": missing(Uuid::new_v4())}}}}),
+            )
+            .await;
+        assert_eq!(status, Status::UnprocessableEntity, "{body}");
+        Ok(())
+    }
+
+    /// An uploaded file is deleted with the last saved reference to it, not while a value (also a
+    /// hidden one, or one of another section) still references it
+    #[sqlx::test]
+    async fn removed_uploads_are_deleted(pool: PgPool) -> sqlx::Result<()> {
+        use rocket::http::Method;
+        let w = world(pool).await;
+        let layout = |cover: &str| {
+            json!({"root_views": ["book"], "views": [
+                {"name": "book", "addable_views": ["chapter"], "fields": [{"name": "cover", "type": cover}]},
+                {"name": "chapter", "fields": [{"name": "image", "type": "upload"}]}
+            ]})
+        };
+        use_layout(&w, layout("upload")).await;
+        let dir = w.settings.project_uploads_dir(w.project);
+        std::fs::create_dir_all(&dir).unwrap();
+        let upload = || {
+            let id = Uuid::new_v4();
+            std::fs::write(dir.join(id.to_string()), b"image").unwrap();
+            id
+        };
+        let exists = |id: Uuid| dir.join(id.to_string()).exists();
+        let files = |id: Uuid| json!({"type": "files", "value": [{"id": id, "filename": "a.png"}]});
+        let patch = async |section: &str, field: &str, value: Value| {
+            let (status, body) = w
+                .send(Method::Patch, "/sections", json!({section: {field: value}}))
+                .await;
+            assert_eq!(status, Status::Ok, "{body}");
+        };
+        let delete_upload = async |id: Uuid| {
+            let url = format!("/api/projects/{}/uploads/{id}", w.project);
+            w.client.delete(url).dispatch().await.status()
+        };
+        let book = w.root("book").await;
+        let (_, chapter) = w.add(&book, "chapter").await;
+        let chapter = chapter["data"]["id"].as_str().unwrap().to_string();
+        let book = book["id"].as_str().unwrap().to_string();
+
+        // removing the only reference deletes the file
+        let only = upload();
+        patch(&book, "cover", files(only)).await;
+        patch(&book, "cover", Value::Null).await;
+        assert!(!exists(only));
+
+        // a file another section references is kept, also by the upload route, until the section
+        // is deleted
+        let shared = upload();
+        patch(&book, "cover", files(shared)).await;
+        patch(&chapter, "image", files(shared)).await;
+        patch(&book, "cover", Value::Null).await;
+        assert!(exists(shared));
+        assert_eq!(delete_upload(shared).await, Status::Ok);
+        assert!(exists(shared));
+        let path = format!("/sections/{chapter}");
+        let (status, _) = w.send(Method::Delete, &path, Value::Null).await;
+        assert_eq!(status, Status::Ok);
+        assert!(!exists(shared));
+
+        // a value moved aside, as its field changed its type, keeps its file
+        let aside = upload();
+        patch(&book, "cover", files(aside)).await;
+        use_layout(&w, layout("text")).await;
+        patch(&book, "cover", json!({"type": "text", "value": "none"})).await;
+        assert!(exists(aside));
+
+        // the upload route deletes a file whose reference was never saved
+        let unsaved = upload();
+        assert_eq!(delete_upload(unsaved).await, Status::Ok);
+        assert!(!exists(unsaved));
+        let _ = std::fs::remove_dir_all(&w.settings.data_path);
         Ok(())
     }
 

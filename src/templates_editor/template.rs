@@ -394,6 +394,12 @@ pub enum TemplateError {
         view: String,
         field: String,
     },
+    /// Field names must not be empty or contain `.`, which separates the names in the paths of
+    /// references (see `values::collect_refs`)
+    InvalidFieldName {
+        view: String,
+        field: String,
+    },
     InvalidWidth {
         view: String,
         field: String,
@@ -505,6 +511,10 @@ impl fmt::Display for TemplateError {
             TemplateError::DuplicateField { view, field } => write!(
                 f,
                 "field `{field}` in view `{view}` is defined more than once"
+            ),
+            TemplateError::InvalidFieldName { view, field } => write!(
+                f,
+                "name of field `{field}` in view `{view}` must not be empty or contain `.`"
             ),
             TemplateError::InvalidWidth { view, field } => write!(
                 f,
@@ -746,6 +756,12 @@ fn validate_fields(
 
         if !names.insert(field.name.as_str()) {
             errors.push(err(|view, field| TemplateError::DuplicateField {
+                view,
+                field,
+            }));
+        }
+        if field.name.is_empty() || field.name.contains('.') {
+            errors.push(err(|view, field| TemplateError::InvalidFieldName {
                 view,
                 field,
             }));
@@ -1089,6 +1105,7 @@ mod tests {
                     {"name": "title", "type": "text", "role": "title"},
                 ]},
                 {"name": "authors", "type": "persons", "role": "authors"},
+                {"name": "co.authors", "type": "persons"},
             ],
         }, {
             "name": "a",
@@ -1136,13 +1153,17 @@ mod tests {
                 view: view(),
                 field: field("authors"),
             },
+            TemplateError::InvalidFieldName {
+                view: view(),
+                field: field("co.authors"),
+            },
         ] {
             assert!(
                 errors.contains(&expected),
                 "missing {expected:?} in {errors:?}"
             );
         }
-        assert_eq!(errors.len(), 11);
+        assert_eq!(errors.len(), 12);
     }
 
     #[test]

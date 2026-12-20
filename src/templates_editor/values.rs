@@ -873,6 +873,18 @@ pub fn collect_refs(values: &FieldValues) -> Refs {
     refs
 }
 
+/// The uploaded files referenced by `old` but not by `new` (both all values of a section, also
+/// the ones that don't fit the layout, which still reference their files)
+pub fn removed_files(old: &FieldValues, new: &FieldValues) -> Vec<Uuid> {
+    let new = collect_refs(new).files;
+    collect_refs(old)
+        .files
+        .into_iter()
+        .map(|(file, _)| file)
+        .filter(|old| !new.iter().any(|(file, _)| file == old))
+        .collect()
+}
+
 fn collect_refs_into(values: &FieldValues, prefix: &str, refs: &mut Refs) {
     for (name, value) in &values.0 {
         let path = format!("{prefix}{name}");
@@ -1071,21 +1083,23 @@ impl RoleField<'_> {
     }
 
     /// Sets the field's value in `section`, creating surrounding groups. The value is converted
-    /// to what the field holds (see [`FieldRole::coerce`]). Returns the id of the changed section
-    /// and the changed top level field with its new value, or `None` if the value doesn't fit the
-    /// field, or the section or a group holding an incompatible value is in the way.
+    /// to what the field holds (see [`FieldRole::coerce`]), HTML of `html` text fields is
+    /// sanitized. Returns the id of the changed section and the changed top level field with its
+    /// new value, or `None` if the value doesn't fit the field, or the section or a group holding
+    /// an incompatible value is in the way.
     pub fn set(
         &self,
         section: &mut Section,
         value: FieldValue,
     ) -> Option<(Uuid, String, FieldValue)> {
-        let value = match self.role {
+        let mut value = match self.role {
             Some(role) => role.coerce(&self.field.field_type, value)?,
             None => value,
         };
         if !fits(&self.field.field_type, &value) {
             return None;
         }
+        sanitize_html_value(self.field, &mut value);
         let (last, groups) = self.field_path.split_last()?;
         let target = self.section_mut(section)?;
         let mut values = &mut target.values;

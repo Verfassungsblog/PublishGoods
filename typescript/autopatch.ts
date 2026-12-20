@@ -22,6 +22,8 @@ export class AutoPatch {
     private save_timeout: ReturnType<typeof setTimeout> | null = null;
     /** A request is in flight: later changes wait for it, so requests can't overtake each other */
     private sending = false;
+    /** Failed requests in a row, the retries back off exponentially */
+    private failures = 0;
 
     constructor(private readonly send: PatchSender, private readonly error_message: string = "Couldn't save changes. Trying again!") {
     }
@@ -148,8 +150,10 @@ export class AutoPatch {
             await this.send(data_to_send);
             this.last_patch = Date.now();
             this.sending = false;
+            this.failures = 0;
         } catch (e) {
             this.sending = false;
+            this.failures++;
             console.error("Failed to save patch data", e);
             // Merge failed data back into patch_data, but allow current patch_data to take precedence (newer changes)
             for (const scope in data_to_send) {
@@ -159,8 +163,11 @@ export class AutoPatch {
                     this.patch_data[scope] = {...data_to_send[scope], ...this.patch_data[scope]};
                 }
             }
-            show_alert(this.error_message, "warning");
-            await this.request_patch();
+            if (this.failures === 1) show_alert(this.error_message, "warning");
+            // e.g. while offline: 1s, 2s, 4s, … up to 30s, a newer change waits for it as well
+            if (this.save_timeout) clearTimeout(this.save_timeout);
+            const delay = Math.min(1000 * 2 ** (this.failures - 1), 30000);
+            this.save_timeout = setTimeout(() => this.send_patch(), delay);
         }
     }
 }

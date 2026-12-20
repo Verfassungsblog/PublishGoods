@@ -317,8 +317,8 @@ fn sorted<T: Ord>(mut items: Vec<T>) -> Vec<T> {
 /// values.
 ///
 /// If the change touches the field with the `Title` role of the first root view that has one,
-/// `projects.title` is updated as well (it is a cache for the dashboard, person usage and export
-/// file names).
+/// `projects.title` is updated as well, unless the title was emptied (it is a cache for the
+/// dashboard, person usage and export file names).
 pub async fn write_values(
     conn: &mut PgConnection,
     project_id: Uuid,
@@ -372,19 +372,6 @@ pub async fn sync_title(
         return Ok(());
     };
     let row = get(&mut *conn, project_id, id).await?;
-    // a new, still empty title field doesn't blank the name the project is known by
-    let mut probe = title.clone();
-    probe.sub_path.clear();
-    let section = Section {
-        id,
-        view: row.view.clone(),
-        values: row.values.clone(),
-        sub_sections: HashMap::new(),
-        children: vec![],
-    };
-    if !matches!(probe.get(&section), Some(FieldValue::Text(text)) if !text.is_empty()) {
-        return Ok(());
-    }
     store_title(conn, project_id, &title, id, row.view, row.values).await
 }
 
@@ -405,9 +392,10 @@ async fn store_title(
     };
     let mut probe = title.clone();
     probe.sub_path.clear();
+    // an emptied or removed title doesn't blank the name the project is known by
     let text = match probe.get(&section) {
-        Some(FieldValue::Text(text)) => text.clone(),
-        _ => String::new(),
+        Some(FieldValue::Text(text)) if !text.is_empty() => text.clone(),
+        _ => return Ok(()),
     };
     sqlx::query("UPDATE projects SET title = $2 WHERE id = $1")
         .bind(project_id)
@@ -567,25 +555,46 @@ pub async fn add_child(
     insert_tree(conn, project_id, Some(parent_id), None, position, section).await
 }
 
-/// Deletes a section with its subtree, returns the ids of the deleted yrs documents, whose files
-/// the caller has to delete.
+/// What [`delete_subtree`] deleted, whose files the caller has to delete
+#[derive(Debug, Default, PartialEq)]
+pub struct DeletedSubtree {
+    /// The yrs documents of the deleted sections
+    pub docs: Vec<Uuid>,
+    /// The uploaded files referenced by the deleted sections, possibly still referenced by other
+    /// sections (see [`unreferenced_files`])
+    pub files: Vec<Uuid>,
+}
+
+/// Deletes a section with its subtree
 pub async fn delete_subtree(
     conn: &mut PgConnection,
     project_id: Uuid,
     id: Uuid,
-) -> Result<Vec<Uuid>, DbError> {
-    let docs: Vec<Uuid> = sqlx::query_scalar(
+) -> Result<DeletedSubtree, DbError> {
+    let rows: Vec<(Json<FieldValues>, Vec<Uuid>)> = sqlx::query_as(
         "WITH RECURSIVE subtree AS (
              SELECT id FROM project_sections WHERE id = $1 AND project_id = $2
              UNION ALL
              SELECT s.id FROM project_sections s JOIN subtree t ON s.parent_id = t.id
          )
-         SELECT d.doc_id FROM project_section_docs d JOIN subtree t ON d.section_id = t.id",
+         SELECT s.field_values,
+                ARRAY(SELECT d.doc_id FROM project_section_docs d WHERE d.section_id = s.id)
+         FROM project_sections s JOIN subtree t ON s.id = t.id",
     )
     .bind(id)
     .bind(project_id)
     .fetch_all(&mut *conn)
     .await?;
+    let mut deleted = DeletedSubtree::default();
+    for (Json(values), docs) in rows {
+        deleted.docs.extend(docs);
+        deleted.files.extend(
+            values::collect_refs(&values)
+                .files
+                .into_iter()
+                .map(|(file, _)| file),
+        );
+    }
     let result = sqlx::query("DELETE FROM project_sections WHERE id = $1 AND project_id = $2")
         .bind(id)
         .bind(project_id)
@@ -594,7 +603,31 @@ pub async fn delete_subtree(
     if result.rows_affected() == 0 {
         return Err(DbError::NotFound("section"));
     }
-    Ok(docs)
+    Ok(deleted)
+}
+
+/// The uploaded files of `files` that no value of a section of the project references (also no
+/// value that doesn't fit the layout), e.g. to delete them after their last reference was
+/// removed. Only ids that were referenced by a value may be passed: images of block editors are
+/// uploaded to the same directory, but are referenced by their documents. An id mentioned
+/// anywhere in the values counts as referenced, so a referenced file is never returned.
+pub async fn unreferenced_files<'e>(
+    exec: impl PgExecutor<'e>,
+    project_id: Uuid,
+    files: &[Uuid],
+) -> Result<Vec<Uuid>, DbError> {
+    if files.is_empty() {
+        return Ok(vec![]);
+    }
+    Ok(sqlx::query_scalar(
+        "SELECT DISTINCT f FROM UNNEST($2::uuid[]) AS f
+         WHERE NOT EXISTS (SELECT 1 FROM project_sections
+                           WHERE project_id = $1 AND strpos(field_values::text, f::text) > 0)",
+    )
+    .bind(project_id)
+    .bind(files)
+    .fetch_all(exec)
+    .await?)
 }
 
 /// Whether `id` is `ancestor` or below it
@@ -926,7 +959,7 @@ mod tests {
         let mut tx = pool.begin().await?;
         let deleted = delete_subtree(&mut tx, project, b).await.unwrap();
         tx.commit().await?;
-        assert_eq!(deleted.len(), 2);
+        assert_eq!(deleted.docs.len(), 2);
         assert_eq!(all_doc_ids(&pool, project).await.unwrap().len(), 2);
         assert_eq!(
             child_ids(&get_tree(&pool, project).await.unwrap(), CONTENTS_VIEW),
@@ -1126,6 +1159,24 @@ mod tests {
                 .execute(&pool)
                 .await
                 .is_err()
+        );
+
+        // removing the title keeps the name the project is known by
+        let mut tx = pool.begin().await?;
+        write_values(
+            &mut tx,
+            project,
+            metadata,
+            &FieldValues::default(),
+            &[TITLE.to_string()],
+            &layout,
+        )
+        .await
+        .unwrap();
+        tx.commit().await?;
+        assert_eq!(
+            projects::get_title(&pool, project).await.unwrap(),
+            "New title"
         );
 
         // titles of sections other than the project's don't change the project title

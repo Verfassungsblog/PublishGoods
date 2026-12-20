@@ -451,6 +451,19 @@ impl ImportProcessor {
             _ => unreachable!(),
         };
 
+        let destination = match self
+            .resolve_destination(ImportDestination {
+                project_id: job.project_id,
+                parent_section_id: job.parent_section_id,
+            })
+            .await
+        {
+            Ok(destination) => destination,
+            Err(e) => {
+                self.update_import_status(&job.id, ImportStatus::Failed(e));
+                return;
+            }
+        };
         let total_num = job_data.len();
         for (num, link) in job_data.iter().enumerate() {
             debug!("Importing wordpress URL: {}", link);
@@ -462,10 +475,7 @@ impl ImportProcessor {
             if let Err(e) = self
                 .import_by_url(
                     link,
-                    ImportDestination {
-                        project_id: job.project_id,
-                        parent_section_id: job.parent_section_id,
-                    },
+                    &destination,
                     job.convert_footnotes_to_endnotes,
                     job.shift_headings_up,
                     job.convert_links,
@@ -696,7 +706,7 @@ impl ImportProcessor {
         }
     }
 
-    /// Imports WordPress content referenced by a single URL into a project.
+    /// Imports WordPress content referenced by a single URL into `destination`.
     ///
     /// If `url` points at a WordPress category page, every post in that category is fetched and
     /// imported as its own section. Otherwise `url` is treated as a link to a single post, which
@@ -709,13 +719,12 @@ impl ImportProcessor {
     pub async fn import_by_url(
         &self,
         url: &str,
-        destination: impl Into<ImportDestination>,
+        destination: &ResolvedDestination,
         endnotes: bool,
         shift_headings_up: bool,
         convert_links: bool,
         import_author_names: bool,
     ) -> Result<(), ImportError> {
-        let destination: ImportDestination = destination.into();
         let project_id = destination.project_id;
         let media = MediaStore::for_project(&self.settings, project_id);
         let imported = self
@@ -731,9 +740,8 @@ impl ImportProcessor {
                 },
             )
             .await?;
-        let destination = self.resolve_destination(destination).await?;
         for section in imported {
-            self.persist_imported(&destination, section).await?;
+            self.persist_imported(destination, section).await?;
         }
         Ok(())
     }
