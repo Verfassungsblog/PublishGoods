@@ -82,6 +82,14 @@ fn unique_file_name(
     candidate
 }
 
+/// A rendering request in [`RenderingManager::requests_archive`]
+pub struct ArchivedRequest {
+    /// The project of a request created by a user, to check the access to its status and
+    /// result. `None` for external rendering jobs.
+    pub project_id: Option<uuid::Uuid>,
+    pub status: RenderingStatus,
+}
+
 /// Coordinates local preparation and remote rendering of projects: owns the queue of
 /// pending [`LocalRenderingRequest`]s, tracks their status, and dispatches them to
 /// rendering servers over TLS.
@@ -92,11 +100,8 @@ pub struct RenderingManager {
     pub pool: sqlx::PgPool,
     /// Loaded Citation Style Language (CSL) data, including available locales and styles.
     pub csl_data: Arc<CslData>,
-    /// Archive of rendering requests, storing their UUIDs with corresponding rendering status
-    pub requests_archive: RwLock<HashMap<uuid::Uuid, RenderingStatus>>,
-    /// The project of each request in `requests_archive` created by a user (not by external
-    /// rendering jobs), to check the access to its status and result
-    pub request_projects: RwLock<HashMap<uuid::Uuid, uuid::Uuid>>,
+    /// Archive of rendering requests by their id, see [`ArchivedRequest`]
+    pub requests_archive: RwLock<HashMap<uuid::Uuid, ArchivedRequest>>,
     /// Queue of rendering requests, storing each local rendering request in the order they are to be processed.
     pub rendering_queue: RwLock<VecDeque<LocalRenderingRequest>>,
     /// Atomic counter managing round-robin selection of the next rendering server to be used for distributing rendering tasks.
@@ -110,6 +115,14 @@ pub struct RenderingManager {
 }
 
 impl RenderingManager {
+    /// Updates the status of an archived request, keeping its project. Requests no longer in
+    /// the archive stay out of it.
+    pub fn set_status(&self, request_id: uuid::Uuid, status: RenderingStatus) {
+        if let Some(request) = self.requests_archive.write().unwrap().get_mut(&request_id) {
+            request.status = status;
+        }
+    }
+
     /// Creates a new `RenderingManager` and spawns a background task that continuously
     /// polls the rendering queue and dispatches queued requests to a rendering server
     /// (up to `max_connections_to_rendering_server` concurrent tasks). Returns a shared
@@ -125,7 +138,6 @@ impl RenderingManager {
             pool,
             csl_data,
             requests_archive: RwLock::new(HashMap::new()),
-            request_projects: RwLock::new(HashMap::new()),
             rendering_queue: RwLock::new(VecDeque::new()),
             next_rendering_server_to_use: Arc::new(AtomicU64::new(0)),
             client_config,
@@ -163,14 +175,8 @@ impl RenderingManager {
                         debug!("Found a new rendering request.");
 
                         // Update status
-                        if let Some(status) = rendering_manager_cpy
-                            .requests_archive
-                            .write()
-                            .unwrap()
-                            .get_mut(&request.request_id)
-                        {
-                            *status = RenderingStatus::PreparingOnLocal
-                        }
+                        rendering_manager_cpy
+                            .set_status(request.request_id, RenderingStatus::PreparingOnLocal);
 
                         let request_id_cpy = request.request_id;
 
@@ -190,14 +196,8 @@ impl RenderingManager {
                                 Err(e) => {
                                     error!("Couldn't render project: {:?}", e);
                                     // Update status:
-                                    if let Some(status) = rendering_manager_cpy2
-                                        .requests_archive
-                                        .write()
-                                        .unwrap()
-                                        .get_mut(&request_id_cpy)
-                                    {
-                                        *status = RenderingStatus::Failed(e)
-                                    }
+                                    rendering_manager_cpy2
+                                        .set_status(request_id_cpy, RenderingStatus::Failed(e));
                                 }
                             }
                         });
@@ -366,14 +366,7 @@ impl RenderingManager {
         };
 
         // Update status
-        if let Some(status) = rendering_manager
-            .requests_archive
-            .write()
-            .unwrap()
-            .get_mut(&request.request_id)
-        {
-            *status = RenderingStatus::PreparedOnLocal
-        }
+        rendering_manager.set_status(request.request_id, RenderingStatus::PreparedOnLocal);
 
         // Send to server
         let num_of_rendering_servers = rendering_manager.settings.export_servers.len();
@@ -526,14 +519,7 @@ impl RenderingManager {
         debug!("Request sent to server.");
 
         // Update status
-        if let Some(status) = rendering_manager
-            .requests_archive
-            .write()
-            .unwrap()
-            .get_mut(&request_id)
-        {
-            *status = RenderingStatus::SendToRenderingServer
-        }
+        rendering_manager.set_status(request_id, RenderingStatus::SendToRenderingServer);
         // From here we get new status updates from the rendering server
 
         loop {
@@ -546,14 +532,8 @@ impl RenderingManager {
                             req.template_id, req.template_version_id
                         );
                         // Update status
-                        if let Some(status) = rendering_manager
-                            .requests_archive
-                            .write()
-                            .unwrap()
-                            .get_mut(&request_id)
-                        {
-                            *status = RenderingStatus::TransmittingTemplate
-                        }
+                        rendering_manager
+                            .set_status(request_id, RenderingStatus::TransmittingTemplate);
 
                         let template_files = match TemplateContents::from_path(
                             rendering_manager.settings.template_dir(req.template_id),
@@ -641,45 +621,31 @@ impl RenderingManager {
                                     match task {
                                         Ok(res) => match res {
                                             Ok(_) => {
-                                                rendering_manager
-                                                    .requests_archive
-                                                    .write()
-                                                    .unwrap()
-                                                    .insert(
-                                                        request_id,
-                                                        RenderingStatus::SavedOnLocal(
-                                                            res_path, res_dir,
-                                                        ),
-                                                    );
+                                                rendering_manager.set_status(
+                                                    request_id,
+                                                    RenderingStatus::SavedOnLocal(
+                                                        res_path, res_dir,
+                                                    ),
+                                                );
                                             }
                                             Err(e) => {
                                                 error!("IO error creating result zip: {}", e);
-                                                rendering_manager
-                                                    .requests_archive
-                                                    .write()
-                                                    .unwrap()
-                                                    .insert(
-                                                        request_id,
-                                                        RenderingStatus::Failed(
-                                                            RenderingError::Other(
-                                                                "IO Error".to_string(),
-                                                            ),
-                                                        ),
-                                                    );
+                                                rendering_manager.set_status(
+                                                    request_id,
+                                                    RenderingStatus::Failed(RenderingError::Other(
+                                                        "IO Error".to_string(),
+                                                    )),
+                                                );
                                             }
                                         },
                                         Err(e) => {
                                             error!("Join error: {}", e);
-                                            rendering_manager
-                                                .requests_archive
-                                                .write()
-                                                .unwrap()
-                                                .insert(
-                                                    request_id,
-                                                    RenderingStatus::Failed(RenderingError::Other(
-                                                        "Join Error".to_string(),
-                                                    )),
-                                                );
+                                            rendering_manager.set_status(
+                                                request_id,
+                                                RenderingStatus::Failed(RenderingError::Other(
+                                                    "Join Error".to_string(),
+                                                )),
+                                            );
                                         }
                                     }
                                 } else if individual_files_only && !res.files.is_empty() {
@@ -709,11 +675,7 @@ impl RenderingManager {
                                             RenderingStatus::Failed(RenderingError::NoResultFiles)
                                         }
                                     };
-                                    rendering_manager
-                                        .requests_archive
-                                        .write()
-                                        .unwrap()
-                                        .insert(request_id, status);
+                                    rendering_manager.set_status(request_id, status);
                                 } else if let Some(file) = res.files.pop() {
                                     let file_path = res_dir.join(file.name);
                                     if let Err(e) = tokio::fs::write(&file_path, file.content).await
@@ -723,12 +685,12 @@ impl RenderingManager {
                                             "Couldn't save rendering output.".to_string(),
                                         ));
                                     }
-                                    rendering_manager.requests_archive.write().unwrap().insert(
+                                    rendering_manager.set_status(
                                         request_id,
                                         RenderingStatus::SavedOnLocal(file_path, res_dir),
                                     );
                                 } else {
-                                    rendering_manager.requests_archive.write().unwrap().insert(
+                                    rendering_manager.set_status(
                                         request_id,
                                         RenderingStatus::Failed(RenderingError::NoResultFiles),
                                     );
@@ -738,19 +700,12 @@ impl RenderingManager {
                             RenderingStatus::Failed(e) => {
                                 // Failed, update status and return
                                 rendering_manager
-                                    .requests_archive
-                                    .write()
-                                    .unwrap()
-                                    .insert(request_id, RenderingStatus::Failed(e.clone()));
+                                    .set_status(request_id, RenderingStatus::Failed(e.clone()));
                                 return Err(e);
                             }
                             _ => {
                                 // Update status
-                                rendering_manager
-                                    .requests_archive
-                                    .write()
-                                    .unwrap()
-                                    .insert(request_id, status);
+                                rendering_manager.set_status(request_id, status);
                             }
                         }
                     }

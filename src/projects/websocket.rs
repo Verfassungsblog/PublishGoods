@@ -41,7 +41,10 @@ impl WebsocketManager {
     /// Drops a loaded document without saving it, e.g. after its section was deleted. Clients
     /// still attached get no further updates for it.
     pub fn evict_document(&self, document_id: &uuid::Uuid) {
-        self.documents.remove(document_id);
+        if let Some((_, doc)) = self.documents.remove(document_id) {
+            // wakes the save worker, which ends as the document is gone
+            doc.save_requester.notify_one();
+        }
     }
 
     pub fn get_document(&self, document_id: &uuid::Uuid) -> Option<Ref<'_, Uuid, DocumentState>> {
@@ -206,31 +209,27 @@ impl WebsocketManager {
                     // Wait 500ms before saving again
                 }
                 last_save_time = std::time::Instant::now();
-                match documents.get(&document_id) {
-                    None => {
+                // a clone, so no shard lock of the DashMap is held while saving. A document
+                // that was evicted and loaded again has its own worker.
+                let doc = match documents.get(&document_id) {
+                    Some(doc) if Arc::ptr_eq(&doc.save_requester, &save_requester) => doc.clone(),
+                    _ => {
                         debug!(
                             "Document {} no longer in DashMap, killing save worker",
                             document_id
                         );
                         break;
                     }
-                    Some(doc) => {
-                        match doc
-                            .save_document_to_storage(
-                                &project_id.clone(),
-                                &document_id.clone(),
-                                &pool,
-                                &settings.clone(),
-                            )
-                            .await
-                        {
-                            Ok(_) => {
-                                debug!("Saved document {}", document_id);
-                            }
-                            Err(_) => {
-                                error!("Failed to save document {}", document_id);
-                            }
-                        }
+                };
+                match doc
+                    .save_document_to_storage(&project_id, &document_id, &pool, &settings)
+                    .await
+                {
+                    Ok(_) => {
+                        debug!("Saved document {}", document_id);
+                    }
+                    Err(_) => {
+                        error!("Failed to save document {}", document_id);
                     }
                 }
             }
@@ -270,7 +269,8 @@ impl DocumentState {
     /// Encodes the document's current state as a yrs update and persists it to the CRDT
     /// content file for `document_id`, then touches the owning project's last-interaction
     /// timestamp. Fails without writing anything if the section no longer belongs to
-    /// `project_id` (e.g. it was deleted or reassigned concurrently).
+    /// `project_id` (e.g. it was deleted or reassigned concurrently). The document's row stays
+    /// locked while the file is written, so a delete can't remove the file in between.
     pub async fn save_document_to_storage(
         &self,
         project_id: &uuid::Uuid,
@@ -281,7 +281,8 @@ impl DocumentState {
         let binary_update = self.doc.transact().encode_diff_v1(&StateVector::default());
 
         // Bail out if the section was deleted (or reassigned to another project) concurrently.
-        match project_sections::project_of_doc(pool, *document_id).await {
+        let mut tx = pool.begin().await.map_err(|_| ())?;
+        match project_sections::lock_doc(&mut tx, *document_id).await {
             Ok(Some(actual_project_id)) if actual_project_id == *project_id => {}
             _ => return Err(()),
         }
@@ -289,6 +290,7 @@ impl DocumentState {
         section_content::write(settings, *document_id, &binary_update)
             .await
             .map_err(|_| ())?;
+        tx.commit().await.map_err(|_| ())?;
         folders::touch_project_last_interaction(pool, *project_id)
             .await
             .map_err(|_| ())?;

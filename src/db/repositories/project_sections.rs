@@ -375,6 +375,31 @@ pub async fn sync_title(
     store_title(conn, project_id, &title, id, row.view, row.values).await
 }
 
+/// After the layout of a template changed from `old` to `new`: if the title is in another field
+/// now, updates the cached `projects.title` of the template's projects (see [`sync_title`])
+pub async fn template_layout_changed(
+    pool: &PgPool,
+    template_id: Uuid,
+    old: &TemplateLayout,
+    new: &TemplateLayout,
+) -> Result<(), DbError> {
+    let location =
+        |layout| title_field(layout).map(|(view, field)| (view, field.sub_path, field.field_path));
+    if location(old) == location(new) {
+        return Ok(());
+    }
+    let projects: Vec<Uuid> =
+        sqlx::query_scalar("SELECT id FROM projects WHERE template_id = $1 AND v2_migrated")
+            .bind(template_id)
+            .fetch_all(pool)
+            .await?;
+    let mut conn = pool.acquire().await?;
+    for project_id in projects {
+        sync_title(&mut conn, project_id, new).await?;
+    }
+    Ok(())
+}
+
 async fn store_title(
     conn: &mut PgConnection,
     project_id: Uuid,
@@ -646,7 +671,9 @@ async fn is_in_subtree(conn: &mut PgConnection, ancestor: Uuid, id: Uuid) -> Res
     .await?)
 }
 
-/// Moves the child `id` to `new_parent` at `position`, rejecting moves into its own subtree
+/// Moves the child `id` to `new_parent` at `position`, rejecting moves into its own subtree.
+/// The caller holds [`lock_project`], so two moves can't each pass the cycle check and make two
+/// sections each other's parent.
 async fn move_to(
     conn: &mut PgConnection,
     project_id: Uuid,
@@ -683,6 +710,7 @@ pub async fn move_after(
     id: Uuid,
     after: Uuid,
 ) -> Result<(), DbError> {
+    lock_project(conn, project_id).await?;
     let after_row = get(&mut *conn, project_id, after).await?;
     let (Some(parent_id), None) = (after_row.parent_id, &after_row.slot) else {
         return Err(DbError::Conflict(
@@ -705,6 +733,7 @@ pub async fn move_child_of(
     id: Uuid,
     parent_id: Uuid,
 ) -> Result<(), DbError> {
+    lock_project(conn, project_id).await?;
     get(&mut *conn, project_id, parent_id).await?;
     lock_children(conn, parent_id).await?;
     let min: Option<f64> = sqlx::query_scalar(
@@ -729,6 +758,18 @@ pub async fn project_of_doc<'e>(
             .fetch_optional(exec)
             .await?,
     )
+}
+
+/// Like [`project_of_doc`], and locks the document's row until the end of the transaction: deleting
+/// the document (with its section or project) waits, so its file isn't written after the delete
+/// removed it.
+pub async fn lock_doc(conn: &mut PgConnection, doc_id: Uuid) -> Result<Option<Uuid>, DbError> {
+    Ok(sqlx::query_scalar(
+        "SELECT project_id FROM project_section_docs WHERE doc_id = $1 FOR SHARE",
+    )
+    .bind(doc_id)
+    .fetch_optional(&mut *conn)
+    .await?)
 }
 
 /// All yrs documents of the project, e.g. to delete their files with the project
@@ -795,9 +836,11 @@ pub async fn template_changed(
 
 /// Locks the project row until the end of the transaction, `NotFound` if it doesn't exist.
 /// Returns whether the project has been converted to v2 (see `db::template_v2_migration`).
+/// `NO KEY UPDATE` serializes the lockers (and deleting the project) without blocking inserts
+/// that reference the project, whose FK checks only take a key share lock.
 pub async fn lock_project(conn: &mut PgConnection, project_id: Uuid) -> Result<bool, DbError> {
     sqlx::query_scalar!(
-        "SELECT v2_migrated FROM projects WHERE id = $1 FOR UPDATE",
+        "SELECT v2_migrated FROM projects WHERE id = $1 FOR NO KEY UPDATE",
         project_id
     )
     .fetch_optional(&mut *conn)
@@ -883,7 +926,7 @@ pub fn tree_person_ids(section: &Section) -> Vec<Uuid> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::repositories::{projects, users};
+    use crate::db::repositories::{projects, templates, users};
     use crate::storage::project_storage::current::PersonUuidOrString;
     use crate::templates_editor::legacy_template::*;
     use crate::templates_editor::values::instantiate;
@@ -1106,6 +1149,57 @@ mod tests {
         assert_eq!(
             projects::get_title(&pool, project).await.unwrap(),
             "Other title"
+        );
+        Ok(())
+    }
+
+    #[sqlx::test]
+    async fn moving_the_title_field_updates_the_titles(pool: PgPool) -> sqlx::Result<()> {
+        let (project, team) = seed_project(&pool).await;
+        let old = legacy_layout();
+        let template = templates::insert(&pool, team, "Book", "").await.unwrap();
+        templates::set_layout(&pool, template, &old).await.unwrap();
+        projects::update_template(&pool, project, Some(template))
+            .await
+            .unwrap();
+        let (_, tree) = reconcile(&pool, project, old.clone()).await.unwrap();
+        sqlx::query("UPDATE project_sections SET field_values = field_values || $2 WHERE id = $1")
+            .bind(tree.0[METADATA_VIEW].id)
+            .bind(Json(FieldValues(HashMap::from([(
+                SUBTITLE.to_string(),
+                text("Subtitle"),
+            )]))))
+            .execute(&pool)
+            .await?;
+
+        // the title stays where it was: nothing to do
+        template_layout_changed(&pool, template, &old, &old)
+            .await
+            .unwrap();
+        assert_eq!(
+            projects::get_title(&pool, project).await.unwrap(),
+            "Old title"
+        );
+
+        let mut new = old.clone();
+        let metadata = new
+            .views
+            .iter_mut()
+            .find(|view| view.name == METADATA_VIEW)
+            .unwrap();
+        for field in &mut metadata.fields {
+            match field.name.as_str() {
+                TITLE => field.role = None,
+                SUBTITLE => field.role = Some(FieldRole::Title),
+                _ => {}
+            }
+        }
+        template_layout_changed(&pool, template, &old, &new)
+            .await
+            .unwrap();
+        assert_eq!(
+            projects::get_title(&pool, project).await.unwrap(),
+            "Subtitle"
         );
         Ok(())
     }

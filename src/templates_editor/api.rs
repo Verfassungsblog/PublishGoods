@@ -1,3 +1,4 @@
+use crate::db::repositories::project_sections;
 use crate::db::repositories::templates::{self, Template};
 use crate::permissions::AuthorizedTemplate;
 use crate::settings::Settings;
@@ -621,8 +622,15 @@ pub async fn put_layout(
     }
 
     let lock = git::lock(template_id).await;
+    let old = templates::get_layout(pool.inner(), template_id).await?;
     templates::set_layout(pool.inner(), template_id, &layout).await?;
     record_change(pool.inner(), settings, template_id, lock, "Update layout").await?;
+    // the layout is saved, a stale title is fixed by the next write of the title field
+    if let Err(e) =
+        project_sections::template_layout_changed(pool.inner(), template_id, &old, &layout).await
+    {
+        error!("Couldn't update the project titles of template {template_id}: {e:?}");
+    }
     Ok(().into())
 }
 

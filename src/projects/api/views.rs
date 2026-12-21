@@ -427,34 +427,31 @@ pub async fn resolve_orphaned_value(
                         "the view has no field for custom fields".into(),
                     ))
                 })?;
+            let mut stored = row.values.clone();
             // the role makes the field a list
-            let mut rows = match row.values.0.get(&field.name) {
-                Some(FieldValue::List(rows)) if key != field.name => rows.clone(),
+            let mut rows = match stored.0.get(&field.name) {
                 // the stored value is the resolved one, it becomes the only row
                 _ if key == field.name => {
                     remove_key = false;
+                    stored.0.remove(key);
                     vec![]
                 }
-                // a value of another type is moved aside like `apply_client_values` does
-                Some(stored) => {
-                    let previous = values::free_key(&format!("{}_previous", field.name), |taken| {
-                        row.values.0.contains_key(taken)
-                            || values::find_field(&view.fields, taken).is_some()
-                    });
-                    write.set.0.insert(previous, stored.clone());
-                    vec![]
-                }
-                None => vec![],
+                Some(FieldValue::List(rows)) => rows.clone(),
+                // a value of another type is moved aside by `apply_client_values`
+                _ => vec![],
             };
             let json = serde_json::to_value(&value)
                 .ok()
                 .and_then(|json| json.get("value").cloned())
                 .unwrap_or_default();
             rows.extend(custom_field_rows(HashMap::from([(key.to_string(), json)])));
-            write
-                .set
-                .0
-                .insert(field.name.clone(), FieldValue::List(rows));
+            // like a client write: validated (e.g. `max_rows`) and sanitized
+            write = values::apply_client_values(
+                view,
+                &stored,
+                [(field.name.clone(), Some(FieldValue::List(rows)))],
+            )
+            .map_err(ApiError::invalid_values)?;
         }
         OrphanedValueAction::MoveTo { field } => {
             let target = values::find_field(&view.fields, &field).ok_or_else(|| {

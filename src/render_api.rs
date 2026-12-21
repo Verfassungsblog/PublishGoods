@@ -18,7 +18,7 @@ use uuid::Uuid;
 mod inner {
     use crate::db::repositories::templates;
     use crate::export::preprocessing::project::{DocSource, ExportProject};
-    use crate::export::rendering_manager::{RenderingJob, RenderingManager};
+    use crate::export::rendering_manager::{ArchivedRequest, RenderingJob, RenderingManager};
     use crate::import::processing::{
         ContentImportOptions, ImportError, ImportProcessor, ImportedSection, MediaStore,
         WordpressPostLocation,
@@ -385,6 +385,7 @@ mod inner {
                         .read()
                         .unwrap()
                         .get(&entry.render_request_id)
+                        .map(|request| &request.status)
                     {
                         Some(status) => map_rendering_status(status),
                         // The rendering pipeline is done, the result is being collected
@@ -544,7 +545,13 @@ mod inner {
                 .requests_archive
                 .write()
                 .unwrap()
-                .insert(render_request_id, RenderingStatus::PreparingOnLocal);
+                .insert(
+                    render_request_id,
+                    ArchivedRequest {
+                        project_id: None,
+                        status: RenderingStatus::PreparingOnLocal,
+                    },
+                );
             self.set_status(
                 job_id,
                 ExternalAPIRenderingStatusEnum::RenderingPreprocessing,
@@ -605,7 +612,8 @@ mod inner {
                 .requests_archive
                 .write()
                 .unwrap()
-                .remove(&render_request_id);
+                .remove(&render_request_id)
+                .map(|request| request.status);
 
             render_result?;
             let dir = match final_status {

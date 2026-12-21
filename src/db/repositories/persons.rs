@@ -464,8 +464,44 @@ pub async fn convert_links_to_names(
     .fetch_optional(&mut *conn)
     .await?
     .ok_or(DbError::NotFound("person"))?;
-    // locks the sections, so concurrent patches can't add the link back in between. The top
-    // level fields holding the link come from the side table (`field_path` starts with them).
+    // projects not converted to v2 yet are converted again from their legacy links, see
+    // `db::template_v2_migration`. Their links would be deleted with the person.
+    sqlx::query(
+        "UPDATE persons_projects l SET person_id = NULL, name = $2
+         FROM projects p
+         WHERE l.person_id = $1 AND p.id = l.project_id AND NOT p.v2_migrated",
+    )
+    .bind(id)
+    .bind(&name)
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query(
+        "UPDATE persons_sections l SET person_id = NULL, name = $2
+         FROM sections s JOIN projects p ON p.id = s.project_id
+         WHERE l.person_id = $1 AND s.id = l.section_id AND NOT p.v2_migrated",
+    )
+    .bind(id)
+    .bind(&name)
+    .execute(&mut *conn)
+    .await?;
+    // patches read the sections unlocked under the project lock (see `lock_project`), so the
+    // projects are locked first, in a fixed order. A patch can't write the link back afterwards:
+    // it either committed before or sees the converted values. The sections are locked as well,
+    // for writers that don't take the project lock.
+    let projects: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT DISTINCT s.project_id FROM project_section_persons l
+         JOIN project_sections s ON s.id = l.section_id
+         WHERE l.person_id = $1
+         ORDER BY s.project_id",
+    )
+    .bind(id)
+    .fetch_all(&mut *conn)
+    .await?;
+    for project_id in projects {
+        project_sections::lock_project(conn, project_id).await?;
+    }
+    // The top level fields holding the link come from the side table (`field_path` starts with
+    // them).
     let sections: Vec<(Uuid, Uuid, Json<FieldValues>, Vec<String>)> = sqlx::query_as(
         "SELECT s.project_id, s.id, s.field_values,
                 ARRAY(SELECT DISTINCT split_part(p.field_path, '.', 1) FROM project_section_persons p
@@ -921,6 +957,41 @@ mod tests {
             )])
         );
         assert!(!exists(&pool, id).await.unwrap());
+        Ok(())
+    }
+
+    #[sqlx::test]
+    async fn convert_links_to_names_keeps_legacy_credit(pool: PgPool) -> sqlx::Result<()> {
+        let team_id = new_team(&pool, "A").await;
+        let project_id = new_project(&pool, team_id, "My book").await;
+        // a project whose conversion to v2 failed and is retried from the legacy links
+        sqlx::query("UPDATE projects SET v2_migrated = false WHERE id = $1")
+            .bind(project_id)
+            .execute(&pool)
+            .await?;
+        let person = sample_person("Author", PersonScope::Team(team_id));
+        insert(&pool, &person).await.unwrap();
+        let id = person.id.unwrap();
+        sqlx::query(
+            "INSERT INTO persons_projects (person_id, project_id, role, position)
+             VALUES ($1, $2, 'author', 0)",
+        )
+        .bind(id)
+        .bind(project_id)
+        .execute(&pool)
+        .await?;
+
+        let mut tx = pool.begin().await?;
+        convert_links_to_names(&mut tx, id).await.unwrap();
+        delete(&mut *tx, id).await.unwrap();
+        tx.commit().await?;
+
+        let legacy: Vec<(Option<Uuid>, Option<String>)> =
+            sqlx::query_as("SELECT person_id, name FROM persons_projects WHERE project_id = $1")
+                .bind(project_id)
+                .fetch_all(&pool)
+                .await?;
+        assert_eq!(legacy, vec![(None, Some("First Author".to_string()))]);
         Ok(())
     }
 }

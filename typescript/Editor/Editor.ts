@@ -104,13 +104,24 @@ async function show_active_section() {
         layout: layout!,
         csl_styles,
         reload: init,
-        on_saved: async (section_id, fields) => {
+        on_saved: async (section_id, fields, values) => {
             // titles are shown in the sidebar (and the project title in the header)
-            const view = layout!.views.find(v => v.name === find(nodes, section_id)?.view);
-            const title_saved = view?.fields.some(f => f.role === "title" && fields.includes(f.name));
-            if (!title_saved) return;
-            nodes = await viewsApi.get_tree(state.project_id);
+            const node = find(nodes, section_id);
+            const view = layout!.views.find(v => v.name === node?.view);
+            const title_field = view?.fields.find(f => f.role === "title" && fields.includes(f.name));
+            if (!node || !view || !title_field) return;
+            const child = node.slot === null;
+            if (child || nodes.includes(node)) {
+                // a child or root section shows its own title, like `values::section_title`
+                const value = values[title_field.name];
+                node.title = value?.type === "text" && value.value.trim() ? value.value : view.label || view.name;
+            } else {
+                // a sub section's title may be the title of the section it belongs to
+                nodes = await viewsApi.get_tree(state.project_id);
+            }
             render_sidebar_tree();
+            // the project title is in a root section or one of its sub sections
+            if (child) return;
             try {
                 const project = await editorApi.getProject(state.project_id);
                 (document.getElementById("sidebar-full-header-project-name") as HTMLElement).innerText = project.name || "New Project";

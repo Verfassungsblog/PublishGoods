@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT v2_migrated FROM projects WHERE id = $1 FOR UPDATE",
+  "query": "SELECT v2_migrated FROM projects WHERE id = $1 FOR NO KEY UPDATE",
   "describe": {
     "columns": [
       {
@@ -24,5 +24,5 @@
       false
     ]
   },
-  "hash": "f83207cc57d925904e201102a062f1d96e9fe8c31c9226f55fcb88d8d6b3c949"
+  "hash": "9cc79359da09b91cd42aeaa256f0a19688371458885f59bd9be5eec6c87ef872"
 }

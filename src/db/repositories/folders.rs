@@ -83,6 +83,17 @@ pub struct TeamProjects {
     pub team_name: String,
     /// Most recently used first.
     pub projects: Vec<ProjectListProject>,
+    /// Projects whose conversion to v2 failed (see `db::template_v2_migration`). They can't be
+    /// opened, the conversion is retried at every start.
+    pub failed_projects: Vec<FailedProject>,
+}
+
+/// A project whose conversion to v2 failed, see [`TeamProjects::failed_projects`]
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct FailedProject {
+    pub id: Uuid,
+    pub name: String,
+    pub error: String,
 }
 
 /// Returns every team `user_id` belongs to (ordered by name, empty teams included) together
@@ -94,10 +105,12 @@ pub async fn get_projects_by_team(
     let rows = sqlx::query!(
         r#"SELECT t.id AS team_id, t.name AS team_name,
                   p.id AS "project_id?", p.title AS "title?",
-                  p.last_interaction AS "last_interaction?"
+                  p.last_interaction AS "last_interaction?",
+                  p.v2_migration_error AS "migration_error?"
            FROM teams t
            JOIN users_teams ut ON ut.team_id = t.id
-           LEFT JOIN projects p ON p.owner_team_id = t.id AND p.v2_migrated
+           LEFT JOIN projects p ON p.owner_team_id = t.id
+                AND (p.v2_migrated OR p.v2_migration_error IS NOT NULL)
            WHERE ut.user_id = $1
            ORDER BY t.name, t.id, p.last_interaction DESC, p.id"#,
         user_id
@@ -112,20 +125,21 @@ pub async fn get_projects_by_team(
                 team_id: row.team_id,
                 team_name: row.team_name,
                 projects: Vec::new(),
+                failed_projects: Vec::new(),
             });
         }
+        let team = teams.last_mut().expect("a team was just pushed");
         if let (Some(id), Some(name), Some(last_interaction)) =
             (row.project_id, row.title, row.last_interaction)
         {
-            teams
-                .last_mut()
-                .expect("a team was just pushed")
-                .projects
-                .push(ProjectListProject {
+            match row.migration_error {
+                Some(error) => team.failed_projects.push(FailedProject { id, name, error }),
+                None => team.projects.push(ProjectListProject {
                     id,
                     name,
                     last_interaction: last_interaction.naive_utc(),
-                });
+                }),
+            }
         }
     }
     Ok(teams)
@@ -231,6 +245,14 @@ mod tests {
         .execute(&pool)
         .await?;
         seed_project(&pool, "Not mine", None, other_team).await;
+        // listed apart, as it can't be opened
+        let failed = seed_project(&pool, "Failed", None, default_team).await;
+        sqlx::query(
+            "UPDATE projects SET v2_migrated = false, v2_migration_error = 'broken' WHERE id = $1",
+        )
+        .bind(failed)
+        .execute(&pool)
+        .await?;
 
         let teams = get_projects_by_team(&pool, alice.id).await.unwrap();
         assert_eq!(teams.len(), 2);
@@ -240,6 +262,12 @@ mod tests {
         assert_eq!(shared.projects.len(), 2);
         let order: Vec<Uuid> = shared.projects.iter().map(|p| p.id).collect();
         assert_eq!(order, [new, old]);
+        let failed_projects: Vec<(Uuid, &str)> = shared
+            .failed_projects
+            .iter()
+            .map(|p| (p.id, p.error.as_str()))
+            .collect();
+        assert_eq!(failed_projects, [(failed, "broken")]);
         Ok(())
     }
 

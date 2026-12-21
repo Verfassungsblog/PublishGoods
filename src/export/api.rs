@@ -1,4 +1,4 @@
-use crate::export::rendering_manager::{LocalRenderingRequest, RenderingManager};
+use crate::export::rendering_manager::{ArchivedRequest, LocalRenderingRequest, RenderingManager};
 use crate::session::session_guard::Session;
 use crate::templates_editor::api::safe_path_combine;
 use crate::utils::api_helpers::{APIResult, ApiError, ApiErrorType};
@@ -39,11 +39,7 @@ pub async fn add_local_rendering_request(
     // Generate request id
     let request_id = uuid::Uuid::new_v4();
 
-    rendering_manager
-        .request_projects
-        .write()
-        .unwrap()
-        .insert(request_id, request.project_id);
+    let project_id = request.project_id;
     let request = LocalRenderingRequest {
         request_id,
         project_id: request.project_id,
@@ -56,11 +52,13 @@ pub async fn add_local_rendering_request(
         .write()
         .unwrap()
         .push_back(request);
-    rendering_manager
-        .requests_archive
-        .write()
-        .unwrap()
-        .insert(request_id, RenderingStatus::QueuedOnLocal);
+    rendering_manager.requests_archive.write().unwrap().insert(
+        request_id,
+        ArchivedRequest {
+            project_id: Some(project_id),
+            status: RenderingStatus::QueuedOnLocal,
+        },
+    );
 
     Ok(request_id.into())
 }
@@ -127,6 +125,7 @@ pub async fn get_request_status(
         .read()
         .unwrap()
         .get(&request_id)
+        .map(|request| &request.status)
     {
         Some(status) => APIRenderingStatus::from(status),
         None => return Err(ApiErrorType::ResourceNotFound("rendering_request".to_string()).into()),
@@ -164,6 +163,7 @@ pub async fn get_request_result_specific_file(
         .read()
         .unwrap()
         .get(&request_id)
+        .map(|request| &request.status)
     {
         Some(status) => match status {
             RenderingStatus::SavedOnLocal(_, folder_path) => folder_path.clone(),
@@ -213,6 +213,7 @@ pub async fn get_request_result(
         .read()
         .unwrap()
         .get(&request_id)
+        .map(|request| &request.status)
     {
         Some(status) => match status {
             RenderingStatus::SavedOnLocal(path, _) => path.clone(),
@@ -238,11 +239,11 @@ async fn check_request_access(
     request_id: uuid::Uuid,
 ) -> Result<(), ApiError> {
     let project_id = rendering_manager
-        .request_projects
+        .requests_archive
         .read()
         .unwrap()
         .get(&request_id)
-        .copied()
+        .and_then(|request| request.project_id)
         .ok_or_else(|| {
             ApiError::from(ApiErrorType::ResourceNotFound(
                 "rendering_request".to_string(),

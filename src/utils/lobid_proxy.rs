@@ -1,3 +1,4 @@
+use crate::session::session_guard::Session;
 use crate::templates_editor::template::GndEntityType;
 use crate::utils::api_helpers::APIResult;
 
@@ -15,9 +16,14 @@ fn type_filter(types: Option<&str>) -> Option<String> {
 }
 
 /// Search lobid GND API (https://lobid.org/gnd/api), optionally only entities of the comma
-/// separated `types` (e.g. `subject_heading,person`)
+/// separated `types` (e.g. `subject_heading,person`). Only for logged in users, so the server
+/// can't be used as an open proxy.
 #[get("/api/gnd?<q>&<types>")]
-pub async fn search_gnd(q: String, types: Option<String>) -> APIResult<serde_json::Value> {
+pub async fn search_gnd(
+    _session: Session,
+    q: String,
+    types: Option<String>,
+) -> APIResult<serde_json::Value> {
     let mut query = vec![("q", q), ("format", "json:preferredName".to_string())];
     if let Some(filter) = type_filter(types.as_deref()) {
         query.push(("filter", filter));

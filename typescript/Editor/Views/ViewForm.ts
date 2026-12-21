@@ -24,8 +24,9 @@ export interface ViewFormOptions {
     project_id: string;
     layout: TemplateLayout;
     csl_styles: string[];
-    /** Called after values were saved, with the names of the saved fields */
-    on_saved: (section_id: string, fields: string[]) => void;
+    /** Called after values were saved, with the names of the saved fields and the section's
+     * values as stored now */
+    on_saved: (section_id: string, fields: string[], values: FieldValues) => void;
     reload: () => Promise<void>;
 }
 
@@ -74,8 +75,9 @@ export async function show_view_form(container: HTMLElement, section_id: string,
 
     let field_elements: { [name: string]: HTMLElement } = {};
     const autopatch = new AutoPatch(async (data: any) => {
+        let saved;
         try {
-            await viewsApi.patch_sections(options.project_id, data);
+            saved = await viewsApi.patch_sections(options.project_id, data);
         } catch (e) {
             if (e instanceof InvalidValuesError) {
                 // nothing of the batch was saved: invalid values aren't retried, the user has to
@@ -114,7 +116,7 @@ export async function show_view_form(container: HTMLElement, section_id: string,
         for (const field of fields) {
             show_field_error(field_elements[field], null);
         }
-        options.on_saved(section_id, fields);
+        options.on_saved(section_id, fields, saved[section_id] || {});
     });
 
     const ctx: WidgetContext = {

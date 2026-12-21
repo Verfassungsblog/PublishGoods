@@ -519,19 +519,34 @@ impl ImportProcessor {
         }
 
         let total_num = job_data.files_to_process.len();
+        let destination = self
+            .resolve_destination(ImportDestination {
+                project_id: job.project_id,
+                parent_section_id: job.parent_section_id,
+            })
+            .await;
         let mut failed = false;
+        let destination = match destination {
+            Ok(destination) => Some(destination),
+            Err(e) => {
+                self.update_import_status(&job.id, ImportStatus::Failed(e));
+                failed = true;
+                None
+            }
+        };
 
         for (num, (file, content_type)) in job_data.files_to_process.iter().enumerate() {
+            // the uploaded files are removed below in any case
+            let Some(destination) = &destination else {
+                break;
+            };
             debug!("Processing file: {}", file);
 
             match self
                 .convert_file(
                     file,
                     content_type,
-                    ImportDestination {
-                        project_id: job.project_id,
-                        parent_section_id: job.parent_section_id,
-                    },
+                    destination,
                     job.convert_footnotes_to_endnotes,
                     job.shift_headings_up,
                     job.convert_links,
@@ -1397,12 +1412,11 @@ impl ImportProcessor {
         &self,
         file_path: &str,
         content_type: &ContentType,
-        destination: impl Into<ImportDestination>,
+        destination: &ResolvedDestination,
         endnotes: bool,
         shift_headings_up: bool,
         convert_links: bool,
     ) -> Result<(), ImportError> {
-        let destination: ImportDestination = destination.into();
         let mut file = match tokio::fs::File::open(file_path).await {
             Ok(file) => file,
             Err(e) => {
@@ -1621,12 +1635,11 @@ impl ImportProcessor {
     async fn import_html_from_pandoc(
         &self,
         input: String,
-        destination: impl Into<ImportDestination>,
+        destination: &ResolvedDestination,
         endnotes: bool,
         shift_headings: bool,
         convert_links: bool,
     ) -> Result<(), ImportError> {
-        let destination: ImportDestination = destination.into();
         let project_id = destination.project_id;
         // Reject full HTML documents; pandoc is expected to emit a fragment.
         if looks_like_document(&input) {
@@ -1666,8 +1679,7 @@ impl ImportProcessor {
                 convert_links,
             )
             .await?;
-        let destination = self.resolve_destination(destination).await?;
-        self.persist_imported(&destination, imported).await
+        self.persist_imported(destination, imported).await
     }
 
     /// Downloads all referenced external media into the project's uploads directory.
@@ -3701,7 +3713,16 @@ mod tests {
         .to_string();
 
         processor
-            .import_html_from_pandoc(html, project_id, false, false, false)
+            .import_html_from_pandoc(
+                html,
+                &processor
+                    .resolve_destination(project_id.into())
+                    .await
+                    .unwrap(),
+                false,
+                false,
+                false,
+            )
             .await
             .unwrap();
 
@@ -4287,7 +4308,16 @@ mod tests {
         let html = r#"<ul class="my-list"><li>One</li><li><em>Two</em></li></ul>"#.to_string();
 
         processor
-            .import_html_from_pandoc(html, project_id, false, false, false)
+            .import_html_from_pandoc(
+                html,
+                &processor
+                    .resolve_destination(project_id.into())
+                    .await
+                    .unwrap(),
+                false,
+                false,
+                false,
+            )
             .await
             .unwrap();
 
@@ -4316,7 +4346,16 @@ mod tests {
         let html = r#"<blockquote class="q">Hello <em>world</em></blockquote>"#.to_string();
 
         processor
-            .import_html_from_pandoc(html, project_id, false, false, false)
+            .import_html_from_pandoc(
+                html,
+                &processor
+                    .resolve_destination(project_id.into())
+                    .await
+                    .unwrap(),
+                false,
+                false,
+                false,
+            )
             .await
             .unwrap();
 
@@ -4356,7 +4395,16 @@ mod tests {
         .to_string();
 
         processor
-            .import_html_from_pandoc(html, project_id, false, false, false)
+            .import_html_from_pandoc(
+                html,
+                &processor
+                    .resolve_destination(project_id.into())
+                    .await
+                    .unwrap(),
+                false,
+                false,
+                false,
+            )
             .await
             .unwrap();
 
@@ -4391,7 +4439,16 @@ mod tests {
         .to_string();
 
         processor
-            .import_html_from_pandoc(html, project_id, false, false, false)
+            .import_html_from_pandoc(
+                html,
+                &processor
+                    .resolve_destination(project_id.into())
+                    .await
+                    .unwrap(),
+                false,
+                false,
+                false,
+            )
             .await
             .unwrap();
 

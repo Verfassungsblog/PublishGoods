@@ -20,7 +20,7 @@
 use crate::db::repositories::template_remotes::{
     self, GitLogEntry, Operation, PatchTemplateRemote, TemplateRemote,
 };
-use crate::db::repositories::{DbError, templates};
+use crate::db::repositories::{DbError, project_sections, templates};
 use crate::settings::Settings;
 use crate::templates_editor::git::TemplateFile;
 use crate::templates_editor::git::{self, CommitConfig, GitError};
@@ -1534,6 +1534,15 @@ async fn pull_inner(
     }
     discard_replaced(replaced).await;
     tokio::task::spawn_blocking(move || remove_journal(&journal_path)).await?;
+    // the pull is applied, a stale title is fixed by the next write of the title field
+    if let Some(new_layout) = metadata
+        .as_ref()
+        .and_then(|metadata| metadata.layout.as_ref())
+        && let Err(e) =
+            project_sections::template_layout_changed(pool, template_id, &layout, new_layout).await
+    {
+        error!("Couldn't update the project titles of template {template_id}: {e:?}");
+    }
     // records whatever the database made of the metadata (e.g. formatting), which pushes the
     // replacing merge commit if auto-push is on; if nothing changed, that is done here
     let committed = git::commit(pool, settings, template_id, lock, "Apply pulled state").await;

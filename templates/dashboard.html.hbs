@@ -17,8 +17,21 @@
                     </div>
                 </div>
             {{else}}
-                <p class="templates_list_empty">This team has no projects yet.</p>
+                {{#unless failed_projects}}
+                    <p class="templates_list_empty">This team has no projects yet.</p>
+                {{/unless}}
             {{/each}}
+            {{#if failed_projects}}
+                <p class="text-muted mt-2 mb-1">These projects couldn't be converted to the current project format and can't be opened. The conversion is retried at every start of the server:</p>
+                {{#each failed_projects}}
+                    <div class="row list_row">
+                        <div class="col d-flex align-items-center flex-wrap gap-2">
+                            <span>{{name}}</span>
+                            <span class="text-danger small">{{error}}</span>
+                        </div>
+                    </div>
+                {{/each}}
+            {{/if}}
         </div>
     {{else}}
         <p class="templates_list_empty">You aren't a member of any team yet, so there are no projects to show.</p>

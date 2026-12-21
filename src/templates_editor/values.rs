@@ -511,16 +511,23 @@ fn missing_in_fields(
     prefix: &str,
     report: &mut dyn FnMut(String),
 ) {
+    let unfilled = FieldValues::default();
     for field in fields {
         let value = values.0.get(&field.name);
-        if field.required && value.is_none_or(is_empty) {
+        let missing = field.required && value.is_none_or(is_empty);
+        if missing {
             report(format!("{prefix}{}", field.name));
         }
-        if let (FieldType::FieldGroup { fields, .. }, Some(FieldValue::Group(values))) =
-            (&field.field_type, value)
-        {
-            missing_in_fields(fields, values, &format!("{prefix}{}.", field.name), report);
-        }
+        let FieldType::FieldGroup { fields, .. } = &field.field_type else {
+            continue;
+        };
+        // a group never filled misses its required fields as well, unless it was reported itself
+        let group = match value {
+            Some(FieldValue::Group(group)) => group,
+            None if !missing => &unfilled,
+            _ => continue,
+        };
+        missing_in_fields(fields, group, &format!("{prefix}{}.", field.name), report);
     }
 }
 
@@ -1652,5 +1659,26 @@ mod tests {
             .0
             .insert("title".into(), FieldValue::Text("Book".into()));
         assert!(missing_required(view, &book.values).is_empty());
+    }
+
+    #[test]
+    fn reports_missing_required_fields_of_unfilled_groups() {
+        let view: View = serde_json::from_value(serde_json::json!({
+            "name": "book",
+            "fields": [
+                {"name": "publisher", "type": "field_group", "fields": [
+                    {"name": "name", "type": "text", "required": true}
+                ]},
+                {"name": "series", "type": "field_group", "required": true, "fields": [
+                    {"name": "name", "type": "text", "required": true}
+                ]}
+            ]
+        }))
+        .unwrap();
+        // a required group missing itself is reported once, not with its fields
+        assert_eq!(
+            missing_required(&view, &FieldValues::default()),
+            vec!["publisher.name", "series"]
+        );
     }
 }
