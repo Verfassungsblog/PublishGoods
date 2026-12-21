@@ -28,6 +28,7 @@
                         <div class="col d-flex align-items-center flex-wrap gap-2">
                             <span>{{name}}</span>
                             <span class="text-danger small">{{error}}</span>
+                            <button type="button" class="btn btn-sm btn-outline-danger ms-auto delete-failed-project" data-project-id="{{id}}" data-project-name="{{name}}">Delete</button>
                         </div>
                     </div>
                 {{/each}}

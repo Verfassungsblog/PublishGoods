@@ -1776,9 +1776,13 @@ export function EditorAPI(){
         return await unwrap<null>(response, "delete project upload") ?? null;
     }
 
+    /** DELETE /api/projects/<project_id> */
+    const deleteProject = (project_id: string) =>
+        request<null>("delete the project", "DELETE", `/api/projects/${project_id}`);
 
     return {
         getProject,
+        deleteProject,
         getCslStyles,
         searchGnd,
         uploadToProject,

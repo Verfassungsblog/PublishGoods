@@ -1,5 +1,5 @@
 use crate::db::repositories::{DbError, project_sections, templates};
-use crate::permissions::AuthorizedProject;
+use crate::permissions::{AnyProjectResource, Authorized, AuthorizedProject};
 use crate::projects::websocket::WebsocketManager;
 use crate::session::session_guard::Session;
 use crate::settings::Settings;
@@ -20,9 +20,12 @@ pub mod views;
 
 /// Delete project
 /// DELETE /api/projects/<project_id>
+///
+/// Also deletes a project whose conversion to v2 failed: it can't be opened, but is listed on
+/// the dashboard (see `folders::get_projects_by_team`).
 #[delete("/api/projects/<_>")]
 pub async fn delete_project(
-    auth: AuthorizedProject,
+    auth: Authorized<AnyProjectResource>,
     settings: &State<Settings>,
     websocket_manager: &State<std::sync::Arc<WebsocketManager>>,
     pool: &State<sqlx::PgPool>,
