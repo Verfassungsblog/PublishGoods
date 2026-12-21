@@ -33,6 +33,11 @@ export const field_group: WidgetFactory = (field, value, on_change, ctx) => {
 export const list: WidgetFactory = (field, value, on_change, ctx) => {
     const wrapper = el("div", "view-list");
     const rows: FieldValues[] = (value_of(value, "list") ?? []).map(row => ({...row}));
+    // the list starts with its minimum of rows, empty ones aren't stored before they are filled
+    const min_rows = field.min_rows ?? 0;
+    while (rows.length < min_rows) {
+        rows.push({});
+    }
     const send = () => on_change(rows.length ? {type: "list", value: rows.map(row => ({...row}))} : null);
     const rows_element = el("div", "view-list-rows");
     const add = el("button", "btn btn-sm btn-primary", {type: "button"}, "Add row");
@@ -63,7 +68,7 @@ export const list: WidgetFactory = (field, value, on_change, ctx) => {
             };
             button("↑", "Move up", () => rows.splice(index - 1, 0, ...rows.splice(index, 1)), index === 0);
             button("↓", "Move down", () => rows.splice(index + 1, 0, ...rows.splice(index, 1)), index === rows.length - 1);
-            button("×", "Remove row", () => rows.splice(index, 1), false);
+            button("×", "Remove row", () => rows.splice(index, 1), rows.length <= min_rows);
             row_element.append(fields_element, actions);
             rows_element.append(row_element);
         });

@@ -30,6 +30,8 @@ pub async fn search_gnd(
     }
     let resp = crate::import::http_client()
         .get("https://lobid.org/gnd/search")
+        // lobid rejects requests without a user agent
+        .header(reqwest::header::USER_AGENT, "publishgoods")
         .query(&query)
         .send()
         .await?;

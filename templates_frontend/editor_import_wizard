@@ -35,8 +35,9 @@
             Convert Links to Citations
         </label>
     </div>
-    <p>Please supply one file per Section.</p>
-    <input type="file" class="form-control" id="wizard-pandoc-upload-input" multiple/>
+    <p>Please supply one file per Section: Word (.docx, .doc), OpenDocument (.odt), Markdown, LaTeX, HTML, ePub or RTF.</p>
+    <input type="file" class="form-control" id="wizard-pandoc-upload-input" multiple
+           accept=".docx,.doc,.odt,.md,.markdown,.tex,.html,.htm,.epub,.rtf"/>
     <p class="mt-2">Optional bibliography</p>
     <input type="file" class="form-control" id="wizard-pandoc-upload-bib-input"/>
     <button class="btn btn-primary mt-2 float-end" id="wizard-pandoc-upload-btn">Upload</button>

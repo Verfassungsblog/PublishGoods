@@ -58,6 +58,8 @@ export async function show_view_form(container: HTMLElement, section_id: string,
     // another form was requested (or this one destroyed) while loading
     if (requested !== generation) return;
     const view = options.layout.views.find(v => v.name === section.view);
+    // without its view the title field is unknown, a text value named like it is taken (like the tree does)
+    const kept_title = section.orphaned_values?.title;
 
     const destroyers: (() => void)[] = [];
     current = {destroy: () => destroyers.forEach(fn => fn())};
@@ -65,11 +67,14 @@ export async function show_view_form(container: HTMLElement, section_id: string,
     // @ts-ignore
     container.innerHTML = Handlebars.templates.editor_view_form({
         id: section_id,
-        title: view?.label || view?.name || section.view,
+        title: view?.label || view?.name || (kept_title?.type === "text" && kept_title.value.trim() ? kept_title.value : section.view),
         description: view?.description,
         orphaned: orphaned || !view,
     });
     if (!view || orphaned) {
+        // the kept values can't be edited in a section that doesn't fit the template, only looked at
+        const kept = {...section.values, ...section.orphaned_values};
+        render_orphaned_values(container.querySelector(".view-form-orphaned-values") as HTMLElement, null, kept, null);
         return;
     }
 
@@ -187,24 +192,27 @@ function preview(value: FieldValue): string {
 /**
  * Lists the values of the section that don't fit its view (any more), e.g. of a field removed
  * from the layout, with what can be done with each: move it to a field of the same type, keep it
- * as custom field, or delete it.
+ * as custom field, or delete it. Without `view` and `resolve` (a section that doesn't fit the
+ * template), the values are only listed.
  */
 function render_orphaned_values(
     container: HTMLElement,
-    view: LayoutView,
+    view: LayoutView | null,
     values: FieldValues,
-    resolve: (key: string, action: OrphanedValueAction) => Promise<void>,
+    resolve: ((key: string, action: OrphanedValueAction) => Promise<void>) | null,
 ) {
     container.innerHTML = "";
     const keys = Object.keys(values).sort();
     if (keys.length === 0) return;
     const box = el("div", "view-orphaned");
     box.append(
-        el("h3", "view-orphaned-title", {}, "Values without field"),
-        el("p", "mb-2", {}, "These values don't fit a field of the template (any more), e.g. because a field was " +
-            "removed or its type changed. They are kept until you decide what to do with them."),
+        el("h3", "view-orphaned-title", {}, view ? "Values without field" : "Kept values"),
+        el("p", "mb-2", {}, view
+            ? "These values don't fit a field of the template (any more), e.g. because a field was " +
+              "removed or its type changed. They are kept until you decide what to do with them."
+            : "The values of this section, kept as they are."),
     );
-    const has_custom_fields = view.fields.some(f => f.role === "custom_fields");
+    const has_custom_fields = view !== null && view.fields.some(f => f.role === "custom_fields");
     for (const key of keys) {
         const value = values[key];
         const row = el("div", "view-orphaned-value");
@@ -214,6 +222,11 @@ function render_orphaned_values(
             el("span", "view-orphaned-type", {}, value.type),
             el("div", "view-orphaned-preview", {}, value.type === "yrs" ? "Block editor content" : preview(value)),
         );
+        if (!view || !resolve) {
+            row.append(info);
+            box.append(row);
+            continue;
+        }
         const actions = el("div", "view-orphaned-actions");
         const busy = (action: OrphanedValueAction) => async () => {
             actions.querySelectorAll("button, select").forEach(e => (e as HTMLButtonElement).disabled = true);

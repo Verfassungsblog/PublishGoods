@@ -1267,6 +1267,14 @@ customstyle{
     margin-right: 0.5rem;
     margin-bottom: 0.25rem;
 }
+/* color and slider inputs always show a value, an unset one is dimmed and labeled */
+.view-unset{
+    opacity: 0.35;
+}
+.view-unset-label{
+    color: var(--bs-secondary-color, #6c757d);
+    font-style: italic;
+}
 .view-persons-search, .view-gnd .position-relative{
     position: relative;
 }

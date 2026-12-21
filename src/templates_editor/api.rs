@@ -610,10 +610,14 @@ pub async fn put_layout(
 ) -> APIResult<()> {
     let template_id = auth.id;
     let layout: TemplateLayout = serde_json::from_str(&body).map_err(|e| {
+        // serde_json appends the position to its message, it's put in front instead
+        let message = e.to_string();
+        let position = format!(" at line {} column {}", e.line(), e.column());
         ApiError::from(ApiErrorType::BadRequest(format!(
-            "line {}, column {}: {e}",
+            "line {}, column {}: {}",
             e.line(),
-            e.column()
+            e.column(),
+            message.strip_suffix(&position).unwrap_or(&message)
         )))
     })?;
     if let Err(errors) = layout.validate() {

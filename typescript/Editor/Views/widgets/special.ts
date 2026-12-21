@@ -215,8 +215,9 @@ export const ddc: WidgetFactory = (field, value, on_change) => {
     if (current) {
         const main = select("main");
         if (main) main.value = current.charAt(0);
-        if (current.length >= 2) show(current.charAt(0), current.substring(0, 2));
-        if (current.length >= 3) show(current.substring(0, 2), current.substring(0, 3));
+        // like choosing it: the select of the next level is shown too, also if nothing is chosen there yet
+        show(current.charAt(0), current.length >= 2 ? current.substring(0, 2) : undefined);
+        if (current.length >= 2) show(current.substring(0, 2), current.length >= 3 ? current.substring(0, 3) : undefined);
     }
     return wrapper;
 };

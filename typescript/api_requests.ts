@@ -150,10 +150,14 @@ export interface PandocExportStep {
 
 export type ApiResult<T> = {
     error?: ApiError;
+    /** human readable description of `error` */
+    error_description?: string;
     data?: T;
 }
 
+/** An error variant without data is serialized as a plain string, e.g. `"InternalServerError"` */
 export type ApiError =
+    | string
     | { NotFound?: never }
     | { BadRequest?: string }
     | { Unauthorized?: never }
@@ -163,6 +167,9 @@ export type ApiError =
     | { Other?: string };
 
 export function apiErrorToString(error: ApiError): string {
+    if (typeof error === "string") {
+        return error;
+    }
     let errorType = Object.keys(error)[0] as keyof ApiError;
     let errorMessage = error[errorType];
     return errorMessage ? `${errorMessage}` : errorType;
@@ -187,10 +194,12 @@ export async function unwrap<T>(response: Response, action: string): Promise<T> 
         // no JSON body
     }
     if (response_data && response_data.error) {
-        if ("InvalidValues" in response_data.error) {
-            throw new InvalidValuesError(response_data.error.InvalidValues);
+        const error = response_data.error;
+        if (typeof error === "object" && "InvalidValues" in error) {
+            throw new InvalidValuesError(error.InvalidValues);
         }
-        throw new ApiRequestError(`Failed to ${action}: ${apiErrorToString(response_data.error)}`, response.status);
+        const message = typeof error === "string" ? response_data.error_description || error : apiErrorToString(error);
+        throw new ApiRequestError(`Failed to ${action}: ${message}`, response.status);
     }
     if (!response.ok || !response_data) {
         throw new ApiRequestError(`Failed to ${action}: ${response.status}`, response.status);
@@ -1482,8 +1491,11 @@ export type ImportError =
     | "PandocError"
     | "HtmlConversionFailed"
     | "ProjectNotFound"
+    | "NoImportTarget"
     | "Timeout"
-    | { WordPressApiError: WordpressAPIError };
+    | { WordPressApiError: WordpressAPIError }
+    | { DatabaseError: string }
+    | { InvalidProjectValues: string };
 
 export interface ProcessingDetails{
     current: number;

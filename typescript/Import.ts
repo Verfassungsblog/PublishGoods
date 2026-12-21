@@ -363,7 +363,7 @@ async function show_import_status(import_job_id: string){
                 if(typeof error === "string"){
                     switch (error){
                         case "UnsupportedFileType":
-                            error_msg ="The file type of the file is not supported."
+                            error_msg = "The file type of the file is not supported. Supported are Word (.docx, .doc), OpenDocument (.odt), Markdown, LaTeX, HTML, ePub and RTF."
                             break;
                         case "InvalidFile":
                             error_msg = "The uploaded file is corrupted."
@@ -383,8 +383,11 @@ async function show_import_status(import_job_id: string){
                         case "Timeout":
                             error_msg = "The import took too long and was aborted.";
                             break;
+                        case "NoImportTarget":
+                            error_msg = "The template of the project has no section that can take imported content.";
+                            break;
                     }
-                }else if ("WordpressApiError" in error){
+                }else if ("WordPressApiError" in error){
                     let details = error.WordPressApiError as string;
                     switch (details){
                         case "SerdeParsingError":
@@ -408,7 +411,8 @@ async function show_import_status(import_job_id: string){
                 status_text.innerText = "Import failed :(";
                 clearInterval(update_status);
                 Tools.hide_overlay();
-                Tools.show_alert("Import failed: "+error_msg, "danger");
+                // stays until it's closed: the overlay with the import's status is gone
+                Tools.show_alert("Import failed: "+(error_msg || JSON.stringify(error)), "danger", 0);
             }
         }catch(e){
             error_counter += 1;

@@ -555,11 +555,6 @@ impl ImportProcessor {
             {
                 Ok(_) => {
                     debug!("File processed successfully");
-                    // Remove file from temp directory
-                    let res = tokio::fs::remove_file(file).await;
-                    if let Err(e) = res {
-                        error!("Error removing file from temp directory: {:?}", e);
-                    }
                     self.update_import_status(
                         &job.id,
                         ImportStatus::Processing(ProcessingDetails::new(num + 1, Some(total_num))),
@@ -1451,6 +1446,7 @@ impl ImportProcessor {
                     "application/epub+zip" => InputFormat::Epub,
                     "application/rtf" => InputFormat::Rtf,
                     "text/markdown" | "text/x-markdown" => InputFormat::Markdown,
+                    "text/html" => InputFormat::Html,
                     _ => {
                         warn!("Unsupported file type: {}", content_type);
                         return Err(ImportError::UnsupportedFileType);
@@ -1645,6 +1641,17 @@ impl ImportProcessor {
         if looks_like_document(&input) {
             return Err(ImportError::HtmlConversionFailed);
         }
+        // the first heading names the section (the dom is dropped before the awaits below)
+        let title = {
+            let dom = parse_dom(&input);
+            find_first_heading(&dom.document).map(|heading| {
+                let mut text = String::new();
+                collect_text(&heading, &mut text);
+                text.split_whitespace().collect::<Vec<_>>().join(" ")
+            })
+        }
+        .filter(|title| !title.is_empty())
+        .unwrap_or_else(|| "Imported Section".to_string());
 
         let section = Section {
             id: Some(uuid::Uuid::new_v4()),
@@ -1653,7 +1660,7 @@ impl ImportProcessor {
             content: vec![],
             visible_in_toc: true,
             metadata: SectionMetadata {
-                title: "Imported Section".to_string(),
+                title,
                 toc_title_subtitle_override: None,
                 subtitle: None,
                 authors: vec![],
@@ -2025,6 +2032,22 @@ fn find_descendant(handle: &Handle, name: &str) -> Option<Handle> {
             return Some(child.clone());
         }
         if let Some(found) = find_descendant(child, name) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// Depth-first search for the first heading (`h1` to `h6`).
+fn find_first_heading(handle: &Handle) -> Option<Handle> {
+    for child in handle.children.borrow().iter() {
+        if matches!(
+            tag_name(child).as_deref(),
+            Some("h1" | "h2" | "h3" | "h4" | "h5" | "h6")
+        ) {
+            return Some(child.clone());
+        }
+        if let Some(found) = find_first_heading(child) {
             return Some(found);
         }
     }

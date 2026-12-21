@@ -359,7 +359,8 @@ pub async fn write_values(
 }
 
 /// Sets `projects.title` from the field with the `Title` role (see [`title_field`]), e.g. after
-/// the template changed. Keeps the title if the layout has no such field or it is empty.
+/// the template changed. Keeps the title if the layout has no such field or it is empty. A title
+/// field that was never filled (e.g. of the template switched to) gets the project's title.
 pub async fn sync_title(
     conn: &mut PgConnection,
     project_id: Uuid,
@@ -372,6 +373,40 @@ pub async fn sync_title(
         return Ok(());
     };
     let row = get(&mut *conn, project_id, id).await?;
+    let mut probe = title.clone();
+    probe.sub_path.clear();
+    let Some((last, groups)) = probe.field_path.split_last() else {
+        return Ok(());
+    };
+    let mut stored = Some(&row.values);
+    for group in groups {
+        stored = match stored.and_then(|values| values.0.get(group)) {
+            Some(FieldValue::Group(values)) => Some(values),
+            _ => None,
+        };
+    }
+    if stored.is_none_or(|values| !values.0.contains_key(last)) {
+        let mut section = Section {
+            id,
+            view: row.view,
+            values: row.values,
+            sub_sections: HashMap::new(),
+            children: vec![],
+        };
+        let name = super::projects::get_title(&mut *conn, project_id).await?;
+        if let Some((_, top, value)) = probe.set(&mut section, FieldValue::Text(name)) {
+            write_values(
+                conn,
+                project_id,
+                id,
+                &FieldValues(HashMap::from([(top, value)])),
+                &[],
+                layout,
+            )
+            .await?;
+        }
+        return Ok(());
+    }
     store_title(conn, project_id, &title, id, row.view, row.values).await
 }
 
@@ -1150,6 +1185,11 @@ mod tests {
             projects::get_title(&pool, project).await.unwrap(),
             "Other title"
         );
+        // and the title field that was never filled gets it
+        let row = get(&mut *conn, project, tree.0[METADATA_VIEW].id)
+            .await
+            .unwrap();
+        assert_eq!(row.values.0[TITLE], text("Other title"));
         Ok(())
     }
 

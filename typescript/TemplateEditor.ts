@@ -155,6 +155,17 @@ async function show_git(outcome: string | null = null, failed: boolean = false) 
     }
 
     document.getElementById("template_editor_git_remote_form").addEventListener("submit", save_git_remote);
+    // HTTPS remotes can only be pulled from, so they can't be pushed to automatically either
+    let url_input = document.getElementById("template_editor_git_url") as HTMLInputElement;
+    let auto_push_input = document.getElementById("template_editor_git_auto_push") as HTMLInputElement;
+    let update_auto_push = () => {
+        auto_push_input.disabled = url_input.value.trim().toLowerCase().startsWith("https://");
+        if (auto_push_input.disabled) {
+            auto_push_input.checked = false;
+        }
+    };
+    url_input.addEventListener("input", update_auto_push);
+    update_auto_push();
     let listeners: [string, () => void][] = [
         ["template_editor_git_remove_btn", remove_git_remote],
         ["template_editor_git_pull_btn", () => git_pull(false)],

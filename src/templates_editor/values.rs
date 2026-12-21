@@ -497,8 +497,9 @@ fn sanitize_html_values(fields: &[Field], values: &mut FieldValues) {
 }
 
 /// The `required` fields of `view` without a value in `values` (the compatible values of a
-/// section, see [`compatible_values`]), with the names of their surrounding groups (`group.field`).
-/// Only used for export warnings, saving never requires values.
+/// section, see [`compatible_values`]) and the lists with fewer rows than their `min_rows`, with
+/// the names of their surrounding groups (`group.field`). Only used for export warnings, saving
+/// never requires values.
 pub fn missing_required(view: &View, values: &FieldValues) -> Vec<String> {
     let mut missing = Vec::new();
     missing_in_fields(&view.fields, values, "", &mut |field| missing.push(field));
@@ -514,7 +515,14 @@ fn missing_in_fields(
     let unfilled = FieldValues::default();
     for field in fields {
         let value = values.0.get(&field.name);
-        let missing = field.required && value.is_none_or(is_empty);
+        let too_few_rows = match (&field.field_type, value) {
+            (FieldType::List { min_rows: Some(min), .. }, Some(FieldValue::List(rows))) => {
+                rows.len() < *min
+            }
+            (FieldType::List { min_rows: Some(min), .. }, _) => *min > 0,
+            _ => false,
+        };
+        let missing = (field.required && value.is_none_or(is_empty)) || too_few_rows;
         if missing {
             report(format!("{prefix}{}", field.name));
         }
@@ -1054,7 +1062,11 @@ pub fn section_title(layout: &TemplateLayout, section: &Section) -> String {
     });
     title.unwrap_or_else(|| match layout.view(&section.view) {
         Some(view) => view.label.clone().unwrap_or_else(|| view.name.clone()),
-        None => section.view.clone(),
+        // without its view the title field is unknown, a text value named like it is taken
+        None => match section.values.0.get("title") {
+            Some(FieldValue::Text(text)) if !text.trim().is_empty() => text.clone(),
+            _ => section.view.clone(),
+        },
     })
 }
 
@@ -1680,5 +1692,35 @@ mod tests {
             missing_required(&view, &FieldValues::default()),
             vec!["publisher.name", "series"]
         );
+    }
+
+    #[test]
+    fn reports_lists_with_too_few_rows() {
+        let view: View = serde_json::from_value(serde_json::json!({
+            "name": "book",
+            "fields": [
+                {"name": "links", "type": "list", "min_rows": 2, "fields": [
+                    {"name": "url", "type": "url"}
+                ]}
+            ]
+        }))
+        .unwrap();
+        let row = |url: &str| {
+            FieldValues(
+                [("url".to_string(), FieldValue::Text(url.to_string()))]
+                    .into_iter()
+                    .collect(),
+            )
+        };
+        let with_rows = |rows: Vec<FieldValues>| {
+            FieldValues(
+                [("links".to_string(), FieldValue::List(rows))]
+                    .into_iter()
+                    .collect(),
+            )
+        };
+        assert_eq!(missing_required(&view, &FieldValues::default()), vec!["links"]);
+        assert_eq!(missing_required(&view, &with_rows(vec![row("a")])), vec!["links"]);
+        assert!(missing_required(&view, &with_rows(vec![row("a"), row("b")])).is_empty());
     }
 }

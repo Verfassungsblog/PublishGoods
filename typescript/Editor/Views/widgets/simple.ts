@@ -90,18 +90,25 @@ export const color: WidgetFactory = (field, value, on_change) => {
     const wrapper = el("div", "view-color");
     const input = el("input", "form-control form-control-color", {type: "color"});
     const current = value_of(value, "text");
+    // a color input always shows a color, so an unset value is shown dimmed and labeled
     input.value = current ?? "#000000";
+    const unset = el("span", "view-unset-label ms-2", {}, "Not set");
     const clear = el("button", "btn btn-sm btn-primary ms-2", {type: "button"}, "Clear");
-    clear.classList.toggle("hide", !current);
+    const show_set = (set: boolean) => {
+        input.classList.toggle("view-unset", !set);
+        unset.classList.toggle("hide", set);
+        clear.classList.toggle("hide", !set);
+    };
+    show_set(!!current);
     input.addEventListener("change", () => {
-        clear.classList.remove("hide");
+        show_set(true);
         on_change({type: "text", value: input.value});
     });
     clear.addEventListener("click", () => {
-        clear.classList.add("hide");
+        show_set(false);
         on_change(null);
     });
-    wrapper.append(input, clear);
+    wrapper.append(input, unset, clear);
     return wrapper;
 };
 
@@ -116,18 +123,31 @@ export const number: WidgetFactory = (field, value, on_change) => {
     }
     const current = value && (value.type === "int" || value.type === "float") ? value.value : undefined;
     input.value = current === undefined ? "" : String(current);
-    const shown = el("span", "view-number-value ms-2", {}, input.value);
+    // a slider always shows a position, so an unset value is shown dimmed and labeled, and can be cleared
+    const shown = el("span", "view-number-value ms-2");
+    const clear = el("button", "btn btn-sm btn-primary ms-2", {type: "button"}, "Clear");
+    const show_set = (set: boolean) => {
+        input.classList.toggle("view-unset", !set);
+        shown.classList.toggle("view-unset-label", !set);
+        shown.textContent = set ? input.value : "Not set";
+        clear.classList.toggle("hide", !set);
+    };
+    if (field.slider) show_set(current !== undefined);
     input.addEventListener("input", () => {
-        shown.textContent = input.value;
         if (input.value === "" || isNaN(input.valueAsNumber)) {
             on_change(null);
             return;
         }
+        if (field.slider) show_set(true);
         const number = field.floating ? input.valueAsNumber : Math.round(input.valueAsNumber);
         on_change({type, value: number} as FieldValue);
     });
+    clear.addEventListener("click", () => {
+        show_set(false);
+        on_change(null);
+    });
     wrapper.append(input);
-    if (field.slider) wrapper.append(shown);
+    if (field.slider) wrapper.append(shown, clear);
     return wrapper;
 };
 

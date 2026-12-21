@@ -171,7 +171,8 @@ impl SectionValues {
     ) -> Self {
         let (values, orphaned_values) = match layout.view(&row.view) {
             Some(view) => values::split_values(&view.fields, values),
-            None => (FieldValues::default(), FieldValues::default()),
+            // a view that isn't in the layout any more: nothing fits, the editor lists them
+            None => (FieldValues::default(), values),
         };
         SectionValues {
             id: row.id,
@@ -1029,11 +1030,12 @@ mod integration_tests {
         assert!(nodes[1..].iter().all(|node| node["orphaned"] == true));
         let (_, layout_body) = w.get("/layout").await;
         assert_eq!(layout_body["data"]["template_id"], template.to_string());
-        // values of orphaned sections are hidden, but kept
+        // values of sections whose view is gone fit no field, but are kept
         let (_, section) = w
             .get(&format!("/sections/{}", metadata["id"].as_str().unwrap()))
             .await;
         assert_eq!(section["data"]["values"], json!({}));
+        assert_eq!(section["data"]["orphaned_values"]["series"]["value"], "Kept");
 
         projects::update_template(&w.pool, w.project, None)
             .await
