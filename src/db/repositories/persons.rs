@@ -103,17 +103,28 @@ pub async fn get(pool: &PgPool, id: Uuid) -> Result<Person, DbError> {
     Ok(person)
 }
 
-/// The persons with the given ids, with their biographies. Ids without person are left out.
-pub async fn get_many(pool: &PgPool, ids: &[Uuid]) -> Result<HashMap<Uuid, Person>, DbError> {
+/// The persons with the given ids that `project_id` may reference (see [`linkable_ids`]), with
+/// their biographies. Other ids are left out, e.g. links to persons of another team stored before
+/// the scope checks existed.
+pub async fn get_many(
+    pool: &PgPool,
+    project_id: Uuid,
+    ids: &[Uuid],
+) -> Result<HashMap<Uuid, Person>, DbError> {
     if ids.is_empty() {
         return Ok(HashMap::new());
     }
     let persons: Vec<Person> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "SELECT {PERSON_COLUMNS} FROM persons WHERE id = ANY($1)"
+        "SELECT {PERSON_COLUMNS} FROM persons
+         WHERE id = ANY($1)
+           AND (project_id = $2
+                OR owner_team_id = (SELECT owner_team_id FROM projects WHERE id = $2))"
     )))
     .bind(ids)
+    .bind(project_id)
     .fetch_all(pool)
     .await?;
+    let ids: Vec<Uuid> = persons.iter().filter_map(|person| person.id).collect();
 
     #[derive(sqlx::FromRow)]
     struct PersonBio {
@@ -124,7 +135,7 @@ pub async fn get_many(pool: &PgPool, ids: &[Uuid]) -> Result<HashMap<Uuid, Perso
     let bios: Vec<PersonBio> = sqlx::query_as(
         "SELECT person_id, content, language FROM biographies WHERE person_id = ANY($1)",
     )
-    .bind(ids)
+    .bind(&ids)
     .fetch_all(pool)
     .await?;
     let mut persons: HashMap<Uuid, Person> = persons
@@ -992,6 +1003,27 @@ mod tests {
                 .fetch_all(&pool)
                 .await?;
         assert_eq!(legacy, vec![(None, Some("First Author".to_string()))]);
+        Ok(())
+    }
+
+    #[sqlx::test]
+    async fn get_many_leaves_out_persons_of_other_teams(pool: PgPool) -> sqlx::Result<()> {
+        let team = new_team(&pool, "Ours").await;
+        let other_team = new_team(&pool, "Theirs").await;
+        let project = new_project(&pool, team, "Book").await;
+        let ours = sample_person("Ours", PersonScope::Team(team));
+        let private = sample_person("Private", PersonScope::Project(project));
+        let theirs = sample_person("Theirs", PersonScope::Team(other_team));
+        for person in [&ours, &private, &theirs] {
+            insert(&pool, person).await.unwrap();
+        }
+
+        let ids = [ours.id.unwrap(), private.id.unwrap(), theirs.id.unwrap()];
+        let persons = get_many(&pool, project, &ids).await.unwrap();
+        let mut found: Vec<&str> = persons.values().map(|p| p.last_names.as_str()).collect();
+        found.sort();
+        assert_eq!(found, vec!["Ours", "Private"]);
+        assert_eq!(persons[&ours.id.unwrap()].bios.as_ref().unwrap().len(), 1);
         Ok(())
     }
 }

@@ -123,7 +123,7 @@ pub async fn prepare_project(
     person_ids.sort();
     person_ids.dedup();
     let mut warnings = vec![];
-    let persons = persons::get_many(ctx.pool, &person_ids)
+    let persons = persons::get_many(ctx.pool, project.info.id, &person_ids)
         .await
         .unwrap_or_else(|e| {
             warnings.push(format!("The persons couldn't be loaded: {e}"));

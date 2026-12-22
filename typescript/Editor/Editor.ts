@@ -1,5 +1,5 @@
 import {state} from './Main';
-import {EditorAPI, TemplateLayout, TreeNode, ViewsAPI} from '../api_requests';
+import {EditorAPI, FieldValue, LayoutField, TemplateLayout, TreeNode, ViewsAPI} from '../api_requests';
 import {show_alert} from "../tools";
 import {render_tree} from "./Views/Tree";
 import {destroy_current_form, show_view_form} from "./Views/ViewForm";
@@ -108,12 +108,15 @@ async function show_active_section() {
             // titles are shown in the sidebar (and the project title in the header)
             const node = find(nodes, section_id);
             const view = layout!.views.find(v => v.name === node?.view);
-            const title_field = view?.fields.find(f => f.role === "title" && fields.includes(f.name));
-            if (!node || !view || !title_field) return;
+            const title_path = view ? title_field_path(view.fields) : null;
+            if (!node || !view || !title_path || !fields.includes(title_path[0])) return;
             const child = node.slot === null;
             if (child || nodes.includes(node)) {
                 // a child or root section shows its own title, like `values::section_title`
-                const value = values[title_field.name];
+                let value: FieldValue | undefined = values[title_path[0]];
+                for (const name of title_path.slice(1)) {
+                    value = value?.type === "group" ? value.value[name] : undefined;
+                }
                 node.title = value?.type === "text" && value.value.trim() ? value.value : view.label || view.name;
             } else {
                 // a sub section's title may be the title of the section it belongs to
@@ -130,6 +133,21 @@ async function show_active_section() {
             }
         },
     });
+}
+
+/**
+ * Names of the field groups leading to the field with the title role followed by its name, like
+ * `values::role_field` (without sub views)
+ */
+function title_field_path(fields: LayoutField[]): string[] | null {
+    for (const field of fields) {
+        if (field.role === "title") return [field.name];
+        if (field.type === "field_group" && field.fields) {
+            const path = title_field_path(field.fields);
+            if (path) return [field.name, ...path];
+        }
+    }
+    return null;
 }
 
 const preview_col = document.getElementsByClassName("preview-col")[0] as HTMLElement;

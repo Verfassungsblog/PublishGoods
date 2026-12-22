@@ -108,6 +108,17 @@ export class AutoPatch {
     }
 
     /**
+     * Sends the queued changes now instead of after the cooldown (or retry delay), e.g. before
+     * the form they were made in is closed.
+     */
+    flush() {
+        if (!this.save_timeout) return;
+        clearTimeout(this.save_timeout);
+        this.save_timeout = null;
+        this.send_patch();
+    }
+
+    /**
      * Ensures there is at least a 1-second interval since the last request
      * before invoking send(). If called within the cooldown, schedules the
      * request instead of sending immediately.

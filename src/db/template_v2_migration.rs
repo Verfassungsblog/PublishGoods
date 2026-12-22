@@ -11,7 +11,7 @@
 //! Runs at startup (see `main.rs`) and is idempotent: a project is converted once, marked by
 //! `projects.v2_migrated`. Since then the old tables are read only.
 
-use crate::db::repositories::{DbError, project_sections, projects, sections, templates};
+use crate::db::repositories::{DbError, persons, project_sections, projects, sections, templates};
 use crate::import::processing::{custom_field_rows, sanitize_html};
 use crate::import::wordpress::WpFields;
 use crate::settings::Settings;
@@ -65,7 +65,12 @@ pub async fn migrate_to_v2(pool: &PgPool, settings: &Settings) -> Result<(), DbE
             Ok(false) => {}
             Err(e) => {
                 error!("Couldn't migrate project {project_id} to v2, it stays hidden: {e:?}");
-                projects::set_migration_error(pool, project_id, &e.to_string()).await?;
+                // one project must not keep the others from being migrated (and the server
+                // from starting)
+                if let Err(e) = projects::set_migration_error(pool, project_id, &e.to_string()).await
+                {
+                    error!("Couldn't store the migration error of project {project_id}: {e:?}");
+                }
             }
         }
     }
@@ -89,11 +94,13 @@ async fn migrate_project(pool: &PgPool, project_id: Uuid) -> Result<bool, DbErro
         .values()
         .flat_map(project_sections::tree_person_ids)
         .collect();
-    let existing = project_sections::existing_persons(&mut *tx, &ids).await?;
+    let linkable = persons::linkable_ids(&mut *tx, &ids, project_id).await?;
+    let names = project_sections::person_names(&mut *tx, &ids).await?;
     for section in views.0.values_mut() {
-        for id in project_sections::replace_missing_persons(section, &existing) {
+        for id in project_sections::replace_unlinkable_persons(section, &linkable, &names) {
             error!(
-                "Project {project_id} references the missing person {id}, it is kept as name only."
+                "Project {project_id} references the person {id}, which is missing or belongs to \
+                 another team, it is kept as name only."
             );
         }
     }
@@ -974,6 +981,10 @@ mod tests {
         projects::insert(&pool, project, "Book", None, Some(template), None, team)
             .await
             .unwrap();
+        let legacy = old_section("Chapter", vec![]);
+        sections::insert_at_end(&pool, &settings, project, None, &legacy)
+            .await
+            .unwrap();
         sqlx::query("UPDATE projects SET v2_migrated = false")
             .execute(&pool)
             .await?;
@@ -994,6 +1005,11 @@ mod tests {
             !project_sections::has_sections(&pool, project)
                 .await
                 .unwrap()
+        );
+        // the documents of the old sections are deleted with the project
+        assert_eq!(
+            project_sections::all_doc_ids(&pool, project).await.unwrap(),
+            vec![legacy.id.unwrap()]
         );
         // hidden: no access, and nothing creates empty sections for it
         assert!(
@@ -1043,17 +1059,34 @@ mod tests {
             .await
             .unwrap();
         let missing = Uuid::new_v4();
-        // a link from before the foreign keys, to a person that doesn't exist (any more)
+        // a link from before the scope checks, to a person of another team
+        let other_team: Uuid =
+            sqlx::query_scalar("INSERT INTO teams (name) VALUES ('Elsewhere') RETURNING id")
+                .fetch_one(&pool)
+                .await?;
+        let foreign = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO persons (id, first_names, last_names, owner_team_id)
+             VALUES ($1, 'Ada', 'Lovelace', $2)",
+        )
+        .bind(foreign)
+        .bind(other_team)
+        .execute(&pool)
+        .await?;
+        // and a link from before the foreign keys, to a person that doesn't exist (any more)
         sqlx::query("ALTER TABLE persons_projects DISABLE TRIGGER ALL")
             .execute(&pool)
             .await?;
-        sqlx::query(
-            "INSERT INTO persons_projects (project_id, person_id, role, position) VALUES ($1, $2, 'author', 0)",
-        )
-        .bind(project)
-        .bind(missing)
-        .execute(&pool)
-        .await?;
+        for (position, person) in [missing, foreign].into_iter().enumerate() {
+            sqlx::query(
+                "INSERT INTO persons_projects (project_id, person_id, role, position) VALUES ($1, $2, 'author', $3)",
+            )
+            .bind(project)
+            .bind(person)
+            .bind(position as i32)
+            .execute(&pool)
+            .await?;
+        }
         sqlx::query("ALTER TABLE persons_projects ENABLE TRIGGER ALL")
             .execute(&pool)
             .await?;
@@ -1065,9 +1098,10 @@ mod tests {
         let views = project_sections::get_tree(&pool, project).await.unwrap();
         assert_eq!(
             get(&views.0[METADATA_VIEW].values, AUTHORS),
-            Some(&FieldValue::Persons(vec![PersonUuidOrString::NameString(
-                format!("Unknown person ({missing})")
-            )]))
+            Some(&FieldValue::Persons(vec![
+                PersonUuidOrString::NameString(format!("Unknown person ({missing})")),
+                PersonUuidOrString::NameString("Ada Lovelace".to_string()),
+            ]))
         );
         Ok(())
     }

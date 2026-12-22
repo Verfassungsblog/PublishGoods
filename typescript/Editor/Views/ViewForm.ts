@@ -64,10 +64,11 @@ export async function show_view_form(container: HTMLElement, section_id: string,
     const destroyers: (() => void)[] = [];
     current = {destroy: () => destroyers.forEach(fn => fn())};
 
+    const section_title = view?.label || view?.name || (kept_title?.type === "text" && kept_title.value.trim() ? kept_title.value : section.view);
     // @ts-ignore
     container.innerHTML = Handlebars.templates.editor_view_form({
         id: section_id,
-        title: view?.label || view?.name || (kept_title?.type === "text" && kept_title.value.trim() ? kept_title.value : section.view),
+        title: section_title,
         description: view?.description,
         orphaned: orphaned || !view,
     });
@@ -79,6 +80,8 @@ export async function show_view_form(container: HTMLElement, section_id: string,
     }
 
     let field_elements: { [name: string]: HTMLElement } = {};
+    // after another section was opened, errors can't be shown at the fields any more
+    let destroyed = false;
     const autopatch = new AutoPatch(async (data: any) => {
         let saved;
         try {
@@ -89,6 +92,19 @@ export async function show_view_form(container: HTMLElement, section_id: string,
                 // correct them, the valid ones are sent again
                 const errors = (e as InvalidValuesError).errors[section_id] || {};
                 const sent = data[section_id] || {};
+                if (destroyed) {
+                    // the user can't correct them in the closed form, the valid ones are saved
+                    // still, the invalid ones are lost
+                    const label = (name: string) => {
+                        const field = view.fields.find(f => f.name === name);
+                        return field?.label || name;
+                    };
+                    show_alert(`Some values of "${section_title}" couldn't be saved: ` + Object.entries(errors).map(([field, message]) => `${label(field)}: ${message}`).join(", "), "danger");
+                    for (const [field, value] of Object.entries(sent)) {
+                        if (!(field in errors)) autopatch.requeue_field(section_id, field, value);
+                    }
+                    return;
+                }
                 for (const [field, message] of Object.entries(errors)) {
                     show_field_error(field_elements[field], message);
                 }
@@ -136,6 +152,12 @@ export async function show_view_form(container: HTMLElement, section_id: string,
     field_elements = render_fields(fields_container, view.fields, section.values, (field: LayoutField, value: FieldValue | null) => {
         autopatch.set_field(section_id, field.name, value);
     }, ctx);
+    // after the widgets' destroyers, which may queue their last values
+    destroyers.push(() => {
+        destroyed = true;
+        // send the last changes right away, an error is still reported (see above)
+        autopatch.flush();
+    });
 
     const orphaned_container = container.querySelector(".view-form-orphaned-values") as HTMLElement;
     render_orphaned_values(orphaned_container, view, section.orphaned_values || {}, async (key, action) => {

@@ -20,7 +20,7 @@ use serde::Serialize;
 use sqlx::postgres::PgExecutor;
 use sqlx::types::Json;
 use sqlx::{FromRow, PgConnection, PgPool};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
 /// Gap between the positions of newly appended children
@@ -55,7 +55,9 @@ pub async fn layout_for<'e>(
     Ok(layout.map_or_else(legacy_layout, |Json(layout)| layout))
 }
 
-/// Whether the project has any sections (i.e. has been created or migrated as v2 project)
+/// Whether the project has any sections (i.e. has been created or migrated as v2 project).
+/// Only used by tests.
+#[cfg(test)]
 pub async fn has_sections<'e>(
     exec: impl PgExecutor<'e>,
     project_id: Uuid,
@@ -361,6 +363,10 @@ pub async fn write_values(
 /// Sets `projects.title` from the field with the `Title` role (see [`title_field`]), e.g. after
 /// the template changed. Keeps the title if the layout has no such field or it is empty. A title
 /// field that was never filled (e.g. of the template switched to) gets the project's title.
+///
+/// Takes [`lock_project`], so `conn` should be a transaction: the title field may be in a group,
+/// which is written as a whole from the values read here, and a concurrent patch of another field
+/// of the group would be lost otherwise.
 pub async fn sync_title(
     conn: &mut PgConnection,
     project_id: Uuid,
@@ -368,6 +374,11 @@ pub async fn sync_title(
 ) -> Result<(), DbError> {
     let Some((_, title)) = title_field(layout) else {
         return Ok(());
+    };
+    match lock_project(conn, project_id).await {
+        // deleted in the meantime, nothing to sync
+        Err(DbError::NotFound(_)) => return Ok(()),
+        result => result?,
     };
     let Some(id) = title_section(conn, project_id, layout).await? else {
         return Ok(());
@@ -428,9 +439,10 @@ pub async fn template_layout_changed(
             .bind(template_id)
             .fetch_all(pool)
             .await?;
-    let mut conn = pool.acquire().await?;
     for project_id in projects {
-        sync_title(&mut conn, project_id, new).await?;
+        let mut tx = pool.begin().await?;
+        sync_title(&mut tx, project_id, new).await?;
+        tx.commit().await?;
     }
     Ok(())
 }
@@ -807,17 +819,20 @@ pub async fn lock_doc(conn: &mut PgConnection, doc_id: Uuid) -> Result<Option<Uu
     .await?)
 }
 
-/// All yrs documents of the project, e.g. to delete their files with the project
+/// All yrs documents of the project, e.g. to delete their files with the project. Includes the
+/// documents of the old `sections` (keyed by section id), which a project whose conversion to v2
+/// failed has no `project_section_docs` rows for.
 pub async fn all_doc_ids<'e>(
     exec: impl PgExecutor<'e>,
     project_id: Uuid,
 ) -> Result<Vec<Uuid>, DbError> {
-    Ok(
-        sqlx::query_scalar("SELECT doc_id FROM project_section_docs WHERE project_id = $1")
-            .bind(project_id)
-            .fetch_all(exec)
-            .await?,
+    Ok(sqlx::query_scalar(
+        "SELECT doc_id FROM project_section_docs WHERE project_id = $1
+         UNION SELECT id FROM sections WHERE project_id = $1",
     )
+    .bind(project_id)
+    .fetch_all(exec)
+    .await?)
 }
 
 /// The layout of the project and its complete tree, see [`reconcile`]
@@ -864,8 +879,9 @@ pub async fn template_changed(
     project_id: Uuid,
 ) -> Result<(TemplateLayout, ProjectViews), DbError> {
     let (layout, tree) = reconcile_project(pool, project_id).await?;
-    let mut conn = pool.acquire().await?;
-    sync_title(&mut conn, project_id, &layout).await?;
+    let mut tx = pool.begin().await?;
+    sync_title(&mut tx, project_id, &layout).await?;
+    tx.commit().await?;
     Ok((layout, tree))
 }
 
@@ -905,17 +921,18 @@ pub async fn apply_reconciled(
     Ok(())
 }
 
-/// Ids of the persons in `ids` that exist
-pub async fn existing_persons<'e>(
+/// The names of the persons in `ids` that exist
+pub async fn person_names<'e>(
     exec: impl PgExecutor<'e>,
     ids: &[Uuid],
-) -> Result<Vec<Uuid>, DbError> {
-    Ok(
-        sqlx::query_scalar("SELECT id FROM persons WHERE id = ANY($1)")
-            .bind(ids)
-            .fetch_all(exec)
-            .await?,
+) -> Result<HashMap<Uuid, String>, DbError> {
+    let names: Vec<(Uuid, String)> = sqlx::query_as(
+        "SELECT id, concat_ws(' ', first_names, last_names) FROM persons WHERE id = ANY($1)",
     )
+    .bind(ids)
+    .fetch_all(exec)
+    .await?;
+    Ok(names.into_iter().collect())
 }
 
 /// Every person referenced in `values` (recursively), for callers that resolve them
@@ -927,21 +944,31 @@ pub fn person_ids(values: &FieldValues) -> Vec<Uuid> {
         .collect()
 }
 
-/// Replaces references to persons not in `existing` with a name, as a person row can be missing
-/// in data migrated from before the foreign keys. Returns the replaced ids.
-pub fn replace_missing_persons(section: &mut Section, existing: &[Uuid]) -> Vec<Uuid> {
+/// Replaces references to persons not in `linkable` with a name, from `names` if the person
+/// exists. Data migrated from before the foreign keys and scope checks can reference persons that
+/// are missing or belong to another team. Returns the replaced ids.
+pub fn replace_unlinkable_persons(
+    section: &mut Section,
+    linkable: &HashSet<Uuid>,
+    names: &HashMap<Uuid, String>,
+) -> Vec<Uuid> {
     let mut replaced = Vec::new();
     for id in person_ids(&section.values) {
-        if !existing.contains(&id) && !replaced.contains(&id) {
-            values::replace_person(&mut section.values, id, &format!("Unknown person ({id})"));
+        if !linkable.contains(&id) && !replaced.contains(&id) {
+            let name = names
+                .get(&id)
+                .filter(|name| !name.is_empty())
+                .cloned()
+                .unwrap_or_else(|| format!("Unknown person ({id})"));
+            values::replace_person(&mut section.values, id, &name);
             replaced.push(id);
         }
     }
     for sub_section in section.sub_sections.values_mut() {
-        replaced.extend(replace_missing_persons(sub_section, existing));
+        replaced.extend(replace_unlinkable_persons(sub_section, linkable, names));
     }
     for child in &mut section.children {
-        replaced.extend(replace_missing_persons(child, existing));
+        replaced.extend(replace_unlinkable_persons(child, linkable, names));
     }
     replaced
 }
@@ -1431,10 +1458,11 @@ mod tests {
     }
 
     #[test]
-    fn replaces_missing_persons() {
+    fn replaces_unlinkable_persons() {
         let layout = legacy_layout();
         let kept = Uuid::new_v4();
         let missing = Uuid::new_v4();
+        let foreign = Uuid::new_v4();
         let mut section = instantiate(&layout, CONTENTS_VIEW).unwrap();
         let mut child = instantiate(&layout, SECTION_VIEW).unwrap();
         child.values.0.insert(
@@ -1442,13 +1470,23 @@ mod tests {
             FieldValue::Persons(vec![
                 PersonUuidOrString::PersonUuid(kept),
                 PersonUuidOrString::PersonUuid(missing),
+                PersonUuidOrString::PersonUuid(foreign),
             ]),
         );
         section.children.push(child);
+        let names = HashMap::from([(foreign, "Other Team".to_string())]);
         assert_eq!(
-            replace_missing_persons(&mut section, &[kept]),
-            vec![missing]
+            replace_unlinkable_persons(&mut section, &HashSet::from([kept]), &names),
+            vec![missing, foreign]
         );
         assert_eq!(tree_person_ids(&section), vec![kept]);
+        assert_eq!(
+            section.children[0].values.0[AUTHORS],
+            FieldValue::Persons(vec![
+                PersonUuidOrString::PersonUuid(kept),
+                PersonUuidOrString::NameString(format!("Unknown person ({missing})")),
+                PersonUuidOrString::NameString("Other Team".to_string()),
+            ])
+        );
     }
 }

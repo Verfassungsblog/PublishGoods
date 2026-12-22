@@ -19,7 +19,7 @@ use crate::utils::api_helpers::{APIResult, ApiError, ApiErrorType};
 use rocket::State;
 use rocket::serde::json::Json;
 use serde::{Deserialize, Serialize};
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgPool};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use uuid::Uuid;
@@ -203,7 +203,7 @@ pub async fn get_section(
     let mut section = SectionValues::new(&layout, row, values);
     if expand.is_some_and(|expand| expand.split(',').any(|e| e == "persons")) {
         let ids = project_sections::person_ids(&section.values);
-        section.persons = Some(persons_repo::get_many(pool, &ids).await?);
+        section.persons = Some(persons_repo::get_many(pool, auth.id, &ids).await?);
     }
     Ok(section.into())
 }
@@ -550,7 +550,7 @@ pub async fn add_child(
 /// Whether the section may be deleted: a child, or a section that doesn't fit the layout (any
 /// more) itself or below an ancestor that doesn't (like `orphaned` of [`TreeNode`])
 async fn deletable(
-    pool: &PgPool,
+    conn: &mut PgConnection,
     project_id: Uuid,
     layout: &TemplateLayout,
     section: project_sections::StoredSection,
@@ -563,7 +563,7 @@ async fn deletable(
     let mut section = section;
     loop {
         let parent = match section.parent_id {
-            Some(parent_id) => Some(project_sections::get(pool, project_id, parent_id).await?),
+            Some(parent_id) => Some(project_sections::get(&mut *conn, project_id, parent_id).await?),
             None => None,
         };
         let placement = Placement::of(
@@ -593,18 +593,18 @@ pub async fn delete_section(
 ) -> APIResult<()> {
     let pool = pool.inner();
     let section_id = Uuid::parse_str(section_id)?;
-    let layout = project_sections::layout_for(pool, auth.id).await?;
-    let section = project_sections::get(pool, auth.id, section_id).await?;
-    if !deletable(pool, auth.id, &layout, section).await? {
+    let mut tx = pool.begin().await.map_err(DbError::from)?;
+    // neither may the template change between the check and the delete, nor a patch add a
+    // reference to a file between checking and deleting it
+    project_sections::lock_project(&mut tx, auth.id).await?;
+    let layout = project_sections::layout_for(&mut *tx, auth.id).await?;
+    let section = project_sections::get(&mut *tx, auth.id, section_id).await?;
+    if !deletable(&mut tx, auth.id, &layout, section).await? {
         return Err(ApiErrorType::Conflict(
             "sections required by the template can't be deleted".into(),
         )
         .into());
     }
-
-    let mut tx = pool.begin().await.map_err(DbError::from)?;
-    // no patch may add a reference to a file between checking and deleting it
-    project_sections::lock_project(&mut tx, auth.id).await?;
     let deleted = project_sections::delete_subtree(&mut tx, auth.id, section_id).await?;
     let files = project_sections::unreferenced_files(&mut *tx, auth.id, &deleted.files).await?;
     tx.commit().await.map_err(DbError::from)?;
@@ -656,13 +656,16 @@ pub async fn move_section(
 ) -> APIResult<()> {
     let pool = pool.inner();
     let section_id = Uuid::parse_str(section_id)?;
-    let layout = project_sections::layout_for(pool, auth.id).await?;
-    let section = project_sections::get(pool, auth.id, section_id).await?;
+    // the parent checked must be the one the section is moved into
+    let mut tx = pool.begin().await.map_err(DbError::from)?;
+    project_sections::lock_project(&mut tx, auth.id).await?;
+    let layout = project_sections::layout_for(&mut *tx, auth.id).await?;
+    let section = project_sections::get(&mut *tx, auth.id, section_id).await?;
     if section.slot.is_some() {
         return Err(ApiErrorType::Conflict("only added sections can be moved".into()).into());
     }
     let parent_id = match &*target {
-        MoveTarget::After(after) => project_sections::get(pool, auth.id, *after)
+        MoveTarget::After(after) => project_sections::get(&mut *tx, auth.id, *after)
             .await?
             .parent_id
             .ok_or_else(|| {
@@ -672,7 +675,7 @@ pub async fn move_section(
             })?,
         MoveTarget::ChildOf(parent_id) => *parent_id,
     };
-    let parent = project_sections::get(pool, auth.id, parent_id).await?;
+    let parent = project_sections::get(&mut *tx, auth.id, parent_id).await?;
     if !layout.accepts_child(&parent.view, &section.view) {
         return Err(ApiErrorType::BadRequest(format!(
             "`{}` can't be moved into `{}`",
@@ -681,7 +684,6 @@ pub async fn move_section(
         .into());
     }
 
-    let mut tx = pool.begin().await.map_err(DbError::from)?;
     match target.into_inner() {
         MoveTarget::After(after) => {
             project_sections::move_after(&mut tx, auth.id, section_id, after).await?
