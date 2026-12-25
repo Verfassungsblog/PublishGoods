@@ -38,6 +38,12 @@ pub enum ApiErrorType {
     ResourceNotFound(String),
     /// e.g. Folder/File with this name already exists
     Conflict(String),
+    /// Values sent by the client violate constraints. Contains the errors, structured as the
+    /// endpoint describes (e.g. by field).
+    InvalidValues(serde_json::Value),
+    /// Fields being edited by someone else (see `projects::collab`), by section id and field
+    /// name with their holder.
+    FieldsLocked(serde_json::Value),
     /// A generic internal server error.
     InternalServerError,
     /// Arbitrary error, contains a message.
@@ -75,6 +81,8 @@ impl ApiError {
             ApiErrorType::BadRequest(_) => Status::BadRequest,
             ApiErrorType::ResourceNotFound(_) => Status::NotFound,
             ApiErrorType::Conflict(_) => Status::Conflict,
+            ApiErrorType::InvalidValues(_) => Status::UnprocessableEntity,
+            ApiErrorType::FieldsLocked(_) => Status::Conflict,
             ApiErrorType::InternalServerError => Status::InternalServerError,
             ApiErrorType::Other(_) => Status::ImATeapot,
         }
@@ -108,6 +116,8 @@ impl From<ApiErrorType> for ApiError {
             ApiErrorType::BadRequest(msg) => Some(format!("Bad request: {}", msg)),
             ApiErrorType::ResourceNotFound(resource_name) => Some(format!("The requested resource {} couldn't be found.", resource_name)),
             ApiErrorType::Conflict(msg) => Some(format!("Conflict: {}", msg)),
+            ApiErrorType::InvalidValues(_) => Some("Some values are invalid.".to_string()),
+            ApiErrorType::FieldsLocked(_) => Some("Some fields are being edited by someone else.".to_string()),
             ApiErrorType::InternalServerError => Some("An interal error occured. Please contact the administrator if this problem persists.".to_string()),
             ApiErrorType::Other(_) => None,
         };
@@ -183,6 +193,13 @@ impl<'r, T: Serialize + std::fmt::Debug> Responder<'r, 'static> for APIResponse<
 impl<T: Serialize> From<T> for APIResponse<T> {
     fn from(value: T) -> Self {
         APIResponse { data: value }
+    }
+}
+
+impl ApiError {
+    /// 422 with `errors` (serialized) as [`ApiErrorType::InvalidValues`]
+    pub fn invalid_values(errors: impl Serialize) -> Self {
+        ApiErrorType::InvalidValues(serde_json::to_value(errors).expect("serializable")).into()
     }
 }
 

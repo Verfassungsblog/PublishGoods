@@ -1,4 +1,4 @@
-use crate::db::repositories::{folders, projects};
+use crate::db::repositories::folders;
 use crate::session::session_guard::Session;
 use rocket::State;
 use rocket::http::Status;
@@ -11,7 +11,7 @@ use sqlx::PgPool;
 #[get("/projects/<project_id>")]
 pub async fn show_editor(
     project_id: String,
-    _session: Session,
+    session: Session,
     pool: &State<PgPool>,
 ) -> Result<Template, Status> {
     let project_id = match uuid::Uuid::parse_str(&project_id) {
@@ -22,11 +22,11 @@ pub async fn show_editor(
         }
     };
 
-    if !projects::exists(pool.inner(), project_id)
+    // unknown projects and the ones of other teams alike
+    if crate::permissions::check_project(pool.inner(), session.user_id, project_id)
         .await
-        .unwrap_or(false)
+        .is_err()
     {
-        eprintln!("Couldn't get project with id {}", project_id);
         return Err(Status::NotFound);
     }
 

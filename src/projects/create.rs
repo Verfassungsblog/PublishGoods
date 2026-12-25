@@ -1,4 +1,4 @@
-use crate::db::repositories::{DbError, projects, teams, templates};
+use crate::db::repositories::{DbError, project_sections, projects, teams, templates};
 use crate::permissions::{ResourceType, has_permission};
 use crate::session::session_guard::Session;
 use rocket::State;
@@ -76,19 +76,29 @@ pub async fn process_create_project(
         .await
         .map_err(|_| Status::NotFound)?;
 
-    // A project can only use templates of its own team, `projects::insert` refuses others
+    // A project can only use templates of its own team, `projects::insert` refuses others.
+    // Its sections are created together with it.
     let project_id = uuid::Uuid::new_v4();
-    if let Err(e) = projects::insert(
-        pool.inner(),
-        project_id,
-        &data.project_name,
-        data.project_description.as_deref(),
-        Some(template_id),
-        None,
-        team_id,
-    )
-    .await
-    {
+    let created: Result<(), DbError> = async {
+        let mut tx = pool.begin().await?;
+        projects::insert(
+            &mut *tx,
+            project_id,
+            &data.project_name,
+            data.project_description.as_deref(),
+            Some(template_id),
+            None,
+            team_id,
+        )
+        .await?;
+        let layout = project_sections::layout_for(&mut *tx, project_id).await?;
+        project_sections::create_for_project(&mut tx, project_id, &layout, &data.project_name)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+    .await;
+    if let Err(e) = created {
         return Err(match e {
             DbError::NotFound(_) => Status::BadRequest,
             e => {

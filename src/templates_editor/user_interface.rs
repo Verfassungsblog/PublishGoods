@@ -2,6 +2,8 @@ use crate::db::repositories::{teams, templates};
 use crate::permissions::{AuthorizedTemplate, ResourceType, has_permission};
 use crate::session::session_guard::Session;
 use crate::settings::Settings;
+use crate::templates_editor::remote;
+use rocket::Either;
 use rocket::State;
 use rocket::http::Status;
 use serde::Serialize;
@@ -103,30 +105,86 @@ pub struct CreateTemplate {
     pub description: String,
     /// uuid of the team that owns the template
     pub team_id: String,
+    /// Optional git repository the template is pulled from: it becomes the template's remote.
+    pub git_url: Option<String>,
+    /// Branch of `git_url`, `main` if empty.
+    pub git_branch: Option<String>,
 }
 
 /// POST /templates/create
 ///
 /// Creates a new template owned by the submitted team (which the user must be a member of) and
-/// redirects to that team's template list.
+/// redirects to that team's template list. With a `git_url`, the repository becomes the
+/// template's remote and the user is sent to the editor's git panel, to add the deploy key there
+/// and pull; an unusable URL shows the form again with the error.
 #[post("/templates/create", data = "<template>")]
 pub async fn form_create_template(
     session: Session,
     template: rocket::form::Form<CreateTemplate>,
     pool: &State<PgPool>,
     settings: &State<Settings>,
-) -> Result<rocket::response::Redirect, Status> {
+) -> Result<Either<rocket::response::Redirect, rocket_dyn_templates::Template>, Status> {
     let team_id = Uuid::parse_str(&template.team_id).map_err(|_| Status::BadRequest)?;
     has_permission(pool, ResourceType::Team, team_id, session.user_id, None)
         .await
         .map_err(|_| Status::NotFound)?;
-    let template_id =
-        templates::insert(pool.inner(), team_id, &template.name, &template.description)
-            .await
-            .map_err(|_| Status::InternalServerError)?;
+    let remote_settings = template
+        .git_url
+        .as_deref()
+        .filter(|url| !url.trim().is_empty())
+        .map(|url| remote::RemoteSettings {
+            url: url.to_string(),
+            branch: template.git_branch.clone().unwrap_or_default(),
+            auto_push: false,
+        });
+    // a template without a name couldn't be pulled again from the repository it is pushed to
+    let name = template.name.trim();
+    let error = if name.is_empty() {
+        Some("The template needs a name.".to_string())
+    } else if let Some(remote_settings) = &remote_settings
+        && let Err(error) = remote::validate(settings, remote_settings).await
+    {
+        match error {
+            remote::RemoteError::Invalid(message) => Some(message),
+            e => {
+                error!("Couldn't check the git remote of a new template: {e:?}");
+                return Err(Status::InternalServerError);
+            }
+        }
+    } else {
+        None
+    };
+    if let Some(error) = error {
+        let (teams, _) =
+            selected_team(pool.inner(), session.user_id, Some(team_id.to_string())).await?;
+        return Ok(Either::Right(rocket_dyn_templates::Template::render(
+            "create_template",
+            serde_json::json!({
+                "teams": teams,
+                "error": error,
+                "name": template.name,
+                "description": template.description,
+                "git_url": template.git_url,
+                "git_branch": template.git_branch,
+            }),
+        )));
+    }
+    let template_id = templates::insert(pool.inner(), team_id, name, &template.description)
+        .await
+        .map_err(|_| Status::InternalServerError)?;
     let lock = super::git::lock(template_id).await;
     super::git::commit(pool.inner(), settings, template_id, lock, "Create template").await;
-    Ok(rocket::response::Redirect::to(format!(
-        "/templates?team_id={team_id}"
-    )))
+    let Some(remote_settings) = remote_settings else {
+        return Ok(Either::Left(rocket::response::Redirect::to(format!(
+            "/templates?team_id={team_id}"
+        ))));
+    };
+    if let Err(e) = remote::set_remote(pool.inner(), settings, template_id, remote_settings).await {
+        // checked above, so only a lookup that changed its mind or the database: the template
+        // exists anyway, the remote can be set in the editor
+        error!("Couldn't set the git remote of new template {template_id}: {e:?}");
+    }
+    Ok(Either::Left(rocket::response::Redirect::to(format!(
+        "/templates/{template_id}#git"
+    ))))
 }

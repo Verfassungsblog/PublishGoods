@@ -20,6 +20,11 @@ export class AutoPatch {
     private patch_data: any = {};
     private last_patch: number | null = null;
     private save_timeout: ReturnType<typeof setTimeout> | null = null;
+    /** The request in flight and the data it sends: later changes wait for it, so requests can't
+     * overtake each other */
+    private in_flight: { done: Promise<boolean>, data: any } | null = null;
+    /** Failed requests in a row, the retries back off exponentially */
+    private failures = 0;
 
     constructor(private readonly send: PatchSender, private readonly error_message: string = "Couldn't save changes. Trying again!") {
     }
@@ -95,12 +100,62 @@ export class AutoPatch {
     }
 
     /**
+     * Queues a field again whose patch request wasn't applied, unless a newer value for it is
+     * queued already.
+     */
+    requeue_field(scope: string, field_name: string, value: any) {
+        if (this.patch_data[scope] && field_name in this.patch_data[scope]) return;
+        this.set_field(scope, field_name, value);
+    }
+
+    /**
+     * Sends the queued changes now instead of after the cooldown (or retry delay), e.g. before
+     * the form they were made in is closed or a field is unlocked for other users. Waits for a
+     * request in flight first and resolves when the request sending the queued changes settled:
+     * true if they were saved, false if it failed (it is retried later as usual, see
+     * {@link send_patch}).
+     */
+    async flush(): Promise<boolean> {
+        if (this.save_timeout) clearTimeout(this.save_timeout);
+        this.save_timeout = null;
+        while (this.in_flight) await this.in_flight.done;
+        // a failed request arms its retry timer, the retry is sent right away instead
+        if (this.save_timeout) clearTimeout(this.save_timeout);
+        this.save_timeout = null;
+        return await this.send_patch();
+    }
+
+    /** Whether a value of the field is queued or being sent */
+    has_pending(scope: string, field_name: string): boolean {
+        return !!(this.patch_data[scope] && field_name in this.patch_data[scope])
+            || !!(this.in_flight?.data[scope] && field_name in this.in_flight.data[scope]);
+    }
+
+    /**
+     * Drops the queued value of a field, e.g. after another user locked it. A value being sent
+     * can't be taken back, but it is removed from the request's data (its body is serialized
+     * already): a failed request doesn't queue it again and senders requeueing the sent data
+     * (see {@link requeue_field}) don't see it any more.
+     */
+    discard(scope: string, field_name: string) {
+        for (const data of [this.patch_data, this.in_flight?.data]) {
+            if (!data || !data[scope]) continue;
+            delete data[scope][field_name];
+            if (Object.keys(data[scope]).length === 0) delete data[scope];
+        }
+    }
+
+    /**
      * Ensures there is at least a 1-second interval since the last request
      * before invoking send(). If called within the cooldown, schedules the
      * request instead of sending immediately.
      */
     async request_patch() {
         if (this.save_timeout) return;
+        if (this.in_flight) {
+            this.save_timeout = setTimeout(() => this.send_patch(), 1000);
+            return;
+        }
         if (this.last_patch) {
             if (Date.now() - this.last_patch < 1000) { // Do not set a new save timeout if there already is one waiting
                 this.save_timeout = setTimeout(() => this.send_patch(), 1000);
@@ -112,8 +167,14 @@ export class AutoPatch {
         await this.send_patch();
     }
 
-    private async send_patch() {
+    /** Sends the queued changes, resolves when the request settled: whether they were saved */
+    private async send_patch(): Promise<boolean> {
         this.save_timeout = null;
+        if (this.in_flight) {
+            // still waiting for the previous request, try again later
+            this.save_timeout = setTimeout(() => this.send_patch(), 1000);
+            return false;
+        }
 
         // Move data to local scope and clear immediately to prevent data loss
         // if the user keeps typing while the request is in flight.
@@ -121,12 +182,23 @@ export class AutoPatch {
         this.patch_data = {};
 
         // Don't send empty objects
-        if (Object.keys(data_to_send).length === 0) return;
+        if (Object.keys(data_to_send).length === 0) return true;
 
+        const done = this.send_data(data_to_send);
+        this.in_flight = {done, data: data_to_send};
+        return await done;
+    }
+
+    private async send_data(data_to_send: any): Promise<boolean> {
         try {
             await this.send(data_to_send);
             this.last_patch = Date.now();
+            this.in_flight = null;
+            this.failures = 0;
+            return true;
         } catch (e) {
+            this.in_flight = null;
+            this.failures++;
             console.error("Failed to save patch data", e);
             // Merge failed data back into patch_data, but allow current patch_data to take precedence (newer changes)
             for (const scope in data_to_send) {
@@ -136,8 +208,12 @@ export class AutoPatch {
                     this.patch_data[scope] = {...data_to_send[scope], ...this.patch_data[scope]};
                 }
             }
-            show_alert(this.error_message, "warning");
-            await this.request_patch();
+            if (this.failures === 1) show_alert(this.error_message, "warning");
+            // e.g. while offline: 1s, 2s, 4s, … up to 30s, a newer change waits for it as well
+            if (this.save_timeout) clearTimeout(this.save_timeout);
+            const delay = Math.min(1000 * 2 ** (this.failures - 1), 30000);
+            this.save_timeout = setTimeout(() => this.send_patch(), delay);
+            return false;
         }
     }
 }

@@ -12,15 +12,22 @@
 //! `ProjectMetadata.title` (which could previously diverge) — every write keeps them equal.
 
 use super::DbError;
-use crate::storage::project_storage::current::{
-    PersonUuidOrString, ProjectMetadataV5, license_to_string,
-};
+use crate::storage::project_storage::current::{PersonUuidOrString, ProjectMetadataV5};
 use sqlx::postgres::PgExecutor;
-use sqlx::types::{Json, JsonValue};
-use sqlx::{PgPool, Postgres, Transaction};
-use std::collections::HashMap;
+use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
-use vb_exchange::projects::{Identifier, Keyword, ProjectSettingsV5};
+use vb_exchange::projects::ProjectSettingsV5;
+// used by the writers of the legacy tables, which only tests need
+#[cfg(test)]
+use crate::storage::project_storage::current::license_to_string;
+#[cfg(test)]
+use sqlx::PgPool;
+#[cfg(test)]
+use sqlx::types::{Json, JsonValue};
+#[cfg(test)]
+use std::collections::HashMap;
+#[cfg(test)]
+use vb_exchange::projects::{Identifier, Keyword};
 
 /// Checks whether a project with the given id exists.
 pub async fn exists<'e>(exec: impl PgExecutor<'e>, id: Uuid) -> Result<bool, DbError> {
@@ -37,8 +44,8 @@ pub async fn exists<'e>(exec: impl PgExecutor<'e>, id: Uuid) -> Result<bool, DbE
 /// A project can only use templates of its own team: fails with
 /// [`DbError::NotFound`]`("template")` if `template_id` isn't owned by `owner_team_id`.
 #[allow(clippy::too_many_arguments)]
-pub async fn insert(
-    pool: &PgPool,
+pub async fn insert<'e>(
+    exec: impl PgExecutor<'e>,
     id: Uuid,
     title: &str,
     description: Option<&str>,
@@ -58,7 +65,7 @@ pub async fn insert(
         folder,
         owner_team_id
     )
-    .execute(pool)
+    .execute(exec)
     .await?;
     if result.rows_affected() == 0 {
         return Err(DbError::NotFound("template"));
@@ -72,21 +79,6 @@ pub async fn get_title<'e>(exec: impl PgExecutor<'e>, id: Uuid) -> Result<String
         .fetch_optional(exec)
         .await?
         .ok_or(DbError::NotFound("project"))
-}
-
-/// Updates a project's title. Fails with [`DbError::NotFound`] if no project with that id exists.
-pub async fn update_title<'e>(
-    exec: impl PgExecutor<'e>,
-    id: Uuid,
-    title: &str,
-) -> Result<(), DbError> {
-    let result = sqlx::query!("UPDATE projects SET title = $2 WHERE id = $1", id, title)
-        .execute(exec)
-        .await?;
-    if result.rows_affected() == 0 {
-        return Err(DbError::NotFound("project"));
-    }
-    Ok(())
 }
 
 /// Fetches a project's assigned template id, if any.
@@ -122,12 +114,14 @@ pub async fn get_usable_template_id<'e>(
 
 /// Updates a project's assigned template. A project can only use templates of its own team:
 /// fails with [`DbError::NotFound`]`("template")` for any other template, and with
-/// `NotFound("project")` for an unknown project.
+/// `NotFound("project")` for an unknown project. Returns whether the template changed, i.e.
+/// wasn't the assigned one already.
 pub async fn update_template<'e>(
     exec: impl PgExecutor<'e>,
     id: Uuid,
     template_id: Option<Uuid>,
-) -> Result<(), DbError> {
+) -> Result<bool, DbError> {
+    // the main query sees the row as it was before the update
     let result = sqlx::query!(
         r#"WITH updated AS (
                UPDATE projects p SET template_id = $2
@@ -138,14 +132,16 @@ pub async fn update_template<'e>(
                RETURNING 1
            )
            SELECT EXISTS(SELECT 1 FROM projects WHERE id = $1) AS "project_exists!",
-                  EXISTS(SELECT 1 FROM updated) AS "updated!""#,
+                  EXISTS(SELECT 1 FROM updated) AS "updated!",
+                  (SELECT template_id FROM projects WHERE id = $1)
+                      IS DISTINCT FROM $2 AS "changed!""#,
         id,
         template_id
     )
     .fetch_one(exec)
     .await?;
     match (result.project_exists, result.updated) {
-        (_, true) => Ok(()),
+        (_, true) => Ok(result.changed),
         (false, false) => Err(DbError::NotFound("project")),
         (true, false) => Err(DbError::NotFound("template")),
     }
@@ -159,6 +155,43 @@ pub async fn delete<'e>(exec: impl PgExecutor<'e>, id: Uuid) -> Result<(), DbErr
     if result.rows_affected() == 0 {
         return Err(DbError::NotFound("project"));
     }
+    Ok(())
+}
+
+/// Ids of the projects whose old data hasn't been converted into sections yet (see
+/// `db::template_v2_migration`), including the ones whose conversion failed
+pub async fn list_ids_not_migrated<'e>(exec: impl PgExecutor<'e>) -> Result<Vec<Uuid>, DbError> {
+    Ok(
+        sqlx::query_scalar!("SELECT id FROM projects WHERE NOT v2_migrated")
+            .fetch_all(exec)
+            .await?,
+    )
+}
+
+/// Marks the project as converted into sections
+pub async fn set_migrated<'e>(exec: impl PgExecutor<'e>, id: Uuid) -> Result<(), DbError> {
+    sqlx::query!(
+        "UPDATE projects SET v2_migrated = true, v2_migration_error = NULL WHERE id = $1",
+        id
+    )
+    .execute(exec)
+    .await?;
+    Ok(())
+}
+
+/// Remembers why converting the project into sections failed, it stays hidden
+pub async fn set_migration_error<'e>(
+    exec: impl PgExecutor<'e>,
+    id: Uuid,
+    error: &str,
+) -> Result<(), DbError> {
+    sqlx::query!(
+        "UPDATE projects SET v2_migration_error = $2 WHERE id = $1",
+        id,
+        error
+    )
+    .execute(exec)
+    .await?;
     Ok(())
 }
 
@@ -221,6 +254,8 @@ async fn fetch_persons<'e>(
     Ok((authors, editors))
 }
 
+/// Only used by tests seeding projects in the legacy tables (read only since the v2 cutover)
+#[cfg(test)]
 /// Replaces a project's author/editor links (delete-then-reinsert), preserving list order
 /// via the `position` column.
 async fn replace_persons(
@@ -256,6 +291,8 @@ async fn replace_persons(
     Ok(())
 }
 
+/// Only used by tests seeding projects in the legacy tables (read only since the v2 cutover)
+#[cfg(test)]
 /// Fetches a project's metadata, including its authors/editors.
 pub async fn get_metadata(pool: &PgPool, id: Uuid) -> Result<ProjectMetadataV5, DbError> {
     let mut tx = pool.begin().await?;
@@ -264,8 +301,8 @@ pub async fn get_metadata(pool: &PgPool, id: Uuid) -> Result<ProjectMetadataV5, 
     Ok(metadata)
 }
 
-/// Transaction-scoped variant of [`get_metadata`], for callers (e.g. `patch_project`) that
-/// need to read-then-write metadata as part of a single larger atomic transaction.
+/// Fetches a project's legacy metadata, including its authors/editors, within `tx` (the v2
+/// migration reads it while holding the project lock).
 pub(crate) async fn get_metadata_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     id: Uuid,
@@ -287,6 +324,8 @@ pub(crate) async fn get_metadata_in_tx(
     Ok(metadata)
 }
 
+/// Only used by tests seeding projects in the legacy tables (read only since the v2 cutover)
+#[cfg(test)]
 /// Fetches a project's settings.
 pub async fn get_settings(pool: &PgPool, id: Uuid) -> Result<ProjectSettingsV5, DbError> {
     let mut tx = pool.begin().await?;
@@ -314,8 +353,9 @@ pub(crate) async fn get_settings_in_tx(
     Ok(settings)
 }
 
-/// Overwrites every metadata column (title is handled separately via [`update_title`], since
-/// it's shared with the old `ProjectData.name` field) plus the author/editor link rows.
+/// Only used by tests seeding projects in the legacy tables (read only since the v2 cutover)
+#[cfg(test)]
+/// Overwrites every metadata column plus the author/editor link rows.
 pub async fn update_metadata(
     pool: &PgPool,
     id: Uuid,
@@ -327,6 +367,8 @@ pub async fn update_metadata(
     Ok(())
 }
 
+/// Only used by tests seeding projects in the legacy tables (read only since the v2 cutover)
+#[cfg(test)]
 /// Transaction-scoped variant of [`update_metadata`], see [`get_metadata_in_tx`].
 pub(crate) async fn update_metadata_in_tx(
     tx: &mut Transaction<'_, Postgres>,
@@ -381,6 +423,8 @@ pub(crate) async fn update_metadata_in_tx(
     Ok(())
 }
 
+/// Only used by tests seeding projects in the legacy tables (read only since the v2 cutover)
+#[cfg(test)]
 /// Overwrites every settings column for a project.
 pub async fn update_settings<'e>(
     exec: impl PgExecutor<'e>,

@@ -1137,6 +1137,116 @@ impl From<Vec<Category>> for CategoryTree {
     }
 }
 
+/// The metadata of a WordPress post the import keeps in the `custom_fields` of its section (see
+/// `ImportProcessor::build_wp_post`), taken out of them by [`WpFields::take`]
+#[derive(Debug, Default, PartialEq)]
+pub struct WpFields {
+    pub slug: Option<String>,
+    /// The tag names if they were resolved, else the tag ids
+    pub tags: Vec<String>,
+    pub doi: Option<String>,
+    pub copyright: Option<String>,
+    pub subheadline: Option<String>,
+}
+
+impl WpFields {
+    /// Removes the WordPress fields from `custom_fields`: `wp_slug`, the tags (`wp_tags_resolved`
+    /// if present, else `wp_tags`) and the non-empty `doi`, `copyright` and `subheadline` of
+    /// `wp_acf`. `wp_acf` is removed if only empty values (`null`, `false`, `""`) are left. Values
+    /// of unexpected types stay where they are.
+    pub fn take(custom_fields: &mut std::collections::HashMap<String, serde_json::Value>) -> Self {
+        use serde_json::Value;
+        let mut fields = WpFields::default();
+        if let Some(Value::String(slug)) = custom_fields.get("wp_slug") {
+            fields.slug = Some(slug.clone());
+            custom_fields.remove("wp_slug");
+        }
+
+        let tags = |value: Option<&Value>| -> Option<Vec<String>> {
+            let Some(Value::Array(tags)) = value else {
+                return None;
+            };
+            tags.iter()
+                .map(|tag| match tag {
+                    Value::String(tag) => Some(tag.clone()),
+                    Value::Number(id) => Some(id.to_string()),
+                    _ => None,
+                })
+                .collect()
+        };
+        if let Some(resolved) = tags(custom_fields.get("wp_tags_resolved")) {
+            fields.tags = resolved;
+            custom_fields.remove("wp_tags_resolved");
+            custom_fields.remove("wp_tags");
+        } else if let Some(ids) = tags(custom_fields.get("wp_tags")) {
+            fields.tags = ids;
+            custom_fields.remove("wp_tags");
+        }
+
+        let Some(Value::Object(acf)) = custom_fields.get_mut("wp_acf") else {
+            return fields;
+        };
+        for (key, field) in [
+            ("doi", &mut fields.doi),
+            ("copyright", &mut fields.copyright),
+            ("subheadline", &mut fields.subheadline),
+        ] {
+            if let Some(Value::String(text)) = acf.get(key)
+                && !text.is_empty()
+            {
+                *field = Some(text.clone());
+                acf.remove(key);
+            }
+        }
+        let only_empty = acf.values().all(|value| {
+            matches!(value, Value::Null | Value::Bool(false)) || value.as_str() == Some("")
+        });
+        if only_empty {
+            custom_fields.remove("wp_acf");
+        }
+        fields
+    }
+}
+
+#[cfg(test)]
+mod wp_fields_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn takes_the_wordpress_fields() {
+        let mut custom_fields = serde_json::from_value(json!({
+            "wp_slug": "post",
+            "wp_tags": [3, 7],
+            "wp_tags_resolved": ["Law", "Courts"],
+            "wp_categories": [1],
+            "wp_acf": {"doi": "10.1/x", "copyright": "CC", "subheadline": "", "image": false, "teaser": "t"}
+        }))
+        .unwrap();
+        let fields = WpFields::take(&mut custom_fields);
+        assert_eq!(
+            fields,
+            WpFields {
+                slug: Some("post".to_string()),
+                tags: vec!["Law".to_string(), "Courts".to_string()],
+                doi: Some("10.1/x".to_string()),
+                copyright: Some("CC".to_string()),
+                subheadline: None,
+            }
+        );
+        assert_eq!(
+            serde_json::to_value(&custom_fields).unwrap(),
+            json!({"wp_categories": [1], "wp_acf": {"subheadline": "", "image": false, "teaser": "t"}})
+        );
+
+        let mut custom_fields =
+            serde_json::from_value(json!({"wp_tags": [3, "x"], "wp_acf": {"doi": null}})).unwrap();
+        let fields = WpFields::take(&mut custom_fields);
+        assert_eq!(fields.tags, vec!["3", "x"]);
+        assert!(custom_fields.is_empty(), "an empty wp_acf is dropped");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

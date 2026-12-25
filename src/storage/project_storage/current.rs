@@ -376,7 +376,9 @@ pub struct ProjectMetadataV5 {
     pub custom_fields: HashMap<String, JsonValue>,
 }
 
-/// Serializes a [License] to its stored DB string form (for the `license` column).
+/// Serializes a [License] to its stored DB string form (for the `license` column). Only tests
+/// write the legacy tables since the v2 cutover.
+#[cfg(test)]
 pub(crate) fn license_to_string(license: &License) -> String {
     match license {
         License::CC0 => "CC0".to_string(),

@@ -24,6 +24,9 @@ pub enum ResourceType {
     Team,
     Folder,
     Project,
+    /// A project, also one not converted to v2 (see `db::template_v2_migration`), which
+    /// [`ResourceType::Project`] hides. Only for deleting a project whose conversion failed.
+    AnyProject,
     /// A person from the `persons` table, team- or project-scoped. Free-text names are not
     /// persons; they belong to the project that contains them.
     Person,
@@ -36,7 +39,7 @@ impl ResourceType {
         match self {
             ResourceType::Team => "team",
             ResourceType::Folder => "folder",
-            ResourceType::Project => "project",
+            ResourceType::Project | ResourceType::AnyProject => "project",
             ResourceType::Person => "person",
             ResourceType::Template => "template",
         }
@@ -64,7 +67,15 @@ pub async fn resource_team_id(
         .fetch_optional(pool)
         .await
         .map_err(crate::db::repositories::DbError::from)?,
+        // projects not converted to v2 yet (see `db::template_v2_migration`) are hidden
         ResourceType::Project => sqlx::query_scalar!(
+            "SELECT owner_team_id FROM projects WHERE id = $1 AND v2_migrated",
+            resource_id
+        )
+        .fetch_optional(pool)
+        .await
+        .map_err(crate::db::repositories::DbError::from)?,
+        ResourceType::AnyProject => sqlx::query_scalar!(
             "SELECT owner_team_id FROM projects WHERE id = $1",
             resource_id
         )
@@ -126,6 +137,15 @@ pub async fn has_permission(
     }
 }
 
+/// Checks that `user_id` may act on the project (any member of its team), for handlers that get
+/// the project id elsewhere than in the path (use [`AuthorizedProject`] otherwise). An unknown
+/// project and one the user can't access both yield `ResourceNotFound`.
+pub async fn check_project(pool: &PgPool, user_id: Uuid, project_id: Uuid) -> Result<(), ApiError> {
+    has_permission(pool, ResourceType::Project, project_id, user_id, None)
+        .await
+        .map(|_| ())
+}
+
 /// Checks that `user_id` may act on every person in `person_ids` (see [`has_permission`] with
 /// [`ResourceType::Person`] and no minimum role), in a single query. An unknown person and one
 /// the user can't access both yield `ResourceNotFound`.
@@ -182,6 +202,7 @@ macro_rules! markers {
 markers! {
     TeamResource => Team, "teams";
     ProjectResource => Project, "projects";
+    AnyProjectResource => AnyProject, "projects";
     PersonResource => Person, "persons";
     TemplateResource => Template, "templates";
 }
@@ -250,7 +271,7 @@ pub fn api_error_catcher(status: Status, request: &Request<'_>) -> (Status, ApiE
 }
 
 /// The raw path segment of the resource id: the one after `collection` in the matched route.
-fn id_segment<'r>(request: &'r Request<'_>, collection: &str) -> Option<&'r str> {
+pub(crate) fn id_segment<'r>(request: &'r Request<'_>, collection: &str) -> Option<&'r str> {
     // Both the route's and the request's path include the mount base, so positions line up.
     let route = request.route()?;
     let mut route_segments = route.uri.path().split('/').filter(|s| !s.is_empty());
@@ -420,6 +441,7 @@ mod tests {
             (ResourceType::Team, f.team),
             (ResourceType::Folder, f.folder),
             (ResourceType::Project, f.project),
+            (ResourceType::AnyProject, f.project),
             (ResourceType::Person, f.team_person),
             // a project-scoped person is owned by its project's team
             (ResourceType::Person, f.project_person),
@@ -463,12 +485,30 @@ mod tests {
             ResourceType::Team,
             ResourceType::Folder,
             ResourceType::Project,
+            ResourceType::AnyProject,
             ResourceType::Person,
             ResourceType::Template,
         ] {
             let result = has_permission(&pool, kind, Uuid::new_v4(), f.owner, None).await;
             assert_eq!(status(result), Some("not_found"), "{kind:?}");
         }
+        Ok(())
+    }
+
+    #[sqlx::test]
+    async fn only_any_project_finds_unconverted_projects(pool: PgPool) -> sqlx::Result<()> {
+        let f = fixture(&pool).await;
+        sqlx::query("UPDATE projects SET v2_migrated = false WHERE id = $1")
+            .bind(f.project)
+            .execute(&pool)
+            .await?;
+        let check = |kind, user| has_permission(&pool, kind, f.project, user, None);
+        assert_eq!(status(check(ResourceType::Project, f.member).await), Some("not_found"));
+        assert_eq!(status(check(ResourceType::AnyProject, f.member).await), None);
+        assert_eq!(
+            status(check(ResourceType::AnyProject, f.outsider).await),
+            Some("not_found")
+        );
         Ok(())
     }
 

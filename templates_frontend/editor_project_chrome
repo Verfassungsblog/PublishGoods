@@ -1,0 +1,19 @@
+{{!-- Project-wide settings shown above the root sections: the template and the persons that only
+  exist in this project (see typescript/Editor/Views/Chrome.ts). --}}
+<div class="project-chrome">
+    <h2>Project</h2>
+    <div class="mb-3">
+        <label for="project_chrome_template">Template</label>
+        <select id="project_chrome_template" class="form-select">
+            {{#each templates}}
+                <option value="{{id}}"{{#is id ../template_id}} selected{{/is}}>{{name}}</option>
+            {{/each}}
+        </select>
+        <small class="text-muted">Sections and values the new template doesn't know are kept and come back when switching back.</small>
+    </div>
+    <div class="mb-3">
+        <label>Persons only in this project</label>
+        <div id="project_persons_list"></div>
+        <button class="btn btn-outline-primary btn-sm mt-2 project_new_person_btn">New person</button>
+    </div>
+</div>

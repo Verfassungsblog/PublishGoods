@@ -1,9 +1,9 @@
-use crate::db::repositories::{folders, sections};
+use crate::db::repositories::{folders, project_sections};
 use crate::db::section_content;
+use crate::permissions::AuthorizedProject;
 use crate::projects::websocket::WebsocketMessage::{
     DOCUPDATE, RECEIVEDDOCUPDATE, REMOVECURSOR, SETCURSOR,
 };
-use crate::session::session_guard::Session;
 use crate::settings::Settings;
 use dashmap::DashMap;
 use dashmap::mapref::one::{Ref, RefMut};
@@ -38,6 +38,15 @@ impl WebsocketManager {
         }
     }
 
+    /// Drops a loaded document without saving it, e.g. after its section was deleted. Clients
+    /// still attached get no further updates for it.
+    pub fn evict_document(&self, document_id: &uuid::Uuid) {
+        if let Some((_, doc)) = self.documents.remove(document_id) {
+            // wakes the save worker, which ends as the document is gone
+            doc.save_requester.notify_one();
+        }
+    }
+
     pub fn get_document(&self, document_id: &uuid::Uuid) -> Option<Ref<'_, Uuid, DocumentState>> {
         self.documents.get(document_id)
     }
@@ -57,8 +66,8 @@ impl WebsocketManager {
     /// - document_id: The id of the document to load
     /// - client_id: The id of the client that requested the document, will be inserted into the document's clients list
     ///
-    /// Before loading, verifies (via the `sections` table) that the section actually belongs
-    /// to `project_id`; if it belongs to a different project the load is refused.
+    /// Before loading, verifies (via `project_section_docs`) that the document belongs to
+    /// `project_id`; documents of other projects and unknown documents are refused.
     ///
     /// Returns None if the document is already loaded, belongs to another project, or an
     /// error occurs
@@ -74,21 +83,18 @@ impl WebsocketManager {
         }
         debug!("Creating ydoc for section {}", document_id);
 
-        // The section row is the source of truth for which project a section belongs to.
-        // If it already exists, refuse to attach unless it actually belongs to `project_id`
-        // (today's code has no such check at all, trusting the client-supplied project_id).
-        // If it doesn't exist yet, treat this as a brand-new/empty document — in practice the
-        // section row is always created first via `add_content`/`sections::insert` before the
-        // frontend ever opens a websocket for it, so this is just the "not yet persisted" case.
-        match sections::get_project_id(&self.pool, *document_id).await {
-            Ok(actual_project_id) if actual_project_id != *project_id => {
+        // The document must belong to a block editor of a section of `project_id`
+        // (`project_section_docs`, written together with the section), the client-supplied
+        // project id alone isn't trusted.
+        match project_sections::project_of_doc(&self.pool, *document_id).await {
+            Ok(Some(actual_project_id)) if actual_project_id == *project_id => {}
+            other => {
                 error!(
-                    "Refusing to load section {}: belongs to project {}, not {}",
-                    document_id, actual_project_id, project_id
+                    "Refusing to load document {}: belongs to {:?}, not project {}",
+                    document_id, other, project_id
                 );
                 return None;
             }
-            _ => {}
         }
 
         let ydoc = Doc::new();
@@ -115,63 +121,43 @@ impl WebsocketManager {
 
         let (tx, _) = broadcast::channel(100);
         let save_requester = Arc::new(tokio::sync::Notify::new());
-
-        self.spawn_document_save_worker(project_id, document_id, save_requester.clone())
-            .await;
         let doc_state = DocumentState {
+            project_id: *project_id,
             broadcast_tx: tx,
             save_requester: save_requester.clone(),
             active_clients: client_id.map(|x| vec![*x]).unwrap_or_default(),
             doc: ydoc,
         };
-        self.documents.insert(*document_id, doc_state);
+        // Another client may have loaded the document while this one was reading it, its state
+        // (with the edits made since) wins
+        match self.documents.entry(*document_id) {
+            dashmap::Entry::Occupied(_) => return None,
+            dashmap::Entry::Vacant(entry) => {
+                entry.insert(doc_state);
+            }
+        }
+        self.spawn_document_save_worker(project_id, document_id, save_requester);
         Some(())
     }
 
     /// Combines [load_document_from_storage] and [get_document].
     ///
-    /// Returns None if the document is neither in the documents DashMap nor could be loaded from storage
+    /// Returns None if the document is neither in the documents DashMap nor could be loaded from
+    /// storage, e.g. because it belongs to another project. Unknown documents are never created.
     pub async fn get_or_load_from_storage(
         &self,
         project_id: &uuid::Uuid,
         document_id: &uuid::Uuid,
         client_id: Option<&Uuid>,
     ) -> Option<Ref<'_, Uuid, DocumentState>> {
-        match self.get_document(document_id) {
-            Some(doc) => Some(doc),
-            None => {
-                return if let Some(_) = self
-                    .load_document_from_storage(project_id, document_id, client_id)
-                    .await
-                {
-                    self.get_document(document_id)
-                } else {
-                    // new document
-                    let (tx, _) = broadcast::channel(100);
-                    let save_requester = Arc::new(tokio::sync::Notify::new());
-
-                    self.spawn_document_save_worker(
-                        project_id,
-                        document_id,
-                        save_requester.clone(),
-                    )
-                    .await;
-
-                    let mut active_clients = vec![];
-                    if let Some(client_id) = client_id {
-                        active_clients.push(*client_id);
-                    }
-                    let doc_state = DocumentState {
-                        broadcast_tx: tx,
-                        save_requester: save_requester.clone(),
-                        active_clients,
-                        doc: Doc::new(),
-                    };
-                    self.documents.insert(*document_id, doc_state);
-                    self.get_document(document_id)
-                };
-            }
+        if let Some(doc) = self.get_document(document_id) {
+            return (doc.project_id == *project_id).then_some(doc);
         }
+        // `None` may also mean another client loaded it concurrently, so look again
+        self.load_document_from_storage(project_id, document_id, client_id)
+            .await;
+        self.get_document(document_id)
+            .filter(|doc| doc.project_id == *project_id)
     }
 
     /// Combines [`self.load_document_from_storage`] and [self.get_document_mut].
@@ -183,21 +169,16 @@ impl WebsocketManager {
         document_id: &uuid::Uuid,
         client_id: Option<&Uuid>,
     ) -> Option<RefMut<'_, Uuid, DocumentState>> {
-        match self.get_document_mut(document_id) {
-            Some(doc) => Some(doc),
-            None => {
-                if let Some(_) = self
-                    .load_document_from_storage(project_id, document_id, client_id)
-                    .await
-                {
-                    return self.get_document_mut(document_id);
-                }
-                None
-            }
+        if let Some(doc) = self.get_document_mut(document_id) {
+            return (doc.project_id == *project_id).then_some(doc);
         }
+        self.load_document_from_storage(project_id, document_id, client_id)
+            .await;
+        self.get_document_mut(document_id)
+            .filter(|doc| doc.project_id == *project_id)
     }
 
-    async fn spawn_document_save_worker(
+    fn spawn_document_save_worker(
         &self,
         project_id: &uuid::Uuid,
         document_id: &uuid::Uuid,
@@ -228,31 +209,27 @@ impl WebsocketManager {
                     // Wait 500ms before saving again
                 }
                 last_save_time = std::time::Instant::now();
-                match documents.get(&document_id) {
-                    None => {
+                // a clone, so no shard lock of the DashMap is held while saving. A document
+                // that was evicted and loaded again has its own worker.
+                let doc = match documents.get(&document_id) {
+                    Some(doc) if Arc::ptr_eq(&doc.save_requester, &save_requester) => doc.clone(),
+                    _ => {
                         debug!(
                             "Document {} no longer in DashMap, killing save worker",
                             document_id
                         );
                         break;
                     }
-                    Some(doc) => {
-                        match doc
-                            .save_document_to_storage(
-                                &project_id.clone(),
-                                &document_id.clone(),
-                                &pool,
-                                &settings.clone(),
-                            )
-                            .await
-                        {
-                            Ok(_) => {
-                                debug!("Saved document {}", document_id);
-                            }
-                            Err(_) => {
-                                error!("Failed to save document {}", document_id);
-                            }
-                        }
+                };
+                match doc
+                    .save_document_to_storage(&project_id, &document_id, &pool, &settings)
+                    .await
+                {
+                    Ok(_) => {
+                        debug!("Saved document {}", document_id);
+                    }
+                    Err(_) => {
+                        error!("Failed to save document {}", document_id);
                     }
                 }
             }
@@ -272,6 +249,8 @@ impl WebsocketManager {
 /// The thread keeps track of the last save time and waits for at least 500ms before saving again.
 #[derive(Clone)]
 pub struct DocumentState {
+    /// project the document belongs to, clients of other projects can't join it
+    pub project_id: uuid::Uuid,
     /// channel to broadcast messages to all clients in this document
     pub broadcast_tx: broadcast::Sender<BroadcastMessage>,
     /// notify channel
@@ -290,7 +269,8 @@ impl DocumentState {
     /// Encodes the document's current state as a yrs update and persists it to the CRDT
     /// content file for `document_id`, then touches the owning project's last-interaction
     /// timestamp. Fails without writing anything if the section no longer belongs to
-    /// `project_id` (e.g. it was deleted or reassigned concurrently).
+    /// `project_id` (e.g. it was deleted or reassigned concurrently). The document's row stays
+    /// locked while the file is written, so a delete can't remove the file in between.
     pub async fn save_document_to_storage(
         &self,
         project_id: &uuid::Uuid,
@@ -301,14 +281,16 @@ impl DocumentState {
         let binary_update = self.doc.transact().encode_diff_v1(&StateVector::default());
 
         // Bail out if the section was deleted (or reassigned to another project) concurrently.
-        match sections::get_project_id(pool, *document_id).await {
-            Ok(actual_project_id) if actual_project_id == *project_id => {}
+        let mut tx = pool.begin().await.map_err(|_| ())?;
+        match project_sections::lock_doc(&mut tx, *document_id).await {
+            Ok(Some(actual_project_id)) if actual_project_id == *project_id => {}
             _ => return Err(()),
         }
 
         section_content::write(settings, *document_id, &binary_update)
             .await
             .map_err(|_| ())?;
+        tx.commit().await.map_err(|_| ())?;
         folders::touch_project_last_interaction(pool, *project_id)
             .await
             .map_err(|_| ())?;
@@ -492,46 +474,28 @@ pub struct ErrorMessage {
 /// Interval between server-initiated WebSocket `Ping` frames. Keeps idle connections alive through
 /// reverse proxies / load balancers that close connections without traffic (e.g. nginx's default
 /// `proxy_read_timeout` of 60s), so it must stay well below the shortest such timeout.
-const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(25);
+pub(crate) const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(25);
 
 /// A connection that sent nothing (not even a `Pong` answering our pings) for this long is
 /// considered dead, e.g. a client that lost its network without the TCP connection being closed.
-const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(60);
+pub(crate) const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Upgrades the connection to a WebSocket and drives the collaborative-editing protocol
 /// for a project: parses/dispatches incoming client messages via [`handle_client_msg`],
 /// relays broadcast updates from other clients, and on disconnect removes the client from
 /// the document's active-client list, saving and evicting the document once no clients
 /// remain attached to it.
-#[get("/api/projects/<project_id>/websocket")]
+#[get("/api/projects/<_>/websocket")]
 pub async fn websocket<'a>(
     ws: ws::WebSocket,
-    _session: Session,
-    project_id: &'a str,
+    auth: AuthorizedProject,
     pool: &'a State<PgPool>,
     settings: &'a State<Settings>,
     websocket_manager: &'a State<Arc<WebsocketManager>>,
 ) -> ws::Channel<'a> {
     let pool = pool.inner().clone();
     let settings = settings.inner().clone();
-    let project_id = match uuid::Uuid::parse_str(project_id) {
-        Ok(project_id) => project_id,
-        Err(e) => {
-            // Invalid project ID, return error via WebSocket
-            error!("Failed to parse project ID: {}", e);
-            let error_ws_msg = WebsocketMessage::ERROR(ErrorMessage {
-                status: 400,
-                error: "Invalid project id".to_string(),
-            });
-            let data: Vec<u8> = error_ws_msg.into();
-            return ws.channel(move |mut stream| {
-                Box::pin(async move {
-                    let _ = stream.send(data.into()).await;
-                    Ok(())
-                })
-            });
-        }
-    };
+    let project_id = auth.id;
     ws.channel(move |mut stream| Box::pin(async move {
         let client_id = uuid::Uuid::new_v4();
         let mut document_id : Option<uuid::Uuid> = None;
@@ -940,47 +904,19 @@ mod tests {
     fn dummy_settings() -> Settings {
         Settings {
             app_title: "test".to_string(),
-            instance_url: "".to_string(),
             project_cache_time: 0,
             data_path: "/tmp".to_string(),
-            database_url: "".to_string(),
             database_max_connections: 1,
             file_lock_timeout: 0,
             backup_to_file_interval: 0,
             max_connections_to_rendering_server: 0,
             max_import_threads: 0,
-            max_external_rendering_jobs: 0,
-            external_rendering_result_validity: 0,
-            rendering_server_timeout: 0,
-            rendering_server_connect_timeout: 0,
-            rendering_preprocessing_timeout: 0,
-            import_timeout: 0,
-            zotero_translation_server: "".to_string(),
             export_servers: vec![ExportServer {
                 hostname: "".to_string(),
                 port: 0,
                 domain_name: "".to_string(),
             }],
-            ca_cert_path: "".to_string(),
-            client_cert_path: "".to_string(),
-            client_key_path: "".to_string(),
-            revocation_list_path: "".to_string(),
-            version: "test".to_string(),
-            max_login_attempts: 5,
-            public_registration: false,
-            lockout_window_minutes: 15,
-            smtp_connection_url: "".to_string(),
-            mail_from_address: "".to_string(),
-            smtp_pool_min_idle: 0,
-            smtp_pool_max_size: 0,
-            smtp_pool_idle_timeout: 0,
-            mail_max_retries: 0,
-            mail_base_retry_delay_seconds: 0,
-            email_verification_validity_hours: 24,
-            email_verification_resend_cooldown_minutes: 1,
-            min_password_length: 8,
-            zotero_translation_timeout: 2,
-            import_media_download_timeout: 30,
+            ..crate::session::login::integration_tests::test_settings()
         }
     }
 
@@ -995,20 +931,50 @@ mod tests {
         .unwrap()
     }
 
+    /// Adds a chapter to the project, returns the id of its content document
+    async fn seed_doc(pool: &PgPool, project_id: Uuid) -> Uuid {
+        use crate::db::repositories::project_sections;
+        use crate::templates_editor::legacy_template::*;
+        use crate::templates_editor::template::FieldValue;
+        let layout = legacy_layout();
+        let mut tx = pool.begin().await.unwrap();
+        let tree = project_sections::create_for_project(&mut tx, project_id, &layout, "Test")
+            .await
+            .unwrap();
+        let chapter = crate::templates_editor::values::instantiate(&layout, SECTION_VIEW).unwrap();
+        project_sections::add_child(
+            &mut tx,
+            project_id,
+            tree.0[CONTENTS_VIEW].id,
+            None,
+            &chapter,
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        match chapter.values.0[CONTENT] {
+            FieldValue::Yrs(doc) => doc,
+            _ => unreachable!(),
+        }
+    }
+
     #[sqlx::test]
     async fn refuses_to_load_a_section_that_belongs_to_another_project(
         pool: PgPool,
     ) -> sqlx::Result<()> {
         let real_project = seed_project(&pool).await;
         let other_project = seed_project(&pool).await;
-        let section_id: Uuid = sqlx::query_scalar!(
-            "INSERT INTO sections (project_id, position, title) VALUES ($1, 1000, 'S') RETURNING id",
-            real_project
-        )
-        .fetch_one(&pool)
-        .await?;
+        let section_id = seed_doc(&pool, real_project).await;
 
         let manager = WebsocketManager::new(pool.clone(), Arc::new(dummy_settings()));
+        // Unknown documents are refused as well
+        let unknown = Uuid::new_v4();
+        assert_eq!(
+            manager
+                .load_document_from_storage(&real_project, &unknown, None)
+                .await,
+            None
+        );
         // Attempt to attach to the section under the WRONG project id.
         let result = manager
             .load_document_from_storage(&other_project, &section_id, None)
@@ -1026,16 +992,57 @@ mod tests {
     }
 
     #[sqlx::test]
+    async fn get_or_load_never_hands_out_documents_of_other_projects(
+        pool: PgPool,
+    ) -> sqlx::Result<()> {
+        let real_project = seed_project(&pool).await;
+        let other_project = seed_project(&pool).await;
+        let section_id = seed_doc(&pool, real_project).await;
+        let manager = WebsocketManager::new(pool.clone(), Arc::new(dummy_settings()));
+
+        // refused and unknown documents aren't created as new empty documents
+        assert!(
+            manager
+                .get_or_load_from_storage(&other_project, &section_id, None)
+                .await
+                .is_none()
+        );
+        assert!(
+            manager
+                .get_or_load_from_storage(&real_project, &Uuid::new_v4(), None)
+                .await
+                .is_none()
+        );
+        assert!(manager.documents.is_empty());
+
+        // once loaded for its project, other projects still can't join it
+        assert!(
+            manager
+                .get_or_load_from_storage(&real_project, &section_id, None)
+                .await
+                .is_some()
+        );
+        assert!(
+            manager
+                .get_or_load_from_storage(&other_project, &section_id, None)
+                .await
+                .is_none()
+        );
+        assert!(
+            manager
+                .get_mut_or_load_from_storage(&other_project, &section_id, None)
+                .await
+                .is_none()
+        );
+        Ok(())
+    }
+
+    #[sqlx::test]
     async fn save_document_to_storage_writes_crdt_bytes_and_touches_project(
         pool: PgPool,
     ) -> sqlx::Result<()> {
         let project_id = seed_project(&pool).await;
-        let section_id: Uuid = sqlx::query_scalar!(
-            "INSERT INTO sections (project_id, position, title) VALUES ($1, 1000, 'S') RETURNING id",
-            project_id
-        )
-        .fetch_one(&pool)
-        .await?;
+        let section_id = seed_doc(&pool, project_id).await;
 
         let settings = dummy_settings();
         let doc = Doc::new();
@@ -1046,6 +1053,7 @@ mod tests {
         }
         let (tx, _) = broadcast::channel(1);
         let state = DocumentState {
+            project_id,
             broadcast_tx: tx,
             save_requester: Arc::new(tokio::sync::Notify::new()),
             active_clients: vec![],
@@ -1077,12 +1085,7 @@ mod tests {
         pool: PgPool,
     ) -> sqlx::Result<()> {
         let project_id = seed_project(&pool).await;
-        let section_id: Uuid = sqlx::query_scalar!(
-            "INSERT INTO sections (project_id, position, title) VALUES ($1, 1000, 'S') RETURNING id",
-            project_id
-        )
-        .fetch_one(&pool)
-        .await?;
+        let section_id = seed_doc(&pool, project_id).await;
 
         let settings = Arc::new(dummy_settings());
         let manager = Arc::new(WebsocketManager::new(pool.clone(), settings.clone()));

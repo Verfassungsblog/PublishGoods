@@ -175,7 +175,14 @@ async fn rocket() -> _ {
     // Templates that predate git versioning get their initial commit (after the legacy
     // migration above, which may have created template rows). Done before serving requests, so
     // no change commit can create a repository first.
+    templates_editor::remote::init(&db_pool, &settings).await;
     templates_editor::git::import_existing(&db_pool, &settings).await;
+
+    // Templates and projects get their v2 layout/views (after the git import, so the layout is
+    // committed on top of a template's initial commit).
+    db::template_v2_migration::migrate_to_v2(&db_pool, &settings)
+        .await
+        .expect("Failed to migrate templates and projects to v2");
 
     info!("Loading Citation Locale Files & Styles...");
     let csl_data = Arc::new(CslData::new(&settings));
@@ -197,12 +204,16 @@ async fn rocket() -> _ {
             .with_client_auth_cert(client_cert, client_key2)
             .expect("Couldn't build Client Config. Check Certs & Key!");
 
+    let collab_manager = Arc::new(projects::collab::CollabManager::default());
+    collab_manager.spawn_reaper();
+
     info!("Starting rendering worker...");
     let rendering_manager = export::rendering_manager::RenderingManager::start(
         settings.clone(),
         db_pool.clone(),
         csl_data.clone(),
         Arc::new(client_config),
+        Arc::clone(&collab_manager),
     );
 
     info!("Starting external rendering api...");
@@ -213,8 +224,11 @@ async fn rocket() -> _ {
     );
 
     info!("Starting import processing worker...");
-    let import_manager =
-        import::processing::ImportProcessor::start(settings.clone(), db_pool.clone());
+    let import_manager = import::processing::ImportProcessor::start(
+        settings.clone(),
+        db_pool.clone(),
+        Arc::clone(&collab_manager),
+    );
 
     let websocket_manager = Arc::new(WebsocketManager::new(
         db_pool.clone(),
@@ -236,127 +250,7 @@ async fn rocket() -> _ {
         .mount("/css", rocket::fs::FileServer::from("static/css"))
         .mount("/js", rocket::fs::FileServer::from("static/js"))
         .mount("/assets", rocket::fs::FileServer::from("static/img"))
-        .mount(
-            "/",
-            routes![
-                templates_editor::user_interface::list_templates,
-                templates_editor::user_interface::create_template,
-                templates_editor::user_interface::form_create_template,
-                templates_editor::user_interface::get_template,
-                templates_editor::api::get_template,
-                templates_editor::api::update_template,
-                templates_editor::api::get_assets,
-                templates_editor::api::create_folder_asset,
-                templates_editor::api::create_file_asset,
-                templates_editor::api::move_asset,
-                templates_editor::api::delete_assets,
-                templates_editor::api::get_asset_file,
-                templates_editor::api::update_asset_file,
-                templates_editor::api::add_export_format,
-                templates_editor::api::delete_export_format,
-                templates_editor::api::get_assets_for_export_format,
-                templates_editor::api::get_asset_file_for_export_format,
-                templates_editor::api::create_file_asset_for_export_format,
-                templates_editor::api::delete_assets_for_export_format,
-                templates_editor::api::create_folder_asset_for_export_format,
-                templates_editor::api::move_asset_for_export_format,
-                templates_editor::api::update_asset_file_for_export_format,
-                templates_editor::api::get_export_steps,
-                templates_editor::api::delete_export_step,
-                templates_editor::api::update_export_step,
-                templates_editor::api::create_export_step,
-                templates_editor::api::update_export_format_metadata,
-                templates_editor::api::move_export_step,
-                export::api::add_local_rendering_request,
-                export::api::get_request_result,
-                export::api::get_request_status,
-                export::api::get_request_result_specific_file,
-                import::api::get_wordpress_categories,
-                import::api::get_wordpress_posts_preview,
-                utils::lobid_proxy::search_gnd,
-                session::logout::logout_page,
-                session::login::login_page,
-                session::login::process_pw_reset_page,
-                session::login::pw_reset_page,
-                session::login::pw_reset_confirmation_page,
-                session::login::pw_reset_confirmation_form,
-                session::login::process_login_form,
-                session::verify_email::verify_email,
-                session::verify_email::resend_verification,
-                session::register::register_page,
-                session::register::process_register_form,
-                projects::create::show_create_project,
-                projects::api::delete_project_upload,
-                projects::create::process_create_project,
-                projects::list::list_projects,
-                projects::editor::show_editor,
-                projects::api::get::get_project,
-                projects::api::get_project_template,
-                projects::api::set_project_template,
-                projects::api::patch::patch_project,
-                projects::api::list_templates,
-                projects::api::list_project_templates,
-                projects::api::delete_project,
-                persons::api::delete_person,
-                persons::list::list_persons,
-                persons::create::show_create_person,
-                persons::api::create_person,
-                persons::api::get_person,
-                persons::api::update_person,
-                persons::api::search_persons,
-                persons::api::get_person_usage,
-                persons::api::promote_person,
-                persons::api::list_project_persons,
-                projects::api::get_project_contents,
-                projects::api::add_content,
-                projects::api::move_content_after,
-                projects::api::move_content_child_of,
-                projects::api::sections::get_section,
-                projects::api::sections::update_section,
-                projects::api::sections::delete_section,
-                projects::api::sections::move_section_after,
-                projects::api::sections::move_section_child_of,
-                projects::api::bibliography::get_bibliography_tree,
-                projects::api::bibliography::search_bibliography_entries,
-                projects::api::bibliography::get_bibliography_entry,
-                projects::api::bibliography::post_bibliography_entry,
-                projects::api::bibliography::patch_bibliography_entry,
-                projects::api::bibliography::delete_bibliography_entry,
-                projects::api::upload_to_project,
-                import::api::poll_import_status,
-                projects::api::get_project_upload,
-                import::api::import_from_wordpress,
-                export::download::download_rendering,
-                profile_settings::account::get_current_user,
-                profile_settings::account::update_user,
-                profile_settings::account::delete_own_account,
-                import::api::import_from_upload,
-                projects::websocket::websocket,
-                profile_settings::profile_settings,
-                profile_settings::teams::list_teams,
-                profile_settings::teams::get_team,
-                profile_settings::teams::create_team,
-                profile_settings::teams::patch_team,
-                profile_settings::teams::leave_team,
-                profile_settings::teams::delete_team,
-                profile_settings::teams::create_invitation,
-                profile_settings::teams::register_with_invitation_page,
-                profile_settings::teams::register_with_invitation,
-                profile_settings::teams::list_invitations,
-                profile_settings::teams::decline_invitation,
-                profile_settings::teams::accept_invitation,
-                profile_settings::teams::list_my_invitations,
-                profile_settings::teams::decline_my_invitation,
-                profile_settings::api_keys::list_api_keys,
-                profile_settings::api_keys::create_api_key,
-                profile_settings::api_keys::delete_api_key,
-                render_api::add_render_job,
-                render_api::get_render_job_status,
-                render_api::download_render_result,
-                render_api::list_templates,
-                render_api::get_template,
-            ],
-        )
+        .mount("/", app_routes())
         .manage(SessionStorage::new())
         .manage(settings)
         .manage(db_pool)
@@ -365,7 +259,161 @@ async fn rocket() -> _ {
         .manage(rendering_manager)
         .manage(external_render_manager)
         .manage(websocket_manager)
+        .manage(collab_manager)
         .manage(mailer)
 }
 
 //TODO: clean shutdown
+
+/// Every route of the application below `/`
+fn app_routes() -> Vec<rocket::Route> {
+    routes![
+        templates_editor::user_interface::list_templates,
+        templates_editor::user_interface::create_template,
+        templates_editor::user_interface::form_create_template,
+        templates_editor::user_interface::get_template,
+        templates_editor::api::get_template,
+        templates_editor::api::update_template,
+        templates_editor::api::update_template_metadata,
+        templates_editor::api::get_layout,
+        templates_editor::api::put_layout,
+        templates_editor::api::get_assets,
+        templates_editor::api::create_folder_asset,
+        templates_editor::api::create_file_asset,
+        templates_editor::api::move_asset,
+        templates_editor::api::delete_assets,
+        templates_editor::api::get_asset_file,
+        templates_editor::api::update_asset_file,
+        templates_editor::api::add_export_format,
+        templates_editor::api::delete_export_format,
+        templates_editor::api::get_assets_for_export_format,
+        templates_editor::api::get_asset_file_for_export_format,
+        templates_editor::api::create_file_asset_for_export_format,
+        templates_editor::api::delete_assets_for_export_format,
+        templates_editor::api::create_folder_asset_for_export_format,
+        templates_editor::api::move_asset_for_export_format,
+        templates_editor::api::update_asset_file_for_export_format,
+        templates_editor::api::get_export_steps,
+        templates_editor::api::delete_export_step,
+        templates_editor::api::update_export_step,
+        templates_editor::api::create_export_step,
+        templates_editor::remote_api::get_git_status,
+        templates_editor::remote_api::set_git_remote,
+        templates_editor::remote_api::delete_git_remote,
+        templates_editor::remote_api::regenerate_git_key,
+        templates_editor::remote_api::forget_git_host_key,
+        templates_editor::remote_api::pull_git_remote,
+        templates_editor::remote_api::push_git_remote,
+        templates_editor::api::update_export_format_metadata,
+        templates_editor::api::move_export_step,
+        export::api::add_local_rendering_request,
+        export::api::get_request_result,
+        export::api::get_request_status,
+        export::api::get_request_result_specific_file,
+        import::api::get_wordpress_categories,
+        import::api::get_wordpress_posts_preview,
+        utils::lobid_proxy::search_gnd,
+        session::logout::logout_page,
+        session::login::login_page,
+        session::login::process_pw_reset_page,
+        session::login::pw_reset_page,
+        session::login::pw_reset_confirmation_page,
+        session::login::pw_reset_confirmation_form,
+        session::login::process_login_form,
+        session::verify_email::verify_email,
+        session::verify_email::resend_verification,
+        session::register::register_page,
+        session::register::process_register_form,
+        projects::create::show_create_project,
+        projects::api::delete_project_upload,
+        projects::create::process_create_project,
+        projects::list::list_projects,
+        projects::editor::show_editor,
+        projects::api::get::get_project,
+        projects::api::get_project_template,
+        projects::api::set_project_template,
+        projects::api::views::get_layout,
+        projects::api::views::get_tree,
+        projects::api::views::get_section,
+        projects::api::views::patch_sections,
+        projects::api::views::add_child,
+        projects::api::views::delete_section,
+        projects::api::views::move_section,
+        projects::api::views::resolve_orphaned_value,
+        projects::api::patch::patch_project,
+        projects::api::list_templates,
+        projects::api::list_project_templates,
+        projects::api::delete_project,
+        persons::api::delete_person,
+        persons::list::list_persons,
+        persons::create::show_create_person,
+        persons::api::create_person,
+        persons::api::get_person,
+        persons::api::update_person,
+        persons::api::search_persons,
+        persons::api::get_person_usage,
+        persons::api::promote_person,
+        persons::api::list_project_persons,
+        projects::api::bibliography::get_bibliography_tree,
+        projects::api::bibliography::search_bibliography_entries,
+        projects::api::bibliography::get_bibliography_entry,
+        projects::api::bibliography::post_bibliography_entry,
+        projects::api::bibliography::patch_bibliography_entry,
+        projects::api::bibliography::delete_bibliography_entry,
+        projects::api::upload_to_project,
+        import::api::poll_import_status,
+        projects::api::get_project_upload,
+        import::api::import_from_wordpress,
+        export::download::download_rendering,
+        profile_settings::account::get_current_user,
+        profile_settings::account::update_user,
+        profile_settings::account::delete_own_account,
+        import::api::import_from_upload,
+        projects::websocket::websocket,
+        projects::collab::collab,
+        profile_settings::profile_settings,
+        profile_settings::teams::list_teams,
+        profile_settings::teams::get_team,
+        profile_settings::teams::create_team,
+        profile_settings::teams::patch_team,
+        profile_settings::teams::leave_team,
+        profile_settings::teams::delete_team,
+        profile_settings::teams::create_invitation,
+        profile_settings::teams::register_with_invitation_page,
+        profile_settings::teams::register_with_invitation,
+        profile_settings::teams::list_invitations,
+        profile_settings::teams::decline_invitation,
+        profile_settings::teams::accept_invitation,
+        profile_settings::teams::list_my_invitations,
+        profile_settings::teams::decline_my_invitation,
+        profile_settings::api_keys::list_api_keys,
+        profile_settings::api_keys::create_api_key,
+        profile_settings::api_keys::delete_api_key,
+        render_api::add_render_job,
+        render_api::get_render_job_status,
+        render_api::download_render_result,
+        render_api::list_templates,
+        render_api::get_template,
+    ]
+}
+
+#[cfg(test)]
+mod route_tests {
+    /// Rocket refuses to launch with colliding routes, which tests mounting only some routes
+    /// don't notice
+    #[rocket::async_test]
+    async fn routes_dont_collide() {
+        let figment = rocket::Config::figment().select(rocket::Config::DEBUG_PROFILE);
+        let result = rocket::custom(figment)
+            .mount("/", super::app_routes())
+            .ignite()
+            .await;
+        // without managed state the sentinels abort, which is fine here
+        if let Err(e) = result {
+            assert!(
+                !matches!(e.kind(), rocket::error::ErrorKind::Collisions(_)),
+                "{e:?}"
+            );
+        }
+    }
+}

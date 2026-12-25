@@ -1,11 +1,16 @@
 use crate::db::repositories::DbError;
 use crate::db::repositories::persons::{self, PersonUsage, ScopeFilter};
 use crate::permissions::{AuthorizedPerson, AuthorizedProject, ResourceType, has_permission};
+use crate::projects::collab::{CollabManager, SectionChange};
 use crate::session::session_guard::Session;
 use crate::utils::api_helpers::{APIResponse, APIResult, ApiErrorType, parse_uuid};
 use rocket::State;
 use rocket::serde::json::Json;
 use sqlx::PgPool;
+use std::collections::BTreeMap;
+use std::time::Instant;
+use std::sync::Arc;
+use uuid::Uuid;
 use vb_exchange::projects::{Person, PersonScope};
 
 /// POST /api/persons/
@@ -222,11 +227,14 @@ pub async fn get_person_usage(
 /// A person that is still linked from projects or sections is only deleted with
 /// `confirm=true` (clients show `GET /api/persons/<id>/usage` first); without it the request
 /// fails with a 409. On confirmed deletion the links are turned into free-text names, so the
-/// credits stay visible in the affected projects.
+/// credits stay visible in the affected projects; their open editors get the rewritten values
+/// (see `projects::collab`). While a field to rewrite is locked in an editor, the deletion fails
+/// with a 409: the editor would save the link again.
 #[delete("/api/persons/<_>?<confirm>")]
 pub async fn delete_person(
     auth: AuthorizedPerson,
     pool: &State<PgPool>,
+    collab: &State<Arc<CollabManager>>,
     confirm: Option<bool>,
 ) -> APIResult<()> {
     let id = auth.id;
@@ -237,14 +245,59 @@ pub async fn delete_person(
     // transaction, which rolls the conversion back.
     let mut tx = pool.begin().await.map_err(DbError::from)?;
     let converted = persons::convert_links_to_names(&mut tx, id).await?;
-    if converted > 0 && !confirm.unwrap_or(false) {
+    if !converted.is_empty() && !confirm.unwrap_or(false) {
         return Err(ApiErrorType::Conflict(
             "Person is still used in projects, confirm the deletion to continue".to_string(),
         )
         .into());
     }
+    let mut by_project: BTreeMap<Uuid, Vec<persons::ConvertedSection>> = BTreeMap::new();
+    for section in converted {
+        by_project.entry(section.project_id).or_default().push(section);
+    }
+    // the editors of the projects get the names instead of the links, in the order of the
+    // projects' writes (see `CollabManager::ticket`), which `convert_links_to_names` locked
+    let mut changes = Vec::new();
+    for (project_id, sections) in by_project {
+        let ticket = collab.ticket(project_id, None);
+        let fields = sections.iter().flat_map(|section| {
+            section
+                .values
+                .0
+                .keys()
+                .map(|field| (section.section_id, field.as_str()))
+        });
+        if collab
+            .check_writable(project_id, None, fields, Instant::now())
+            .is_err()
+        {
+            return Err(ApiErrorType::Conflict(
+                "Someone is editing a field linking the person, try again when they are done"
+                    .to_string(),
+            )
+            .into());
+        }
+        let sections = sections
+            .into_iter()
+            .map(|section| {
+                SectionChange::new(
+                    section.section_id,
+                    section.fields.as_deref(),
+                    section
+                        .values
+                        .0
+                        .into_iter()
+                        .map(|(field, value)| (field, Some(value))),
+                )
+            })
+            .collect();
+        changes.push((ticket, sections));
+    }
     persons::delete(&mut *tx, id).await?;
     tx.commit().await.map_err(DbError::from)?;
+    for (ticket, sections) in changes {
+        ticket.publish_values(pool, sections);
+    }
     Ok(APIResponse::from(()))
 }
 
@@ -286,14 +339,17 @@ mod integration_tests {
         alice: Client,
         /// not a member of `team` (nor of `Default`)
         bob: Client,
+        /// The collab rooms of alice's client
+        collab: Arc<CollabManager>,
     }
 
-    async fn login(pool: &PgPool, email: &str) -> Client {
+    async fn login(pool: &PgPool, collab: Arc<CollabManager>, email: &str) -> Client {
         let figment = rocket::Config::figment().select(rocket::Config::DEBUG_PROFILE);
         let rocket = rocket::custom(figment)
             .manage(pool.clone())
             .manage(dummy_settings())
             .manage(SessionStorage::new())
+            .manage(collab)
             .attach(Template::fairing())
             .register("/api", catchers![crate::permissions::api_error_catcher])
             .mount(
@@ -310,6 +366,9 @@ mod integration_tests {
                     promote_person,
                     list_project_persons,
                     patch_project,
+                    crate::projects::api::views::get_tree,
+                    crate::projects::api::views::get_section,
+                    crate::projects::api::views::patch_sections,
                 ],
             );
         let client = Client::tracked(rocket).await.unwrap();
@@ -383,9 +442,11 @@ mod integration_tests {
         .await
         .unwrap();
 
+        let collab = Arc::new(CollabManager::default());
         World {
-            alice: login(&pool, "alice@example.com").await,
-            bob: login(&pool, "bob@example.com").await,
+            alice: login(&pool, collab.clone(), "alice@example.com").await,
+            bob: login(&pool, Arc::default(), "bob@example.com").await,
+            collab,
             pool,
             team,
             other_team,
@@ -596,6 +657,26 @@ mod integration_tests {
         Ok(())
     }
 
+    /// The id of the `metadata` root section of the project
+    async fn metadata_section(client: &Client, project: Uuid) -> String {
+        let tree: Value = client
+            .get(format!("/api/projects/{project}/tree"))
+            .dispatch()
+            .await
+            .into_json()
+            .await
+            .unwrap();
+        tree["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|node| node["view"] == "metadata")
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
     #[sqlx::test]
     async fn deleting_a_used_person_needs_confirmation_and_keeps_the_credit(
         pool: PgPool,
@@ -604,12 +685,16 @@ mod integration_tests {
         let (_, body) = create(&w.alice, json!({"Team": w.team})).await;
         let id: Uuid = body["data"]["id"].as_str().unwrap().parse().unwrap();
 
-        // link the person to the project through the real endpoint
+        // link the person to the project through the real endpoints
+        let metadata = metadata_section(&w.alice, w.project).await;
         let response = w
             .alice
-            .patch(format!("/api/projects/{}", w.project))
+            .patch(format!("/api/projects/{}/sections", w.project))
             .header(ContentType::JSON)
-            .body(json!({"metadata": {"authors": [{"PersonUuid": id}]}}).to_string())
+            .body(
+                json!({metadata.clone(): {"authors": {"type": "persons", "value": [{"PersonUuid": id}]}}})
+                    .to_string(),
+            )
             .dispatch()
             .await;
         assert_eq!(response.status(), Status::Ok);
@@ -636,7 +721,13 @@ mod integration_tests {
         );
         assert!(persons::exists(&w.pool, id).await.unwrap());
 
-        // confirmed delete turns the link into plain text
+        // confirmed delete turns the link into plain text, also in the open editors
+        let observer = Uuid::new_v4();
+        let (_, mut rx) = w.collab.join(
+            w.project,
+            crate::projects::collab::Holder::new(observer, Uuid::new_v4(), "Observer".into()),
+            Uuid::new_v4(),
+        );
         assert_eq!(
             w.alice
                 .delete(format!("/api/persons/{id}?confirm=true"))
@@ -646,18 +737,31 @@ mod integration_tests {
             Status::Ok
         );
         assert!(!persons::exists(&w.pool, id).await.unwrap());
-        let authors = projects::get_metadata(&w.pool, w.project)
+        let section: Value = w
+            .alice
+            .get(format!("/api/projects/{}/sections/{metadata}", w.project))
+            .dispatch()
             .await
-            .unwrap()
-            .authors;
+            .into_json()
+            .await
+            .unwrap();
         assert_eq!(
-            authors,
-            Some(vec![
-                crate::storage::project_storage::current::PersonUuidOrString::NameString(
-                    "Ada Lovelace".to_string()
-                )
-            ])
+            section["data"]["values"]["authors"],
+            json!({"type": "persons", "value": [{"NameString": "Ada Lovelace"}]})
         );
+        let delivery = crate::projects::collab::next_values_changed(&mut rx).await;
+        assert!(delivery.is_for(observer));
+        assert_eq!(
+            serde_json::from_str::<Value>(&delivery.text).unwrap(),
+            json!({
+                "type": "values_changed",
+                "section_id": metadata,
+                "values": {"authors": {"type": "persons", "value": [{"NameString": "Ada Lovelace"}]}},
+                "orphaned_values": {"authors": null},
+                "persons": {}
+            })
+        );
+        assert!(rx.try_recv().is_err());
         Ok(())
     }
 
@@ -743,39 +847,40 @@ mod integration_tests {
         let (_, theirs) = create(&w.bob, json!({"Team": w.other_team})).await;
         let (_, private_to_other) = create(&w.bob, json!({"Project": w.other_project})).await;
 
-        let patch = |author: &Value| {
-            w.alice
-                .patch(format!("/api/projects/{}", w.project))
+        let metadata = metadata_section(&w.alice, w.project).await;
+        async fn patch(client: &Client, project: Uuid, section: &str, values: Value) -> Status {
+            client
+                .patch(format!("/api/projects/{project}/sections"))
                 .header(ContentType::JSON)
-                .body(
-                    json!({"metadata": {"authors": [{"PersonUuid": author["data"]["id"]}]}})
-                        .to_string(),
-                )
+                .body(json!({section: values}).to_string())
                 .dispatch()
-        };
-        assert_eq!(patch(&mine).await.status(), Status::Ok);
-        assert_eq!(patch(&theirs).await.status(), Status::NotFound);
-        assert_eq!(patch(&private_to_other).await.status(), Status::NotFound);
+                .await
+                .status()
+        }
+        let authors = |author: &Value| json!({"authors": {"type": "persons", "value": [{"PersonUuid": author["data"]["id"]}]}});
+        let p = w.project;
+        assert_eq!(
+            patch(&w.alice, p, &metadata, authors(&mine)).await,
+            Status::Ok
+        );
+        assert_eq!(
+            patch(&w.alice, p, &metadata, authors(&theirs)).await,
+            Status::NotFound
+        );
+        assert_eq!(
+            patch(&w.alice, p, &metadata, authors(&private_to_other)).await,
+            Status::NotFound
+        );
 
         // free-text names are always fine
-        let response = w
-            .alice
-            .patch(format!("/api/projects/{}", w.project))
-            .header(ContentType::JSON)
-            .body(json!({"metadata": {"editors": [{"NameString": "Guest"}]}}).to_string())
-            .dispatch()
-            .await;
-        assert_eq!(response.status(), Status::Ok);
+        let editors = json!({"editors": {"type": "persons", "value": [{"NameString": "Guest"}]}});
+        assert_eq!(
+            patch(&w.alice, p, &metadata, editors.clone()).await,
+            Status::Ok
+        );
 
         // and a user outside the project's team can't patch it at all
-        let response = w
-            .bob
-            .patch(format!("/api/projects/{}", w.project))
-            .header(ContentType::JSON)
-            .body(json!({"name": "Hijacked"}).to_string())
-            .dispatch()
-            .await;
-        assert_eq!(response.status(), Status::NotFound);
+        assert_eq!(patch(&w.bob, p, &metadata, editors).await, Status::NotFound);
         Ok(())
     }
 }

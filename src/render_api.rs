@@ -16,14 +16,20 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 mod inner {
-    use crate::export::rendering_manager::{RenderingJob, RenderingManager};
+    use crate::db::repositories::templates;
+    use crate::export::preprocessing::project::{DocSource, ExportProject};
+    use crate::export::rendering_manager::{ArchivedRequest, RenderingJob, RenderingManager};
     use crate::import::processing::{
         ContentImportOptions, ImportError, ImportProcessor, ImportedSection, MediaStore,
         WordpressPostLocation,
     };
+    use crate::import::processing::{import_into, import_target, role_values};
     use crate::settings::Settings;
-    use crate::storage::project_storage::ProjectData;
     use crate::storage::project_storage::current::{BibEntryOrFolder, Bibliography};
+    use crate::templates_editor::template::{
+        FieldRole, FieldValue, FieldValues, ProjectViews, TemplateLayout,
+    };
+    use crate::templates_editor::values;
     use crate::utils::timeout::{limit_from_seconds, with_timeout};
     use chrono::{DateTime, Utc};
     use dashmap::{DashMap, Entry};
@@ -35,7 +41,7 @@ mod inner {
     use std::time::{Duration, Instant};
     use tokio::sync::Semaphore;
     use uuid::Uuid;
-    use vb_exchange::projects::ProjectSettingsV5;
+    use vb_exchange::projects::{IdentifierType, PreparedProjectInfo};
     use vb_exchange::{RenderingError, RenderingStatus};
 
     /// How often expired jobs get removed.
@@ -45,7 +51,6 @@ mod inner {
     pub struct RenderingSettings {
         pub csl_style: Option<String>,
         pub csl_language_code: Option<String>,
-        pub add_soft_hyphens: bool,
         /// uuid of the template to be used for the rendering
         pub template_id: Uuid,
         /// List of export formats to render
@@ -62,6 +67,10 @@ mod inner {
         /// Import the author names of the posts. Enabled by default.
         #[serde(default = "default_true")]
         pub import_author_names: bool,
+        /// Not supported (any more), requests with `true` are refused instead of being rendered
+        /// without hyphenation
+        #[serde(default)]
+        pub add_soft_hyphens: bool,
     }
 
     fn default_true() -> bool {
@@ -80,6 +89,10 @@ mod inner {
         /// derived from the imported content instead.
         #[serde(default)]
         pub project_metadata: Option<crate::storage::project_storage::ProjectMetadata>,
+        /// Values of the root sections of the template's layout, by root view name and field
+        /// name, validated against the layout. Applied after `project_metadata`.
+        #[serde(default)]
+        pub project_values: HashMap<String, FieldValues>,
     }
 
     /// Serializes as `{"type": "ImportError", "reason": <ImportError>}` or
@@ -232,7 +245,11 @@ mod inner {
             let max_jobs = (settings.max_external_rendering_jobs as usize).max(1);
             let result_validity = Duration::from_secs(settings.external_rendering_result_validity);
             let manager = Arc::new(ExternalRenderManager {
-                importer: ImportProcessor::new(settings.clone(), pool),
+                importer: ImportProcessor::new(
+                    settings.clone(),
+                    pool,
+                    Arc::clone(&rendering_manager.collab),
+                ),
                 settings,
                 rendering_manager,
                 http_client: reqwest::Client::builder()
@@ -268,7 +285,7 @@ mod inner {
             owner: Uuid,
             request: ExternalAPIRenderingRequest,
         ) -> Result<ExternalAPIRenderingStatus, SubmitError> {
-            self.validate(&request).await?;
+            self.validate(owner, &request).await?;
 
             let job_id = request.job_id;
             match self.job_archive.entry(job_id) {
@@ -292,7 +309,11 @@ mod inner {
             })
         }
 
-        async fn validate(&self, request: &ExternalAPIRenderingRequest) -> Result<(), SubmitError> {
+        async fn validate(
+            &self,
+            owner: Uuid,
+            request: &ExternalAPIRenderingRequest,
+        ) -> Result<(), SubmitError> {
             let invalid = |msg: &str| Err(SubmitError::Invalid(msg.to_string()));
 
             // `data_source` is validated once, by the import manager, when the job actually runs.
@@ -309,10 +330,42 @@ mod inner {
             if rendering.export_formats.is_empty() {
                 return invalid("rendering_settings: at least one export format is required");
             }
+            if rendering.add_soft_hyphens {
+                return invalid("rendering_settings: add_soft_hyphens is not supported");
+            }
             if let Some(style) = &rendering.csl_style
                 && !self.rendering_manager.csl_data.styles.contains_key(style)
             {
                 return invalid("rendering_settings: unknown csl_style");
+            }
+            if !request.project_values.is_empty() {
+                let layout =
+                    templates::get_layout(&self.rendering_manager.pool, rendering.template_id)
+                        .await
+                        .map_err(|_| {
+                            SubmitError::Invalid(
+                                "rendering_settings: unknown template_id".to_string(),
+                            )
+                        })?;
+                if let Err(msg) = validate_project_values(&layout, &request.project_values) {
+                    return invalid(&format!("project_values: {msg}"));
+                }
+                // the job renders the details of the persons referenced by id
+                let persons: Vec<Uuid> = request
+                    .project_values
+                    .values()
+                    .flat_map(crate::db::repositories::project_sections::person_ids)
+                    .collect();
+                if crate::permissions::has_permission_for_persons(
+                    &self.rendering_manager.pool,
+                    &persons,
+                    owner,
+                )
+                .await
+                .is_err()
+                {
+                    return invalid("project_values: unknown person");
+                }
             }
             Ok(())
         }
@@ -336,6 +389,7 @@ mod inner {
                         .read()
                         .unwrap()
                         .get(&entry.render_request_id)
+                        .map(|request| &request.status)
                     {
                         Some(status) => map_rendering_status(status),
                         // The rendering pipeline is done, the result is being collected
@@ -495,7 +549,13 @@ mod inner {
                 .requests_archive
                 .write()
                 .unwrap()
-                .insert(render_request_id, RenderingStatus::PreparingOnLocal);
+                .insert(
+                    render_request_id,
+                    ArchivedRequest {
+                        project_id: None,
+                        status: RenderingStatus::PreparingOnLocal,
+                    },
+                );
             self.set_status(
                 job_id,
                 ExternalAPIRenderingStatusEnum::RenderingPreprocessing,
@@ -511,21 +571,37 @@ mod inner {
                 .await
                 .expect("semaphore is never closed");
 
+            let layout = templates::get_layout(&self.rendering_manager.pool, rendering.template_id)
+                .await
+                .map_err(|_| {
+                    ExternalAPIRenderingError::RenderError(RenderingError::TemplateNotFound)
+                })?;
             let persons = imported
                 .iter()
                 .flat_map(|section| section.persons.iter())
                 .filter_map(|person| Some((person.id?, person.clone())))
                 .collect();
 
+            let (project, docs) = build_export_tree(
+                PreparedProjectInfo {
+                    id: job_id,
+                    title: String::new(),
+                    description: None,
+                    template_id: rendering.template_id,
+                },
+                layout,
+                imported,
+                rendering,
+                job.project_metadata.clone(),
+                &job.project_values,
+            )
+            .map_err(ExternalAPIRenderingError::ImportError)?;
             let render_result = RenderingManager::prepare_and_send(
                 Arc::clone(&self.rendering_manager),
                 RenderingJob {
                     request_id: render_request_id,
-                    project_data: build_project_data(
-                        imported,
-                        rendering,
-                        job.project_metadata.clone(),
-                    ),
+                    project,
+                    docs: DocSource::Memory(docs),
                     uploads_dir: media.dir.clone(),
                     sections: None,
                     export_formats: rendering.export_formats.clone(),
@@ -540,7 +616,8 @@ mod inner {
                 .requests_archive
                 .write()
                 .unwrap()
-                .remove(&render_request_id);
+                .remove(&render_request_id)
+                .map(|request| request.status);
 
             render_result?;
             let dir = match final_status {
@@ -668,58 +745,202 @@ mod inner {
         }
     }
 
-    /// Assembles an in-memory project from the imported sections. If `metadata_override` is given,
-    /// it is used as-is; otherwise the book metadata is derived from the imported content: a single
-    /// post provides title, authors and so on.
-    fn build_project_data(
+    /// Sets the `project_values` of a job on the root sections of `views`, checked like values
+    /// sent by the editor (see [`values::apply_client_values`]): only fields of root views, no
+    /// block editor documents.
+    pub(super) fn apply_project_values(
+        layout: &TemplateLayout,
+        views: &mut ProjectViews,
+        project_values: &HashMap<String, FieldValues>,
+    ) -> Result<(), String> {
+        for (root, values) in project_values {
+            let view = layout
+                .root_views
+                .contains(root)
+                .then(|| layout.view(root))
+                .flatten()
+                .ok_or_else(|| format!("`{root}` is no root view of the template"))?;
+            let section = views
+                .0
+                .get_mut(root)
+                .ok_or_else(|| format!("`{root}` has no section"))?;
+            let patch = values.0.iter().map(|(k, v)| (k.clone(), Some(v.clone())));
+            let write =
+                values::apply_client_values(view, &section.values, patch).map_err(|errors| {
+                    errors
+                        .into_iter()
+                        .map(|(field, error)| format!("{root}.{field}: {error}"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })?;
+            section.values.0.extend(write.set.0);
+            for name in write.remove {
+                section.values.0.remove(&name);
+            }
+        }
+        Ok(())
+    }
+
+    /// Checks the `project_values` of a job against the layout of its template, see
+    /// [`apply_project_values`]
+    pub(super) fn validate_project_values(
+        layout: &TemplateLayout,
+        project_values: &HashMap<String, FieldValues>,
+    ) -> Result<(), String> {
+        let mut views = ProjectViews::default();
+        values::reconcile(layout, &mut views);
+        apply_project_values(layout, &mut views, project_values)
+    }
+
+    /// The values of the book metadata of a rendering job for the fields with the matching roles
+    fn book_role_values(
+        metadata: crate::storage::project_storage::ProjectMetadata,
+    ) -> Vec<(FieldRole, FieldValue)> {
+        let text = |text: String| FieldValue::Text(text);
+        let doi = metadata
+            .identifiers
+            .unwrap_or_default()
+            .into_iter()
+            .find(|identifier| identifier.identifier_type == IdentifierType::DOI)
+            .map(|identifier| text(identifier.value));
+        [
+            (FieldRole::Title, Some(text(metadata.title))),
+            (FieldRole::Subtitle, metadata.subtitle.map(text)),
+            (
+                FieldRole::Authors,
+                metadata
+                    .authors
+                    .filter(|a| !a.is_empty())
+                    .map(FieldValue::Persons),
+            ),
+            (FieldRole::WebUrl, metadata.web_url.map(text)),
+            (FieldRole::Doi, doi),
+            (
+                FieldRole::Published,
+                metadata.published.map(FieldValue::Date),
+            ),
+            (
+                FieldRole::Language,
+                metadata
+                    .languages
+                    .filter(|l| !l.is_empty())
+                    .map(FieldValue::Languages),
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(role, value)| Some((role, value?)))
+        .collect()
+    }
+
+    /// Builds the project of an external rendering job, with the binary states of its documents:
+    /// the imported posts become children of the layout's import target (see
+    /// [`import_target`]); the book metadata (`metadata_override`, else that of a single post)
+    /// and the rendering settings are stored through the roles of the root sections,
+    /// `project_values` last.
+    pub(super) fn build_export_tree(
+        info: PreparedProjectInfo,
+        layout: TemplateLayout,
         imported: Vec<ImportedSection>,
         settings: &RenderingSettings,
         metadata_override: Option<crate::storage::project_storage::ProjectMetadata>,
-    ) -> ProjectData {
+        project_values: &HashMap<String, FieldValues>,
+    ) -> Result<(ExportProject, HashMap<Uuid, Vec<u8>>), ImportError> {
+        let mut views = ProjectViews::default();
+        values::reconcile(&layout, &mut views);
+        let target = import_target(&layout, &views, None)?;
+
         let mut bibliography = HashMap::new();
-        let mut sections = vec![];
+        let mut docs = HashMap::new();
+        let posts = imported.len();
+        let mut first_metadata = None;
         for imported_section in imported {
             for entry in imported_section.bib_entries {
                 bibliography.insert(entry.key, BibEntryOrFolder::BibEntry(entry));
             }
-            sections.push(imported_section.section);
-        }
-
-        let metadata = metadata_override.unwrap_or_else(|| {
-            let mut metadata = crate::storage::project_storage::ProjectMetadata::default();
-            if let [section] = sections.as_slice() {
-                let m = &section.metadata;
-                metadata.title = m.title.clone();
-                metadata.subtitle = m.subtitle.clone();
-                metadata.authors = Some(m.authors.clone());
-                metadata.web_url = m.web_url.clone();
-                metadata.identifiers = Some(m.identifiers.clone());
-                metadata.published = m.published;
-                metadata.languages = m.lang.map(|lang| vec![lang]);
-            } else {
-                metadata.title = "Imported posts".to_string();
+            let converted = import_into(&layout, &target.view, &imported_section.section);
+            if !converted.dropped.is_empty() {
+                debug!(
+                    "Rendering job: no field for {}",
+                    converted.dropped.join(", ")
+                );
             }
-            metadata
-        });
-
-        ProjectData {
-            name: metadata.title.clone(),
-            description: None,
-            template_id: settings.template_id,
-            last_interaction: 0,
-            metadata: Some(metadata),
-            settings: Some(ProjectSettingsV5 {
-                toc_enabled: sections.len() > 1,
-                csl_style: settings.csl_style.clone(),
-                csl_language_code: settings.csl_language_code.clone(),
-                add_soft_hyphens: settings.add_soft_hyphens,
-                ..Default::default()
-            }),
-            sections,
-            bibliography: Bibliography {
-                entries: bibliography,
-            },
+            docs.extend(converted.docs);
+            if let Some(parent) = views
+                .0
+                .values_mut()
+                .find(|root| root.id == target.parent_id)
+            {
+                parent.children.push(converted.section);
+            }
+            first_metadata.get_or_insert(imported_section.section.metadata);
         }
+
+        let mut book = match (metadata_override, first_metadata.filter(|_| posts == 1)) {
+            (Some(metadata), _) => book_role_values(metadata),
+            (None, Some(post)) => role_values(&post)
+                .0
+                .into_iter()
+                .map(|(role, value, _)| (role, value))
+                .filter(|(role, _)| {
+                    // the post's own data, not the book's
+                    !matches!(
+                        role,
+                        FieldRole::WpSlug | FieldRole::WpTags | FieldRole::LastModified
+                    )
+                })
+                .collect(),
+            (None, None) => vec![(
+                FieldRole::Title,
+                FieldValue::Text("Imported posts".to_string()),
+            )],
+        };
+        book.push((FieldRole::TableOfContents, FieldValue::Bool(posts > 1)));
+        if let Some(language) = settings
+            .csl_language_code
+            .as_deref()
+            .and_then(language::Language::from_tag)
+        {
+            book.push((
+                FieldRole::CitationLanguage,
+                FieldValue::Languages(vec![language]),
+            ));
+        }
+        for (role, value) in book {
+            if let Some((root, field)) = values::root_role_field(&layout, role)
+                && let Some(section) = views.0.get_mut(root)
+            {
+                field.set(section, value);
+            }
+        }
+        if let Some(style) = &settings.csl_style
+            && let Some((root, field)) = values::csl_style_field(&layout)
+            && let Some(section) = views.0.get_mut(root)
+        {
+            field.set(section, FieldValue::CslStyle(style.clone()));
+        }
+
+        // checked when the job was submitted, but the layout may have changed since
+        apply_project_values(&layout, &mut views, project_values)
+            .map_err(ImportError::InvalidProjectValues)?;
+
+        let title = values::root_role_field(&layout, FieldRole::Title)
+            .and_then(|(root, field)| match field.get(views.0.get(root)?)? {
+                FieldValue::Text(title) => Some(title.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| "Imported posts".to_string());
+
+        Ok((
+            ExportProject {
+                info: PreparedProjectInfo { title, ..info },
+                layout: layout,
+                views,
+                bibliography: Bibliography {
+                    entries: bibliography,
+                },
+            },
+            docs,
+        ))
     }
 
     /// 202 Accepted carrying a `Location` header that points at the job's status url, per RFC 7231
@@ -885,19 +1106,20 @@ mod inner {
             RenderingSettings {
                 csl_style: Some("apa".to_string()),
                 csl_language_code: None,
-                add_soft_hyphens: true,
                 template_id: Uuid::new_v4(),
                 export_formats: vec!["pdf".to_string()],
                 convert_footnotes_to_endnotes: false,
                 shift_headings_up: false,
                 convert_links: false,
                 import_author_names: true,
+                add_soft_hyphens: false,
             }
         }
 
         #[test]
         fn import_options_are_optional_and_default_to_previous_behaviour() {
             let json = serde_json::json!({
+                // ignored since soft hyphens were removed, older clients still send it
                 "add_soft_hyphens": false,
                 "template_id": Uuid::nil(),
                 "export_formats": ["pdf"],
@@ -912,7 +1134,6 @@ mod inner {
         #[test]
         fn import_options_can_be_set() {
             let json = serde_json::json!({
-                "add_soft_hyphens": false,
                 "template_id": Uuid::nil(),
                 "export_formats": ["pdf"],
                 "convert_footnotes_to_endnotes": true,
@@ -925,33 +1146,98 @@ mod inner {
             assert!(!s.import_author_names);
         }
 
-        #[test]
-        fn single_post_provides_book_metadata() {
-            let data = build_project_data(vec![imported("A post", "Jane")], &settings(), None);
-            let metadata = data.metadata.unwrap();
-            assert_eq!(metadata.title, "A post");
-            assert_eq!(data.name, "A post");
-            assert_eq!(
-                metadata.authors,
-                Some(vec![PersonUuidOrString::NameString("Jane".to_string())])
-            );
-            let project_settings = data.settings.unwrap();
-            assert_eq!(project_settings.csl_style.as_deref(), Some("apa"));
-            assert!(project_settings.add_soft_hyphens);
-            assert!(!project_settings.toc_enabled);
-            assert_eq!(data.sections.len(), 1);
+        fn info() -> PreparedProjectInfo {
+            PreparedProjectInfo {
+                id: Uuid::new_v4(),
+                title: String::new(),
+                description: None,
+                template_id: Uuid::new_v4(),
+            }
+        }
+
+        fn tree(imported: Vec<ImportedSection>) -> ExportProject {
+            let layout = crate::templates_editor::legacy_template::legacy_layout();
+            build_export_tree(info(), layout, imported, &settings(), None, &HashMap::new())
+                .unwrap()
+                .0
         }
 
         #[test]
-        fn multiple_posts_get_generic_title_and_toc() {
-            let data = build_project_data(
-                vec![imported("One", "A"), imported("Two", "B")],
+        fn single_post_provides_book_metadata() {
+            use crate::templates_editor::legacy_template::*;
+            let mut post = imported("A post", "Jane");
+            post.section.metadata.identifiers = vec![vb_exchange::projects::Identifier {
+                id: None,
+                name: "DOI".to_string(),
+                value: "10.1/post".to_string(),
+                identifier_type: IdentifierType::DOI,
+            }];
+            let data = tree(vec![post]);
+            assert_eq!(data.info.title, "A post");
+            let metadata = &data.views.0[METADATA_VIEW].values.0;
+            assert_eq!(metadata[TITLE], FieldValue::Text("A post".to_string()));
+            assert_eq!(
+                metadata[AUTHORS],
+                FieldValue::Persons(vec![PersonUuidOrString::NameString("Jane".to_string())])
+            );
+            let project_settings = &data.views.0[SETTINGS_VIEW].values.0;
+            assert_eq!(
+                project_settings[CSL_STYLE],
+                FieldValue::CslStyle("apa".to_string())
+            );
+            assert_eq!(project_settings[TOC_ENABLED], FieldValue::Bool(false));
+            // the DOI of a single post is the book's
+            assert_eq!(metadata[DOI], FieldValue::Text("10.1/post".to_string()));
+            let chapters = &data.views.0[CONTENTS_VIEW].children;
+            assert_eq!(chapters.len(), 1);
+            assert_eq!(
+                chapters[0].values.0[TITLE],
+                FieldValue::Text("A post".to_string())
+            );
+        }
+
+        #[test]
+        fn multiple_posts_get_generic_title() {
+            use crate::templates_editor::legacy_template::*;
+            let data = tree(vec![imported("One", "A"), imported("Two", "B")]);
+            assert_eq!(data.info.title, "Imported posts");
+            assert_eq!(data.views.0[CONTENTS_VIEW].children.len(), 2);
+            // several posts get a table of contents
+            assert_eq!(
+                data.views.0[SETTINGS_VIEW].values.0[TOC_ENABLED],
+                FieldValue::Bool(true)
+            );
+        }
+
+        #[test]
+        fn project_values_are_validated_and_applied_last() {
+            use crate::templates_editor::legacy_template::*;
+            let layout = legacy_layout();
+            let values: HashMap<String, FieldValues> = serde_json::from_value(serde_json::json!({
+                "metadata": {"title": {"type": "text", "value": "Own title"}}
+            }))
+            .unwrap();
+            assert_eq!(validate_project_values(&layout, &values), Ok(()));
+            let (data, _) = build_export_tree(
+                info(),
+                layout.clone(),
+                vec![imported("A post", "Jane")],
                 &settings(),
                 None,
-            );
-            assert_eq!(data.metadata.unwrap().title, "Imported posts");
-            assert!(data.settings.unwrap().toc_enabled);
-            assert_eq!(data.sections.len(), 2);
+                &values,
+            )
+            .unwrap();
+            assert_eq!(data.info.title, "Own title");
+
+            for invalid in [
+                serde_json::json!({"contents": {"title": {"type": "text", "value": "x"}}}),
+                serde_json::json!({"metadata": {"nope": {"type": "text", "value": "x"}}}),
+                serde_json::json!({"metadata": {"title": {"type": "int", "value": 1}}}),
+                serde_json::json!({"section": {}}),
+            ] {
+                let values: HashMap<String, FieldValues> = serde_json::from_value(invalid).unwrap();
+                assert!(validate_project_values(&layout, &values).is_err());
+            }
         }
 
         /// The exact request bodies from `add_render_job`'s doc comment, parsed to catch drift
@@ -964,7 +1250,6 @@ mod inner {
               "rendering_settings": {
                 "csl_style": "din-1505-2",
                 "csl_language_code": "de-DE",
-                "add_soft_hyphens": true,
                 "template_id": "3fa85f64-5717-4562-b3fc-2c963f66afa6",
                 "export_formats": ["pdf", "epub"],
                 "convert_footnotes_to_endnotes": false,
@@ -1015,7 +1300,6 @@ mod inner {
                 r#"{
               "data_source": { "WordPressByURL": "https://example.org/2024/01/01/my-post/" },
               "rendering_settings": {
-                "add_soft_hyphens": false,
                 "template_id": "3fa85f64-5717-4562-b3fc-2c963f66afa6",
                 "export_formats": ["pdf"]
               }
@@ -1095,7 +1379,6 @@ mod inner {
                 instance_url: "https://example.org".to_string(),
                 project_cache_time: 0,
                 data_path,
-                database_url: "".to_string(),
                 database_max_connections: 1,
                 file_lock_timeout: 0,
                 backup_to_file_interval: 0,
@@ -1103,36 +1386,13 @@ mod inner {
                 max_import_threads: 1,
                 max_external_rendering_jobs: 1,
                 external_rendering_result_validity: 3600,
-                rendering_server_timeout: 0,
-                rendering_server_connect_timeout: 0,
-                rendering_preprocessing_timeout: 0,
                 import_timeout: 5,
-                zotero_translation_server: "".to_string(),
                 export_servers: vec![ExportServer {
                     hostname: "".to_string(),
                     port: 0,
                     domain_name: "".to_string(),
                 }],
-                ca_cert_path: "".to_string(),
-                client_cert_path: "".to_string(),
-                client_key_path: "".to_string(),
-                revocation_list_path: "".to_string(),
-                version: "test".to_string(),
-                max_login_attempts: 5,
-                public_registration: false,
-                lockout_window_minutes: 15,
-                smtp_connection_url: "".to_string(),
-                mail_from_address: "".to_string(),
-                smtp_pool_min_idle: 0,
-                smtp_pool_max_size: 0,
-                smtp_pool_idle_timeout: 0,
-                mail_max_retries: 0,
-                mail_base_retry_delay_seconds: 0,
-                email_verification_validity_hours: 24,
-                email_verification_resend_cooldown_minutes: 1,
-                min_password_length: 8,
-                zotero_translation_timeout: 2,
-                import_media_download_timeout: 30,
+                ..crate::session::login::integration_tests::test_settings()
             }
         }
 
@@ -1196,6 +1456,7 @@ mod inner {
                 pool.clone(),
                 csl_data,
                 Arc::new(client_config),
+                Arc::default(),
             );
             let external_manager =
                 ExternalRenderManager::init(settings.clone(), pool.clone(), rendering_manager);
@@ -1243,7 +1504,6 @@ mod inner {
                 "job_id": job_id,
                 "data_source": { "WordPressByURL": "https://example.org/2024/01/01/my-post/" },
                 "rendering_settings": {
-                    "add_soft_hyphens": false,
                     "template_id": template_id,
                     "export_formats": ["pdf"]
                 }
@@ -1279,6 +1539,36 @@ mod inner {
             assert_eq!(
                 body,
                 serde_json::json!({"job_id": job_id, "status": "Pending"})
+            );
+
+            let _ = std::fs::remove_dir_all(&data_dir);
+            Ok(())
+        }
+
+        #[sqlx::test]
+        async fn soft_hyphens_are_refused_instead_of_ignored(pool: PgPool) -> sqlx::Result<()> {
+            let data_dir = isolated_data_dir();
+            let settings = test_settings(data_dir.to_string_lossy().to_string());
+            let (_, api_key) = seed_api_key(&pool).await;
+            let template_id = seed_template(&pool).await;
+            let client = test_client(pool, settings).await;
+
+            let mut body = minimal_request_body(Uuid::new_v4(), template_id);
+            body["rendering_settings"]["add_soft_hyphens"] = serde_json::json!(true);
+            let response = client
+                .post("/api/v1/rendering_jobs")
+                .header(rocket::http::ContentType::JSON)
+                .header(Header::new("X-API-KEY", api_key))
+                .body(body.to_string())
+                .dispatch()
+                .await;
+            assert_ne!(response.status(), Status::Accepted);
+            assert!(
+                response
+                    .into_string()
+                    .await
+                    .unwrap()
+                    .contains("add_soft_hyphens")
             );
 
             let _ = std::fs::remove_dir_all(&data_dir);
@@ -1538,7 +1828,6 @@ pub use inner::*;
 ///   "rendering_settings": {
 ///     "csl_style": "din-1505-2",
 ///     "csl_language_code": "de-DE",
-///     "add_soft_hyphens": true,
 ///     "template_id": "3fa85f64-5717-4562-b3fc-2c963f66afa6",
 ///     "export_formats": ["pdf", "epub"],
 ///     "convert_footnotes_to_endnotes": false,
@@ -1585,7 +1874,6 @@ pub use inner::*;
 /// {
 ///   "data_source": { "WordPressByURL": "https://example.org/2024/01/01/my-post/" },
 ///   "rendering_settings": {
-///     "add_soft_hyphens": false,
 ///     "template_id": "3fa85f64-5717-4562-b3fc-2c963f66afa6",
 ///     "export_formats": ["pdf"]
 ///   }

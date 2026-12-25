@@ -1,8 +1,10 @@
-use crate::db::repositories::{bibliography, projects, sections, templates};
-use crate::export::preprocessing::prepare_project;
+use crate::db::repositories::{bibliography, projects, templates};
+use crate::export::preprocessing::project::{
+    DocSource, ExportProject, PrepareContext, prepare_project,
+};
 use crate::export::zip::create_zip_from_bytes;
+use crate::projects::collab::CollabManager;
 use crate::settings::{ExportServer, Settings};
-use crate::storage::project_storage::ProjectData;
 use crate::utils::csl::CslData;
 use crate::utils::timeout::{limit_from_seconds, with_timeout};
 use serde::{Deserialize, Serialize};
@@ -17,13 +19,13 @@ use tokio_rustls::rustls::pki_types::ServerName;
 use tokio_rustls::{TlsConnector, TlsStream};
 use vb_exchange::export_formats::ExportFormat;
 use vb_exchange::{
-    CommunicationError, FilesOnMemoryOrHarddrive, Message, RenderingError, RenderingRequest,
+    CommunicationError, FilesOnMemoryOrHarddrive, Message, RenderingError, RenderingRequestV2,
     RenderingStatus, TemplateContents, TemplateDataResult, read_message, send_message,
 };
 
 #[derive(Default, Serialize, Deserialize)]
 /// Unprepared Rendering Request, send by User.
-/// Gets prepared & converted to a [vb_exchange::RenderingRequest]
+/// Gets prepared & converted to a [vb_exchange::RenderingRequestV2]
 pub struct LocalRenderingRequest {
     /// Randomly generated uuid
     pub request_id: uuid::Uuid,
@@ -42,8 +44,10 @@ pub struct LocalRenderingRequest {
 pub struct RenderingJob {
     /// Id under which status updates are stored in [`RenderingManager::requests_archive`]
     pub request_id: uuid::Uuid,
-    /// The project to render. `template_id` must reference an existing template.
-    pub project_data: ProjectData,
+    /// The project to render. `info.template_id` must reference an existing template.
+    pub project: ExportProject,
+    /// The contents of the project's block editors
+    pub docs: DocSource,
     /// Directory containing the files uploaded to the project
     pub uploads_dir: PathBuf,
     /// list of section ids to be prepared, or None if all should be prepared
@@ -79,6 +83,14 @@ fn unique_file_name(
     candidate
 }
 
+/// A rendering request in [`RenderingManager::requests_archive`]
+pub struct ArchivedRequest {
+    /// The project of a request created by a user, to check the access to its status and
+    /// result. `None` for external rendering jobs.
+    pub project_id: Option<uuid::Uuid>,
+    pub status: RenderingStatus,
+}
+
 /// Coordinates local preparation and remote rendering of projects: owns the queue of
 /// pending [`LocalRenderingRequest`]s, tracks their status, and dispatches them to
 /// rendering servers over TLS.
@@ -89,8 +101,8 @@ pub struct RenderingManager {
     pub pool: sqlx::PgPool,
     /// Loaded Citation Style Language (CSL) data, including available locales and styles.
     pub csl_data: Arc<CslData>,
-    /// Archive of rendering requests, storing their UUIDs with corresponding rendering status
-    pub requests_archive: RwLock<HashMap<uuid::Uuid, RenderingStatus>>,
+    /// Archive of rendering requests by their id, see [`ArchivedRequest`]
+    pub requests_archive: RwLock<HashMap<uuid::Uuid, ArchivedRequest>>,
     /// Queue of rendering requests, storing each local rendering request in the order they are to be processed.
     pub rendering_queue: RwLock<VecDeque<LocalRenderingRequest>>,
     /// Atomic counter managing round-robin selection of the next rendering server to be used for distributing rendering tasks.
@@ -101,9 +113,19 @@ pub struct RenderingManager {
     /// shared by both the internal queue and [`Self::prepare_and_send`] callers outside of it (e.g.
     /// external rendering jobs), so `max_connections_to_rendering_server` is enforced globally.
     pub slots: Arc<Semaphore>,
+    /// Tells the open editors of a project about sections created before rendering
+    pub collab: Arc<CollabManager>,
 }
 
 impl RenderingManager {
+    /// Updates the status of an archived request, keeping its project. Requests no longer in
+    /// the archive stay out of it.
+    pub fn set_status(&self, request_id: uuid::Uuid, status: RenderingStatus) {
+        if let Some(request) = self.requests_archive.write().unwrap().get_mut(&request_id) {
+            request.status = status;
+        }
+    }
+
     /// Creates a new `RenderingManager` and spawns a background task that continuously
     /// polls the rendering queue and dispatches queued requests to a rendering server
     /// (up to `max_connections_to_rendering_server` concurrent tasks). Returns a shared
@@ -113,6 +135,7 @@ impl RenderingManager {
         pool: sqlx::PgPool,
         csl_data: Arc<CslData>,
         client_config: Arc<ClientConfig>,
+        collab: Arc<CollabManager>,
     ) -> Arc<RenderingManager> {
         let rendering_manager = RenderingManager {
             settings: settings.clone(),
@@ -125,6 +148,7 @@ impl RenderingManager {
             slots: Arc::new(Semaphore::new(
                 settings.max_connections_to_rendering_server as usize,
             )),
+            collab,
         };
 
         let rendering_manager = Arc::new(rendering_manager);
@@ -156,14 +180,8 @@ impl RenderingManager {
                         debug!("Found a new rendering request.");
 
                         // Update status
-                        if let Some(status) = rendering_manager_cpy
-                            .requests_archive
-                            .write()
-                            .unwrap()
-                            .get_mut(&request.request_id)
-                        {
-                            *status = RenderingStatus::PreparingOnLocal
-                        }
+                        rendering_manager_cpy
+                            .set_status(request.request_id, RenderingStatus::PreparingOnLocal);
 
                         let request_id_cpy = request.request_id;
 
@@ -183,14 +201,8 @@ impl RenderingManager {
                                 Err(e) => {
                                     error!("Couldn't render project: {:?}", e);
                                     // Update status:
-                                    if let Some(status) = rendering_manager_cpy2
-                                        .requests_archive
-                                        .write()
-                                        .unwrap()
-                                        .get_mut(&request_id_cpy)
-                                    {
-                                        *status = RenderingStatus::Failed(e)
-                                    }
+                                    rendering_manager_cpy2
+                                        .set_status(request_id_cpy, RenderingStatus::Failed(e));
                                 }
                             }
                         });
@@ -211,54 +223,60 @@ impl RenderingManager {
     ) -> Result<(), RenderingError> {
         let pool = &rendering_manager.pool;
 
-        let title = projects::get_title(pool, request.project_id)
-            .await
-            .map_err(|_| RenderingError::ProjectNotFound)?;
-        let description = projects::get_description(pool, request.project_id)
-            .await
-            .map_err(|_| RenderingError::ProjectNotFound)?;
+        let not_found = |_| RenderingError::ProjectNotFound;
+        let (title, description, template_id, bibliography) = tokio::try_join!(
+            async {
+                projects::get_title(pool, request.project_id)
+                    .await
+                    .map_err(not_found)
+            },
+            async {
+                projects::get_description(pool, request.project_id)
+                    .await
+                    .map_err(not_found)
+            },
+            async {
+                projects::get_usable_template_id(pool, request.project_id)
+                    .await
+                    .map_err(not_found)
+            },
+            async {
+                bibliography::get_all_for_project(pool, request.project_id)
+                    .await
+                    .map_err(not_found)
+            },
+        )?;
         // Only a template of the project's own team is rendered with
-        let template_id = projects::get_usable_template_id(pool, request.project_id)
-            .await
-            .map_err(|_| RenderingError::ProjectNotFound)?
-            .ok_or(RenderingError::TemplateNotFound)?;
-        let metadata = projects::get_metadata(pool, request.project_id)
-            .await
-            .map_err(|_| RenderingError::ProjectNotFound)?;
-        let settings = projects::get_settings(pool, request.project_id)
-            .await
-            .map_err(|_| RenderingError::ProjectNotFound)?;
-        let project_sections = sections::get_tree_for_project_with_content(
-            pool,
-            &rendering_manager.settings,
-            request.project_id,
-        )
-        .await
-        .map_err(|_| RenderingError::ProjectNotFound)?;
-        let bib = bibliography::get_all_for_project(pool, request.project_id)
+        let template_id = template_id.ok_or(RenderingError::TemplateNotFound)?;
+        // sections the layout requires but the project lacks yet are created first
+        let (layout, views) = rendering_manager
+            .collab
+            .reconcile(pool, request.project_id, None)
             .await
             .map_err(|_| RenderingError::ProjectNotFound)?;
 
-        let project_data: ProjectData = ProjectData {
-            name: title,
-            description,
-            template_id,
-            last_interaction: 0,
-            metadata: Some(metadata),
-            settings: Some(settings),
-            sections: project_sections,
-            bibliography: bib,
+        let project = ExportProject {
+            info: vb_exchange::projects::PreparedProjectInfo {
+                id: request.project_id,
+                title,
+                description,
+                template_id,
+            },
+            layout,
+            views,
+            bibliography,
         };
 
-        let uploads_dir = PathBuf::from(format!(
-            "{}/projects/{}/uploads",
-            rendering_manager.settings.data_path, request.project_id
-        ));
+        let uploads_dir = rendering_manager
+            .settings
+            .project_uploads_dir(request.project_id);
+        let docs = DocSource::Files(Box::new(rendering_manager.settings.clone()));
         Self::prepare_and_send(
             rendering_manager,
             RenderingJob {
                 request_id: request.request_id,
-                project_data,
+                project,
+                docs,
                 uploads_dir,
                 sections: request.sections,
                 export_formats: request.export_formats,
@@ -269,7 +287,7 @@ impl RenderingManager {
         .await
     }
 
-    /// Prepares `job.project_data` for rendering, packs its uploads, sends everything to the next
+    /// Prepares `job.project` for rendering, packs its uploads, sends everything to the next
     /// available rendering server and waits until the rendering finished or failed.
     ///
     /// Status updates and the final result are stored in `requests_archive` under `job.request_id`.
@@ -277,17 +295,19 @@ impl RenderingManager {
         rendering_manager: Arc<RenderingManager>,
         job: RenderingJob,
     ) -> Result<(), RenderingError> {
-        let template_id = job.project_data.template_id;
-        let project_data = job.project_data;
+        let template_id = job.project.info.template_id;
 
         // Get current version id of the template
-        let template_version_id = match templates::get(&rendering_manager.pool, template_id).await {
-            Ok(template) => template.version,
-            Err(_) => return Err(RenderingError::TemplateNotFound),
-        };
+        let template_version_id =
+            match templates::version(&rendering_manager.pool, template_id).await {
+                Ok(Some(version)) => version,
+                _ => return Err(RenderingError::TemplateNotFound),
+            };
 
         let RenderingJob {
             request_id,
+            project,
+            docs,
             uploads_dir,
             sections,
             export_formats,
@@ -300,14 +320,23 @@ impl RenderingManager {
         let preprocessing_timeout = rendering_manager.settings.rendering_preprocessing_timeout;
         let preprocessing = async {
             let prepared_project = prepare_project(
-                project_data,
-                rendering_manager.pool.clone(),
-                rendering_manager.csl_data.clone(),
-                sections,
-                &uploads_dir,
-                &persons,
+                project,
+                &PrepareContext {
+                    pool: &rendering_manager.pool,
+                    csl_data: &rendering_manager.csl_data,
+                    docs: &docs,
+                    uploads_dir: &uploads_dir,
+                    in_memory_persons: &persons,
+                    filter: sections.as_deref(),
+                },
             )
-            .await?;
+            .await;
+            for warning in &prepared_project.warnings {
+                debug!("Rendering request {request_id}: {warning}");
+            }
+            let context = serde_json::to_string(&prepared_project).map_err(|e| {
+                RenderingError::Other(format!("Couldn't serialize the project: {e}"))
+            })?;
 
             // Check if upload directory exists:
             let uploads = if uploads_dir.exists() {
@@ -319,9 +348,9 @@ impl RenderingManager {
             } else {
                 Vec::new()
             };
-            Ok::<_, RenderingError>((prepared_project, uploads))
+            Ok::<_, RenderingError>((context, uploads))
         };
-        let (prepared_project, uploads) =
+        let (context, uploads) =
             with_timeout(limit_from_seconds(preprocessing_timeout), preprocessing)
                 .await
                 .map_err(|_| {
@@ -335,9 +364,9 @@ impl RenderingManager {
                     ))
                 })??;
 
-        let request = RenderingRequest {
+        let request = RenderingRequestV2 {
             request_id,
-            prepared_project,
+            context,
             project_uploaded_files: FilesOnMemoryOrHarddrive::Memory(uploads),
             template_id,
             template_version_id,
@@ -345,14 +374,7 @@ impl RenderingManager {
         };
 
         // Update status
-        if let Some(status) = rendering_manager
-            .requests_archive
-            .write()
-            .unwrap()
-            .get_mut(&request.request_id)
-        {
-            *status = RenderingStatus::PreparedOnLocal
-        }
+        rendering_manager.set_status(request.request_id, RenderingStatus::PreparedOnLocal);
 
         // Send to server
         let num_of_rendering_servers = rendering_manager.settings.export_servers.len();
@@ -491,25 +513,21 @@ impl RenderingManager {
     }
     async fn send_to_server(
         mut tls_stream: TlsStream<TcpStream>,
-        request: RenderingRequest,
+        request: RenderingRequestV2,
         rendering_manager: Arc<RenderingManager>,
         result_dir: Option<PathBuf>,
     ) -> Result<(), RenderingError> {
         let request_id = request.request_id;
-        if let Err(_) = send_message(&mut tls_stream, Message::RenderingRequest(request)).await {
+        if send_message(&mut tls_stream, Message::RenderingRequestV2(request))
+            .await
+            .is_err()
+        {
             return Err(RenderingError::CommunicationError);
         }
         debug!("Request sent to server.");
 
         // Update status
-        if let Some(status) = rendering_manager
-            .requests_archive
-            .write()
-            .unwrap()
-            .get_mut(&request_id)
-        {
-            *status = RenderingStatus::SendToRenderingServer
-        }
+        rendering_manager.set_status(request_id, RenderingStatus::SendToRenderingServer);
         // From here we get new status updates from the rendering server
 
         loop {
@@ -522,14 +540,8 @@ impl RenderingManager {
                             req.template_id, req.template_version_id
                         );
                         // Update status
-                        if let Some(status) = rendering_manager
-                            .requests_archive
-                            .write()
-                            .unwrap()
-                            .get_mut(&request_id)
-                        {
-                            *status = RenderingStatus::TransmittingTemplate
-                        }
+                        rendering_manager
+                            .set_status(request_id, RenderingStatus::TransmittingTemplate);
 
                         let template_files = match TemplateContents::from_path(
                             rendering_manager.settings.template_dir(req.template_id),
@@ -566,8 +578,9 @@ impl RenderingManager {
                             export_formats,
                         };
 
-                        if let Err(_) =
-                            send_message(&mut tls_stream, Message::TemplateDataResult(data)).await
+                        if send_message(&mut tls_stream, Message::TemplateDataResult(data))
+                            .await
+                            .is_err()
                         {
                             return Err(RenderingError::CommunicationError);
                         }
@@ -616,45 +629,31 @@ impl RenderingManager {
                                     match task {
                                         Ok(res) => match res {
                                             Ok(_) => {
-                                                rendering_manager
-                                                    .requests_archive
-                                                    .write()
-                                                    .unwrap()
-                                                    .insert(
-                                                        request_id,
-                                                        RenderingStatus::SavedOnLocal(
-                                                            res_path, res_dir,
-                                                        ),
-                                                    );
+                                                rendering_manager.set_status(
+                                                    request_id,
+                                                    RenderingStatus::SavedOnLocal(
+                                                        res_path, res_dir,
+                                                    ),
+                                                );
                                             }
                                             Err(e) => {
                                                 error!("IO error creating result zip: {}", e);
-                                                rendering_manager
-                                                    .requests_archive
-                                                    .write()
-                                                    .unwrap()
-                                                    .insert(
-                                                        request_id,
-                                                        RenderingStatus::Failed(
-                                                            RenderingError::Other(
-                                                                "IO Error".to_string(),
-                                                            ),
-                                                        ),
-                                                    );
+                                                rendering_manager.set_status(
+                                                    request_id,
+                                                    RenderingStatus::Failed(RenderingError::Other(
+                                                        "IO Error".to_string(),
+                                                    )),
+                                                );
                                             }
                                         },
                                         Err(e) => {
                                             error!("Join error: {}", e);
-                                            rendering_manager
-                                                .requests_archive
-                                                .write()
-                                                .unwrap()
-                                                .insert(
-                                                    request_id,
-                                                    RenderingStatus::Failed(RenderingError::Other(
-                                                        "Join Error".to_string(),
-                                                    )),
-                                                );
+                                            rendering_manager.set_status(
+                                                request_id,
+                                                RenderingStatus::Failed(RenderingError::Other(
+                                                    "Join Error".to_string(),
+                                                )),
+                                            );
                                         }
                                     }
                                 } else if individual_files_only && !res.files.is_empty() {
@@ -684,11 +683,7 @@ impl RenderingManager {
                                             RenderingStatus::Failed(RenderingError::NoResultFiles)
                                         }
                                     };
-                                    rendering_manager
-                                        .requests_archive
-                                        .write()
-                                        .unwrap()
-                                        .insert(request_id, status);
+                                    rendering_manager.set_status(request_id, status);
                                 } else if let Some(file) = res.files.pop() {
                                     let file_path = res_dir.join(file.name);
                                     if let Err(e) = tokio::fs::write(&file_path, file.content).await
@@ -698,12 +693,12 @@ impl RenderingManager {
                                             "Couldn't save rendering output.".to_string(),
                                         ));
                                     }
-                                    rendering_manager.requests_archive.write().unwrap().insert(
+                                    rendering_manager.set_status(
                                         request_id,
                                         RenderingStatus::SavedOnLocal(file_path, res_dir),
                                     );
                                 } else {
-                                    rendering_manager.requests_archive.write().unwrap().insert(
+                                    rendering_manager.set_status(
                                         request_id,
                                         RenderingStatus::Failed(RenderingError::NoResultFiles),
                                     );
@@ -713,19 +708,12 @@ impl RenderingManager {
                             RenderingStatus::Failed(e) => {
                                 // Failed, update status and return
                                 rendering_manager
-                                    .requests_archive
-                                    .write()
-                                    .unwrap()
-                                    .insert(request_id, RenderingStatus::Failed(e.clone()));
+                                    .set_status(request_id, RenderingStatus::Failed(e.clone()));
                                 return Err(e);
                             }
                             _ => {
                                 // Update status
-                                rendering_manager
-                                    .requests_archive
-                                    .write()
-                                    .unwrap()
-                                    .insert(request_id, status);
+                                rendering_manager.set_status(request_id, status);
                             }
                         }
                     }

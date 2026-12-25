@@ -1,7 +1,7 @@
-use crate::export::rendering_manager::{LocalRenderingRequest, RenderingManager};
+use crate::export::rendering_manager::{ArchivedRequest, LocalRenderingRequest, RenderingManager};
 use crate::session::session_guard::Session;
 use crate::templates_editor::api::safe_path_combine;
-use crate::utils::api_helpers::{APIResult, ApiErrorType};
+use crate::utils::api_helpers::{APIResult, ApiError, ApiErrorType};
 use rocket::State;
 use rocket::fs::NamedFile;
 use rocket::http::Status;
@@ -26,17 +26,20 @@ pub struct NewLocalRenderingRequest {
 ///
 /// Returns the [uuid::Uuid] of the created rendering request
 #[post("/api/export/request", data = "<request>")]
-pub fn add_local_rendering_request(
-    _session: Session,
+pub async fn add_local_rendering_request(
+    session: Session,
+    pool: &State<sqlx::PgPool>,
     rendering_manager: &State<Arc<RenderingManager>>,
     request: Json<NewLocalRenderingRequest>,
 ) -> APIResult<uuid::Uuid> {
     let rendering_manager = Arc::clone(rendering_manager.inner());
     let request = request.into_inner();
+    crate::permissions::check_project(pool.inner(), session.user_id, request.project_id).await?;
 
     // Generate request id
     let request_id = uuid::Uuid::new_v4();
 
+    let project_id = request.project_id;
     let request = LocalRenderingRequest {
         request_id,
         project_id: request.project_id,
@@ -49,11 +52,13 @@ pub fn add_local_rendering_request(
         .write()
         .unwrap()
         .push_back(request);
-    rendering_manager
-        .requests_archive
-        .write()
-        .unwrap()
-        .insert(request_id, RenderingStatus::QueuedOnLocal);
+    rendering_manager.requests_archive.write().unwrap().insert(
+        request_id,
+        ArchivedRequest {
+            project_id: Some(project_id),
+            status: RenderingStatus::QueuedOnLocal,
+        },
+    );
 
     Ok(request_id.into())
 }
@@ -104,20 +109,23 @@ impl From<&RenderingStatus> for APIRenderingStatus {
 /// GET /api/export/request/<request_id>/status
 /// Get the status of the request
 #[get("/api/export/request/<request_id>/status")]
-pub fn get_request_status(
-    _session: Session,
+pub async fn get_request_status(
+    session: Session,
     request_id: &str,
+    pool: &State<sqlx::PgPool>,
     rendering_manager: &State<Arc<RenderingManager>>,
 ) -> APIResult<APIRenderingStatus> {
     let request_id = uuid::Uuid::parse_str(request_id)?;
 
     let rendering_manager = Arc::clone(rendering_manager);
+    check_request_access(pool, &rendering_manager, session.user_id, request_id).await?;
 
     let status = match rendering_manager
         .requests_archive
         .read()
         .unwrap()
         .get(&request_id)
+        .map(|request| &request.status)
     {
         Some(status) => APIRenderingStatus::from(status),
         None => return Err(ApiErrorType::ResourceNotFound("rendering_request".to_string()).into()),
@@ -130,9 +138,10 @@ pub fn get_request_status(
 /// Get a specific file from the rendering result
 #[get("/export/<request_id>/<filename>")]
 pub async fn get_request_result_specific_file(
-    _session: Session,
+    session: Session,
     request_id: &str,
     filename: &str,
+    pool: &State<sqlx::PgPool>,
     rendering_manager: &State<Arc<RenderingManager>>,
 ) -> Result<NamedFile, Status> {
     let request_id = match uuid::Uuid::parse_str(request_id) {
@@ -142,12 +151,19 @@ pub async fn get_request_result_specific_file(
 
     // Find out if rendering request exists, is finished and where result file is
     let rendering_manager = Arc::clone(rendering_manager);
+    if check_request_access(pool, &rendering_manager, session.user_id, request_id)
+        .await
+        .is_err()
+    {
+        return Err(Status::NotFound);
+    }
 
     let path = match rendering_manager
         .requests_archive
         .read()
         .unwrap()
         .get(&request_id)
+        .map(|request| &request.status)
     {
         Some(status) => match status {
             RenderingStatus::SavedOnLocal(_, folder_path) => folder_path.clone(),
@@ -173,8 +189,9 @@ pub async fn get_request_result_specific_file(
 /// Get the export result file
 #[get("/export/<request_id>")]
 pub async fn get_request_result(
-    _session: Session,
+    session: Session,
     request_id: &str,
+    pool: &State<sqlx::PgPool>,
     rendering_manager: &State<Arc<RenderingManager>>,
 ) -> Result<NamedFile, Status> {
     let request_id = match uuid::Uuid::parse_str(request_id) {
@@ -184,12 +201,19 @@ pub async fn get_request_result(
 
     // Find out if rendering request exists, is finished and where result file is
     let rendering_manager = Arc::clone(rendering_manager);
+    if check_request_access(pool, &rendering_manager, session.user_id, request_id)
+        .await
+        .is_err()
+    {
+        return Err(Status::NotFound);
+    }
 
     let path = match rendering_manager
         .requests_archive
         .read()
         .unwrap()
         .get(&request_id)
+        .map(|request| &request.status)
     {
         Some(status) => match status {
             RenderingStatus::SavedOnLocal(path, _) => path.clone(),
@@ -204,4 +228,26 @@ pub async fn get_request_result(
             Err(Status::NotFound) //TODO: delete request entry
         }
     }
+}
+
+/// Checks that `user_id` may access the project of the local rendering request `request_id`.
+/// Requests of other projects, external rendering jobs and unknown ids are answered as not found.
+async fn check_request_access(
+    pool: &sqlx::PgPool,
+    rendering_manager: &RenderingManager,
+    user_id: uuid::Uuid,
+    request_id: uuid::Uuid,
+) -> Result<(), ApiError> {
+    let project_id = rendering_manager
+        .requests_archive
+        .read()
+        .unwrap()
+        .get(&request_id)
+        .and_then(|request| request.project_id)
+        .ok_or_else(|| {
+            ApiError::from(ApiErrorType::ResourceNotFound(
+                "rendering_request".to_string(),
+            ))
+        })?;
+    crate::permissions::check_project(pool, user_id, project_id).await
 }

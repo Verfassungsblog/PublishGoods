@@ -10,8 +10,8 @@ build = "build.rs"
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [dependencies]
-vb-exchange = {git = "https://github.com/Verfassungsblog/PublishGoods-Exchange-Lib", tag="2026.11.16.3", features = ["sqlx"]}
 #vb-exchange = {path = "/home/anghenfil/RustroverProjects/Verfassungsbooks-Exchange-Lib/", features = ["sqlx"]}
+vb-exchange = {git = "https://github.com/Verfassungsblog/PublishGoods-Exchange-Lib", tag="2026.12.19.2", features = ["sqlx"]}
 rocket = { version = "=0.5.2", features = ["secrets", "json", "tls"] }
 dotenvy = "0.15"
 config = "0.15"
@@ -20,7 +20,7 @@ serde_json = { version = "1.0", features = ["raw_value"] }
 rand = "0.10.2"
 rocket_dyn_templates = { version = "=0.2.0", features = ["handlebars"] }
 argon2 = "0.5.2"
-uuid = { version = "1.6.1", features = ["serde", "v4"] }
+uuid = { version = "1.6.1", features = ["serde", "v4", "v5"] }
 chrono = { version = "0.4.31", features = ["serde"] }
 bincode = { version = "2.0.0-rc.3", features = ["serde"] }
 tokio = { version = "1.35.0", features = ["full"] }
@@ -28,7 +28,7 @@ async-trait = "0.1.74"
 reqwest = { version = "0.13.2", features=["json", "query"] }
 serde_with = "3.6"
 regex = "1.10.3"
-hyphenation = {version = "0.8.4", features = ["embed_all"]}
+strum = { version = "0.27", features = ["derive"] }
 image = "0.24.9"
 base64 = "0.22.0"
 pandoc = "0.8"
@@ -46,7 +46,8 @@ futures = "0.3.31"
 html5ever = "0.38.0"
 markup5ever = "0.38.0"
 markup5ever_rcdom = "0.38.0"
-git2 = { version = "0.21", default-features = false }
+git2 = { version = "0.21", default-features = false, features = ["ssh", "https", "vendored-libgit2"] }
+ssh-key = { version = "0.6", default-features = false, features = ["ed25519", "rand_core", "getrandom", "std"] }
 dashmap = {version = "6.1", features = ["serde"] }
 yrs = "0.25.0"
 ws = { package = "rocket_ws", version = "0.1.1" }

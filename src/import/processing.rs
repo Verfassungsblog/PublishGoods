@@ -18,7 +18,9 @@ use crate::import::language_detection::{detect_language_for_blocks, detect_langu
 use crate::import::link_converter;
 use crate::import::wordpress::{
     Post, PostDataType, WordpressAPI, WordpressAPIContext, WordpressAPIError, WpAuthorIds, WpBio,
+    WpFields,
 };
+use crate::projects::collab::{CollabManager, ServerMsg};
 use crate::settings::Settings;
 use crate::storage::BibEntryV3;
 use crate::storage::project_storage::current::{BibEntryOrFolder, PersonUuidOrString};
@@ -26,6 +28,11 @@ use crate::storage::project_storage::sections::content::current::BlockData;
 use crate::storage::project_storage::sections::content::current::NewContentBlock;
 use crate::storage::project_storage::sections::migration::convert_contentblocks_to_yrs;
 use crate::storage::project_storage::sections::{Section, SectionMetadata};
+use crate::templates_editor::template::{
+    CUSTOM_FIELD_KEY, CUSTOM_FIELD_VALUE, FieldRole, FieldValue, FieldValues, ProjectViews,
+    TemplateLayout,
+};
+use crate::templates_editor::values;
 use crate::utils::dedup::dedup_vec;
 use crate::utils::timeout::{limit_from_seconds, with_timeout};
 use log::{debug, error, warn};
@@ -35,7 +42,7 @@ use rocket::http::ContentType;
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncReadExt;
 use tokio::task::spawn_blocking;
-use vb_exchange::projects::{Biography, Identifier, IdentifierType, Person, PersonScope};
+use vb_exchange::projects::{Biography, Identifier, IdentifierType, Keyword, Person, PersonScope};
 use yrs::{ReadTxn, StateVector, Transact};
 
 /// Where imported media files are stored and how content references them.
@@ -51,10 +58,7 @@ impl MediaStore {
     /// The uploads directory of a project in the project storage.
     pub fn for_project(settings: &Settings, project_id: uuid::Uuid) -> Self {
         MediaStore {
-            dir: PathBuf::from(format!(
-                "{}/projects/{}/uploads",
-                settings.data_path, project_id
-            )),
+            dir: settings.project_uploads_dir(project_id),
             url_prefix: format!("/api/projects/{}/uploads", project_id),
         }
     }
@@ -99,6 +103,8 @@ pub struct ImportProcessor {
     settings: Settings,
     /// Postgres connection pool
     pool: sqlx::PgPool,
+    /// Tells the open editors of a project about imported sections
+    collab: Arc<CollabManager>,
     /// Queue of import jobs that are still waiting for a worker thread
     pub job_queue: RwLock<VecDeque<ImportJob>>,
     /// HashMap with information about jobs currently running or finished/failed
@@ -154,8 +160,14 @@ pub enum ImportError {
     ProjectNotFound,
     /// A database error occurred while persisting imported content
     DatabaseError(String),
+    /// The layout of the project has no section that may contain imported content (a view with
+    /// the `Content` role)
+    NoImportTarget,
     /// The import took longer than the configured `import_timeout`
     Timeout,
+    /// Values given for the project (of an external rendering job) don't fit the layout of its
+    /// template
+    InvalidProjectValues(String),
 }
 
 impl From<WordpressAPIError> for ImportError {
@@ -170,6 +182,23 @@ impl From<crate::db::repositories::DbError> for ImportError {
     }
 }
 
+/// Where imported sections are stored: below `parent_section_id` in the project, or below the
+/// default target of its layout (see [`import_target`])
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ImportDestination {
+    pub project_id: uuid::Uuid,
+    pub parent_section_id: Option<uuid::Uuid>,
+}
+
+impl From<uuid::Uuid> for ImportDestination {
+    fn from(project_id: uuid::Uuid) -> Self {
+        ImportDestination {
+            project_id,
+            parent_section_id: None,
+        }
+    }
+}
+
 /// Represents a import job with settings and an ['ImportJobData'] variant.
 #[derive(Debug)]
 pub struct ImportJob {
@@ -177,6 +206,8 @@ pub struct ImportJob {
     pub id: uuid::Uuid,
     /// ID of the project to import into
     pub project_id: uuid::Uuid,
+    /// Section to add the imported sections to, the default target of the layout if `None`
+    pub parent_section_id: Option<uuid::Uuid>,
     /// Whether we should convert all footnotes to endnotes
     pub convert_footnotes_to_endnotes: bool,
     /// Whether we should shift all headings up 1 level (h2 becomes h1)
@@ -312,17 +343,26 @@ impl ImportProcessor {
     /// they become available in the queue.
     /// Creates an `ImportProcessor` without starting the background worker. Useful for
     /// importing content into memory via the `fetch_*` functions.
-    pub fn new(settings: Settings, pool: sqlx::PgPool) -> ImportProcessor {
+    pub fn new(
+        settings: Settings,
+        pool: sqlx::PgPool,
+        collab: Arc<CollabManager>,
+    ) -> ImportProcessor {
         ImportProcessor {
             settings,
             pool,
+            collab,
             job_queue: RwLock::new(VecDeque::new()),
             job_archive: RwLock::new(HashMap::new()),
         }
     }
 
-    pub fn start(settings: Settings, pool: sqlx::PgPool) -> Arc<ImportProcessor> {
-        let processor = Arc::new(ImportProcessor::new(settings, pool));
+    pub fn start(
+        settings: Settings,
+        pool: sqlx::PgPool,
+        collab: Arc<CollabManager>,
+    ) -> Arc<ImportProcessor> {
+        let processor = Arc::new(ImportProcessor::new(settings, pool, collab));
 
         let processor_clone = processor.clone();
         tokio::spawn(async move {
@@ -423,6 +463,19 @@ impl ImportProcessor {
             _ => unreachable!(),
         };
 
+        let destination = match self
+            .resolve_destination(ImportDestination {
+                project_id: job.project_id,
+                parent_section_id: job.parent_section_id,
+            })
+            .await
+        {
+            Ok(destination) => destination,
+            Err(e) => {
+                self.update_import_status(&job.id, ImportStatus::Failed(e));
+                return;
+            }
+        };
         let total_num = job_data.len();
         for (num, link) in job_data.iter().enumerate() {
             debug!("Importing wordpress URL: {}", link);
@@ -434,7 +487,7 @@ impl ImportProcessor {
             if let Err(e) = self
                 .import_by_url(
                     link,
-                    job.project_id,
+                    &destination,
                     job.convert_footnotes_to_endnotes,
                     job.shift_headings_up,
                     job.convert_links,
@@ -478,39 +531,51 @@ impl ImportProcessor {
         }
 
         let total_num = job_data.files_to_process.len();
+        let destination = self
+            .resolve_destination(ImportDestination {
+                project_id: job.project_id,
+                parent_section_id: job.parent_section_id,
+            })
+            .await;
+        // the uploaded files are removed below in any case
         let mut failed = false;
+        match destination {
+            Err(e) => {
+                self.update_import_status(&job.id, ImportStatus::Failed(e));
+                failed = true;
+            }
+            Ok(destination) => {
+                for (num, (file, content_type)) in job_data.files_to_process.iter().enumerate() {
+                    debug!("Processing file: {}", file);
 
-        for (num, (file, content_type)) in job_data.files_to_process.iter().enumerate() {
-            debug!("Processing file: {}", file);
-
-            match self
-                .convert_file(
-                    file,
-                    content_type,
-                    job.project_id,
-                    job.convert_footnotes_to_endnotes,
-                    job.shift_headings_up,
-                    job.convert_links,
-                )
-                .await
-            {
-                Ok(_) => {
-                    debug!("File processed successfully");
-                    // Remove file from temp directory
-                    let res = tokio::fs::remove_file(file).await;
-                    if let Err(e) = res {
-                        error!("Error removing file from temp directory: {:?}", e);
+                    match self
+                        .convert_file(
+                            file,
+                            content_type,
+                            &destination,
+                            job.convert_footnotes_to_endnotes,
+                            job.shift_headings_up,
+                            job.convert_links,
+                        )
+                        .await
+                    {
+                        Ok(_) => {
+                            debug!("File processed successfully");
+                            self.update_import_status(
+                                &job.id,
+                                ImportStatus::Processing(ProcessingDetails::new(
+                                    num + 1,
+                                    Some(total_num),
+                                )),
+                            )
+                        }
+                        Err(e) => {
+                            warn!("Error processing file: {:?}", e);
+                            self.update_import_status(&job.id, ImportStatus::Failed(e));
+                            failed = true;
+                            break;
+                        }
                     }
-                    self.update_import_status(
-                        &job.id,
-                        ImportStatus::Processing(ProcessingDetails::new(num + 1, Some(total_num))),
-                    )
-                }
-                Err(e) => {
-                    warn!("Error processing file: {:?}", e);
-                    self.update_import_status(&job.id, ImportStatus::Failed(e));
-                    failed = true;
-                    break;
                 }
             }
         }
@@ -590,6 +655,19 @@ impl ImportProcessor {
             import_author_names: job.import_author_names,
             person_project_id: Some(job.project_id),
         };
+        let destination = match self
+            .resolve_destination(ImportDestination {
+                project_id: job.project_id,
+                parent_section_id: job.parent_section_id,
+            })
+            .await
+        {
+            Ok(destination) => destination,
+            Err(e) => {
+                self.update_import_status(&job.id, ImportStatus::Failed(e));
+                return;
+            }
+        };
         for (num, post) in posts.into_iter().enumerate() {
             self.update_import_status(
                 &job.id,
@@ -600,7 +678,7 @@ impl ImportProcessor {
                 let imported = self
                     .build_wp_post_with_authors(post, &api, &media, options)
                     .await?;
-                self.persist_imported(job.project_id, imported).await
+                self.persist_imported(&destination, imported).await
             }
             .await;
             if let Err(e) = result {
@@ -649,7 +727,7 @@ impl ImportProcessor {
         }
     }
 
-    /// Imports WordPress content referenced by a single URL into a project.
+    /// Imports WordPress content referenced by a single URL into `destination`.
     ///
     /// If `url` points at a WordPress category page, every post in that category is fetched and
     /// imported as its own section. Otherwise `url` is treated as a link to a single post, which
@@ -662,12 +740,13 @@ impl ImportProcessor {
     pub async fn import_by_url(
         &self,
         url: &str,
-        project_id: uuid::Uuid,
+        destination: &ResolvedDestination,
         endnotes: bool,
         shift_headings_up: bool,
         convert_links: bool,
         import_author_names: bool,
     ) -> Result<(), ImportError> {
+        let project_id = destination.project_id;
         let media = MediaStore::for_project(&self.settings, project_id);
         let imported = self
             .fetch_by_url(
@@ -683,7 +762,7 @@ impl ImportProcessor {
             )
             .await?;
         for section in imported {
-            self.persist_imported(project_id, section).await?;
+            self.persist_imported(destination, section).await?;
         }
         Ok(())
     }
@@ -838,22 +917,88 @@ impl ImportProcessor {
         .await
     }
 
-    /// Persists an [`ImportedSection`] (and the bibliography entries it cites) into a project.
+    /// Resolves where sections imported to `destination` go in the layout of the project (see
+    /// [`import_target`]). Once per job, as it reads the whole tree.
+    async fn resolve_destination(
+        &self,
+        destination: ImportDestination,
+    ) -> Result<ResolvedDestination, ImportError> {
+        use crate::db::repositories::project_sections;
+        let project_id = destination.project_id;
+        let (layout, tree) = self.collab.reconcile(&self.pool, project_id, None).await?;
+        let parent = match destination.parent_section_id {
+            Some(parent_id) => {
+                Some(project_sections::get(&self.pool, project_id, parent_id).await?)
+            }
+            None => None,
+        };
+        let target = import_target(
+            &layout,
+            &tree,
+            parent
+                .as_ref()
+                .map(|parent| (parent.id, parent.view.as_str())),
+        )?;
+        Ok(ResolvedDestination {
+            project_id,
+            layout,
+            target,
+        })
+    }
+
+    /// Persists an [`ImportedSection`] (and the bibliography entries it cites) into a project:
+    /// its values are stored in the fields with the matching roles of the target view (see
+    /// [`import_into`]), what the layout has no field for is dropped and logged.
     async fn persist_imported(
         &self,
-        project_id: uuid::Uuid,
+        destination: &ResolvedDestination,
         imported: ImportedSection,
     ) -> Result<(), ImportError> {
+        use crate::db::repositories::project_sections;
+        let ResolvedDestination {
+            project_id,
+            layout,
+            target,
+        } = destination;
+        let project_id = *project_id;
+        let converted = import_into(layout, &target.view, &imported.section);
+        if !converted.dropped.is_empty() {
+            info!(
+                "Import into project {project_id}: the layout has no field for {} of `{}`, dropped.",
+                converted.dropped.join(", "),
+                imported.section.metadata.title
+            );
+        }
+
         self.persist_bib_entries(project_id, imported.bib_entries)
             .await;
-        crate::db::repositories::sections::insert_at_end(
-            &self.pool,
-            &self.settings,
+        // the documents are written before their section exists, a failed insert leaves unused
+        // files behind instead of sections without content
+        for (doc, state) in &converted.docs {
+            if !state.is_empty() {
+                crate::db::section_content::write(&self.settings, *doc, state)
+                    .await
+                    .map_err(crate::db::repositories::DbError::from)?;
+            }
+        }
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(crate::db::repositories::DbError::from)?;
+        project_sections::add_child(
+            &mut tx,
             project_id,
+            target.parent_id,
             None,
-            &imported.section,
+            &converted.section,
         )
         .await?;
+        tx.commit()
+            .await
+            .map_err(crate::db::repositories::DbError::from)?;
+        self.collab
+            .publish(project_id, None, ServerMsg::TreeChanged);
         Ok(())
     }
 
@@ -1106,12 +1251,14 @@ impl ImportProcessor {
     async fn import_wp_post(
         &self,
         post: Post,
-        project_id: uuid::Uuid,
+        destination: impl Into<ImportDestination>,
         endnotes: bool,
         shift_headings_up: bool,
         convert_links: bool,
         imported_authors: Vec<PersonUuidOrString>,
     ) -> Result<(), ImportError> {
+        let destination: ImportDestination = destination.into();
+        let project_id = destination.project_id;
         let media = MediaStore::for_project(&self.settings, project_id);
         let imported = self
             .build_wp_post(
@@ -1124,7 +1271,8 @@ impl ImportProcessor {
                 vec![],
             )
             .await?;
-        self.persist_imported(project_id, imported).await
+        let destination = self.resolve_destination(destination).await?;
+        self.persist_imported(&destination, imported).await
     }
 
     /// Converts a WordPress post into a section in memory, without persisting it.
@@ -1272,7 +1420,7 @@ impl ImportProcessor {
         &self,
         file_path: &str,
         content_type: &ContentType,
-        project_id: uuid::Uuid,
+        destination: &ResolvedDestination,
         endnotes: bool,
         shift_headings_up: bool,
         convert_links: bool,
@@ -1311,6 +1459,7 @@ impl ImportProcessor {
                     "application/epub+zip" => InputFormat::Epub,
                     "application/rtf" => InputFormat::Rtf,
                     "text/markdown" | "text/x-markdown" => InputFormat::Markdown,
+                    "text/html" => InputFormat::Html,
                     _ => {
                         warn!("Unsupported file type: {}", content_type);
                         return Err(ImportError::UnsupportedFileType);
@@ -1327,7 +1476,7 @@ impl ImportProcessor {
 
         self.import_html_from_pandoc(
             file_content,
-            project_id,
+            destination,
             endnotes,
             shift_headings_up,
             convert_links,
@@ -1384,11 +1533,13 @@ impl ImportProcessor {
         &self,
         section: Section,
         input: String,
-        project_id: uuid::Uuid,
+        destination: impl Into<ImportDestination>,
         endnotes: bool,
         shift_headings: bool,
         convert_links: bool,
     ) -> Result<(), ImportError> {
+        let destination: ImportDestination = destination.into();
+        let project_id = destination.project_id;
         let media = MediaStore::for_project(&self.settings, project_id);
         let imported = self
             .build_section_from_html(
@@ -1402,7 +1553,8 @@ impl ImportProcessor {
             )
             .await?;
         debug!("Saving imported section");
-        self.persist_imported(project_id, imported).await
+        let destination = self.resolve_destination(destination).await?;
+        self.persist_imported(&destination, imported).await
     }
 
     /// Sanitizes HTML into editor content blocks of `section` and returns it together with the
@@ -1492,15 +1644,30 @@ impl ImportProcessor {
     async fn import_html_from_pandoc(
         &self,
         input: String,
-        project_id: uuid::Uuid,
+        destination: &ResolvedDestination,
         endnotes: bool,
         shift_headings: bool,
         convert_links: bool,
     ) -> Result<(), ImportError> {
+        let project_id = destination.project_id;
         // Reject full HTML documents; pandoc is expected to emit a fragment.
         if looks_like_document(&input) {
             return Err(ImportError::HtmlConversionFailed);
         }
+        // the first heading names the section (the dom is dropped before the awaits below)
+        let title = {
+            let dom = parse_dom(&input);
+            find_descendant(&dom.document, &|tag| {
+                matches!(tag, "h1" | "h2" | "h3" | "h4" | "h5" | "h6")
+            })
+            .map(|heading| {
+                let mut text = String::new();
+                collect_text(&heading, &mut text);
+                text.split_whitespace().collect::<Vec<_>>().join(" ")
+            })
+        }
+        .filter(|title| !title.is_empty())
+        .unwrap_or_else(|| "Imported Section".to_string());
 
         let section = Section {
             id: Some(uuid::Uuid::new_v4()),
@@ -1509,7 +1676,7 @@ impl ImportProcessor {
             content: vec![],
             visible_in_toc: true,
             metadata: SectionMetadata {
-                title: "Imported Section".to_string(),
+                title,
                 toc_title_subtitle_override: None,
                 subtitle: None,
                 authors: vec![],
@@ -1535,7 +1702,7 @@ impl ImportProcessor {
                 convert_links,
             )
             .await?;
-        self.persist_imported(project_id, imported).await
+        self.persist_imported(destination, imported).await
     }
 
     /// Downloads all referenced external media into the project's uploads directory.
@@ -1874,13 +2041,13 @@ fn element_children(handle: &Handle) -> Vec<Handle> {
         .collect()
 }
 
-/// Depth-first search for the first descendant element with the given (lowercase) tag name.
-fn find_descendant(handle: &Handle, name: &str) -> Option<Handle> {
+/// Depth-first search for the first descendant element whose (lowercase) tag name matches.
+fn find_descendant(handle: &Handle, matches: &dyn Fn(&str) -> bool) -> Option<Handle> {
     for child in handle.children.borrow().iter() {
-        if tag_name(child).as_deref() == Some(name) {
+        if tag_name(child).as_deref().is_some_and(matches) {
             return Some(child.clone());
         }
-        if let Some(found) = find_descendant(child, name) {
+        if let Some(found) = find_descendant(child, matches) {
             return Some(found);
         }
     }
@@ -1938,7 +2105,7 @@ fn extension_from_url(url: &str) -> String {
 /// double-quoted attribute value (additionally escapes `"`) and `false` for
 /// text content; `>` is escaped in both modes so the output is safe
 /// regardless of the surrounding context.
-fn escape_html(s: &str, attr_mode: bool) -> String {
+pub(crate) fn escape_html(s: &str, attr_mode: bool) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
         match c {
@@ -2148,6 +2315,9 @@ fn serialize_attrs(handle: &Handle, ctx: &Ctx) -> String {
                 continue;
             }
             let raw = attr.value.to_string();
+            if matches!(name.as_str(), "href" | "src" | "cite") && !is_safe_url(&raw) {
+                continue;
+            }
             let value = if name == "src" {
                 ctx.media_map
                     .get(&raw)
@@ -2160,6 +2330,39 @@ fn serialize_attrs(handle: &Handle, ctx: &Ctx) -> String {
         }
     }
     out
+}
+
+/// Whether a URL can't run script: `javascript:`/`vbscript:` URLs and `data:` URLs other than
+/// images are refused. Browsers ignore ASCII whitespace and control characters in the scheme.
+fn is_safe_url(url: &str) -> bool {
+    let url: String = url
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace() && !c.is_ascii_control())
+        .take(16)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    !(url.starts_with("javascript:")
+        || url.starts_with("vbscript:")
+        || (url.starts_with("data:") && !url.starts_with("data:image/")))
+}
+
+/// Sanitizes the HTML of a text field with `html` (see `FieldType::Text`) like imported HTML:
+/// scripts, event handlers, unknown attributes and unsafe URLs are removed, formatting and block
+/// structure kept. Sanitizing sanitized HTML doesn't change it.
+pub fn sanitize_html(html: &str) -> String {
+    let dom = parse_dom(html);
+    let (link_map, media_map) = (HashMap::new(), HashMap::new());
+    let ctx = Ctx {
+        footnotes: None,
+        endnotes: false,
+        link_map: &link_map,
+        media_map: &media_map,
+        keep_structural: true,
+    };
+    // the synthetic `<html>` root of the fragment, see [`top_level_nodes`]
+    let root = dom.document.children.borrow().first().cloned();
+    root.map(|root| serialize_children(&root, &ctx))
+        .unwrap_or_default()
 }
 
 /// Whether the nearest non-whitespace sibling in the given direction is inline (so that
@@ -2698,7 +2901,7 @@ fn child_block_image(child: &Handle) -> Option<Handle> {
     match tag.as_str() {
         "img" | "figure" | "picture" => Some(child.clone()),
         "a" | "span" | "strong" | "em" | "b" | "i" => {
-            let img = find_descendant(child, "img")?;
+            let img = find_descendant(child, &|tag| tag == "img")?;
             let mut text = String::new();
             collect_text(child, &mut text);
             if text.trim().is_empty() {
@@ -2744,10 +2947,11 @@ fn image_or_raw_block(
     let (src, caption) = if tag == "img" {
         (attr_value(node, "src").unwrap_or_default(), None)
     } else {
-        let src = find_descendant(node, "img")
+        let src = find_descendant(node, &|tag| tag == "img")
             .and_then(|img| attr_value(&img, "src"))
             .unwrap_or_default();
-        let caption = find_descendant(node, "figcaption").map(|fc| serialize_children(&fc, ctx));
+        let caption = find_descendant(node, &|tag| tag == "figcaption")
+            .map(|fc| serialize_children(&fc, ctx));
         (src, caption)
     };
 
@@ -2796,7 +3000,9 @@ fn media_raw_block(
 ) -> Option<NewContentBlock> {
     let src = attr_value(node, "src")
         .filter(|s| is_http_url(s))
-        .or_else(|| find_descendant(node, "source").and_then(|s| attr_value(&s, "src")))
+        .or_else(|| {
+            find_descendant(node, &|tag| tag == "source").and_then(|s| attr_value(&s, "src"))
+        })
         .filter(|s| !s.is_empty())?;
 
     let url = media_map
@@ -2985,10 +3191,397 @@ fn html_to_plain_text(html: &str) -> String {
         .to_string()
 }
 
+/// Where imported sections are added: as children of `parent_id`, as instances of `view`
+#[derive(Debug, Clone, PartialEq)]
+pub struct ImportTarget {
+    pub parent_id: uuid::Uuid,
+    pub view: String,
+}
+
+/// The first of the `addable_views` of `parent_view` that has a field with the `Content` role
+fn content_view<'a>(layout: &'a TemplateLayout, parent_view: &str) -> Option<&'a str> {
+    layout
+        .view(parent_view)?
+        .addable_views
+        .iter()
+        .find_map(|name| {
+            values::role_field(layout, name, FieldRole::Content).map(|_| name.as_str())
+        })
+}
+
+/// Where to import into: below `parent` (its id and view) if given, else below the first root
+/// section that may contain a view with a `Content` role.
+pub fn import_target(
+    layout: &TemplateLayout,
+    tree: &ProjectViews,
+    parent: Option<(uuid::Uuid, &str)>,
+) -> Result<ImportTarget, ImportError> {
+    if let Some((parent_id, parent_view)) = parent {
+        let view = content_view(layout, parent_view).ok_or(ImportError::NoImportTarget)?;
+        return Ok(ImportTarget {
+            parent_id,
+            view: view.to_string(),
+        });
+    }
+    layout
+        .root_views
+        .iter()
+        .find_map(|root| {
+            let view = content_view(layout, root)?;
+            Some(ImportTarget {
+                parent_id: tree.0.get(root)?.id,
+                view: view.to_string(),
+            })
+        })
+        .ok_or(ImportError::NoImportTarget)
+}
+
+/// An [`ImportDestination`] resolved against the layout of its project, see
+/// [`ImportProcessor::resolve_destination`]
+pub struct ResolvedDestination {
+    pub project_id: uuid::Uuid,
+    pub layout: TemplateLayout,
+    pub target: ImportTarget,
+}
+
+/// A value for the field with a role, with the name of the imported data it comes from
+pub type RoleValue = (FieldRole, FieldValue, &'static str);
+
+/// The values of `metadata` for the fields with the matching roles, each with the name of the
+/// imported data (for the log of what a layout has no field for), and the custom fields without
+/// a role (the WordPress fields are taken out, see [`WpFields::take`]).
+pub fn role_values(
+    metadata: &SectionMetadata,
+) -> (Vec<RoleValue>, HashMap<String, serde_json::Value>) {
+    let text =
+        |value: &str| (!value.trim().is_empty()).then(|| FieldValue::Text(value.to_string()));
+    let mut custom_fields = metadata.custom_fields.clone();
+    let wp = WpFields::take(&mut custom_fields);
+    let doi = metadata
+        .identifiers
+        .iter()
+        .find(|identifier| identifier.identifier_type == IdentifierType::DOI)
+        .map(|identifier| identifier.value.as_str())
+        .or(wp.doi.as_deref());
+    let values = [
+        (FieldRole::Title, text(&metadata.title), "title"),
+        (
+            FieldRole::Subtitle,
+            metadata
+                .subtitle
+                .as_deref()
+                .or(wp.subheadline.as_deref())
+                .and_then(text),
+            "subtitle",
+        ),
+        (
+            FieldRole::Authors,
+            (!metadata.authors.is_empty()).then(|| FieldValue::Persons(metadata.authors.clone())),
+            "authors",
+        ),
+        (
+            FieldRole::WebUrl,
+            metadata.web_url.as_deref().and_then(text),
+            "link",
+        ),
+        (FieldRole::Doi, doi.and_then(text), "doi"),
+        (
+            FieldRole::Published,
+            metadata.published.map(FieldValue::Date),
+            "date",
+        ),
+        (
+            FieldRole::LastModified,
+            metadata.last_changed.map(FieldValue::DateTime),
+            "modified",
+        ),
+        (
+            FieldRole::Language,
+            metadata
+                .lang
+                .map(|language| FieldValue::Languages(vec![language])),
+            "language",
+        ),
+        (
+            FieldRole::WpSlug,
+            wp.slug.as_deref().and_then(text),
+            "wp_slug",
+        ),
+        (
+            FieldRole::WpTags,
+            (!wp.tags.is_empty()).then(|| {
+                FieldValue::GndTags(
+                    wp.tags
+                        .iter()
+                        .map(|title| Keyword {
+                            title: title.clone(),
+                            gnd: None,
+                        })
+                        .collect(),
+                )
+            }),
+            "wp_tags",
+        ),
+        (
+            FieldRole::Copyright,
+            wp.copyright.as_deref().and_then(text),
+            "copyright",
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(role, value, what)| Some((role, value?, what)))
+    .collect();
+    (values, custom_fields)
+}
+
+/// One `key`/`value` row (see [`FieldRole::CustomFields`]) per custom field, ordered by key.
+/// Strings are stored as they are (empty ones too, as an empty value is different from none),
+/// other values as JSON.
+pub fn custom_field_rows(custom_fields: HashMap<String, serde_json::Value>) -> Vec<FieldValues> {
+    let mut custom_fields: Vec<_> = custom_fields.into_iter().collect();
+    custom_fields.sort_by(|a, b| a.0.cmp(&b.0));
+    custom_fields
+        .into_iter()
+        .map(|(key, value)| {
+            let value = match value {
+                serde_json::Value::String(text) => text,
+                value => value.to_string(),
+            };
+            FieldValues(HashMap::from([
+                (CUSTOM_FIELD_KEY.to_string(), FieldValue::Text(key)),
+                (CUSTOM_FIELD_VALUE.to_string(), FieldValue::Text(value)),
+            ]))
+        })
+        .collect()
+}
+
+/// An imported section in the layout of its project
+#[derive(Debug)]
+pub struct ConvertedSection {
+    pub section: crate::templates_editor::template::Section,
+    /// Binary yrs states of the section's documents (its content), by document id
+    pub docs: HashMap<uuid::Uuid, Vec<u8>>,
+    /// Imported data the layout has no field for, for the import log
+    pub dropped: Vec<String>,
+}
+
+/// Creates a section of `view` from an imported section, setting every value through its role
+/// (see [`role_values`]). Custom fields go to the field with the `CustomFields` role. Sub
+/// sections of the import become children if `view` may contain itself, else they are dropped.
+pub fn import_into(layout: &TemplateLayout, view: &str, imported: &Section) -> ConvertedSection {
+    let mut section = values::instantiate(layout, view).expect("the target view exists");
+    let mut docs = HashMap::new();
+    let mut dropped = vec![];
+    let metadata = &imported.metadata;
+
+    let mut set = |role: FieldRole, value: FieldValue| {
+        values::role_field(layout, view, role)
+            .and_then(|field| field.set(&mut section, value))
+            .is_some()
+    };
+    let (role_values, custom_fields) = role_values(metadata);
+    for (role, value, what) in role_values {
+        if !set(role, value) {
+            dropped.push(what.to_string());
+        }
+    }
+    if !metadata.editors.is_empty() {
+        dropped.push("editors".to_string());
+    }
+    if !custom_fields.is_empty() {
+        let mut keys: Vec<String> = custom_fields.keys().cloned().collect();
+        if !set(
+            FieldRole::CustomFields,
+            FieldValue::List(custom_field_rows(custom_fields)),
+        ) {
+            keys.sort();
+            dropped.extend(keys);
+        }
+    }
+
+    match values::role_field(layout, view, FieldRole::Content).and_then(|field| field.get(&section))
+    {
+        Some(FieldValue::Yrs(doc)) => {
+            docs.insert(*doc, imported.content.clone());
+        }
+        _ if !imported.content.is_empty() => dropped.push("content".to_string()),
+        _ => {}
+    }
+
+    let nests = layout.accepts_child(view, view);
+    for sub_section in &imported.sub_sections {
+        if nests {
+            let child = import_into(layout, view, sub_section);
+            docs.extend(child.docs);
+            dropped.extend(child.dropped);
+            section.children.push(child.section);
+        } else {
+            dropped.push(format!("sub section `{}`", sub_section.metadata.title));
+        }
+    }
+    dropped.dedup();
+
+    ConvertedSection {
+        section,
+        docs,
+        dropped,
+    }
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+    use crate::templates_editor::legacy_template::*;
+    use serde_json::json;
+    use uuid::Uuid;
+
+    fn wordpress_post() -> Section {
+        Section {
+            id: Some(Uuid::new_v4()),
+            css_classes: vec![],
+            sub_sections: vec![],
+            content: vec![1, 2, 3],
+            visible_in_toc: true,
+            metadata: SectionMetadata {
+                title: "Post".to_string(),
+                toc_title_subtitle_override: None,
+                subtitle: Some("Sub".to_string()),
+                authors: vec![PersonUuidOrString::NameString("Ada".to_string())],
+                editors: vec![],
+                web_url: Some("https://example.org/post".to_string()),
+                identifiers: vec![Identifier {
+                    id: None,
+                    name: "DOI".to_string(),
+                    value: "10.1/x".to_string(),
+                    identifier_type: IdentifierType::DOI,
+                }],
+                published: chrono::NaiveDate::from_ymd_opt(2026, 1, 2),
+                last_changed: chrono::NaiveDate::from_ymd_opt(2026, 1, 3)
+                    .unwrap()
+                    .and_hms_opt(4, 5, 6),
+                lang: language::Language::from_tag("de-DE"),
+                custom_fields: serde_json::from_value(json!({
+                    "wp_slug": "post",
+                    "wp_tags": [3, 7],
+                    "wp_tags_resolved": ["Law", "Courts"],
+                    "wp_categories": [1],
+                    "wp_acf": {"doi": "10.1/x", "copyright": "CC", "subheadline": "Sub", "image": false, "teaser": "t"}
+                }))
+                .unwrap(),
+            },
+        }
+    }
+
+    #[test]
+    fn imports_wordpress_metadata_through_roles() {
+        let layout = legacy_layout();
+        let imported = import_into(&layout, SECTION_VIEW, &wordpress_post());
+        let values = &imported.section.values.0;
+        let text = |s: &str| FieldValue::Text(s.to_string());
+        assert_eq!(values[TITLE], text("Post"));
+        assert_eq!(values[SUBTITLE], text("Sub"));
+        assert_eq!(values[WEB_URL], text("https://example.org/post"));
+        assert_eq!(values[DOI], text("10.1/x"));
+        assert_eq!(values[COPYRIGHT], text("CC"));
+        assert_eq!(values[WP_SLUG], text("post"));
+        assert!(matches!(&values[WP_TAGS], FieldValue::GndTags(tags) if tags[0].title == "Law"));
+        assert!(matches!(values[PUBLISHED], FieldValue::Date(_)));
+        assert!(matches!(values[LAST_CHANGED], FieldValue::DateTime(_)));
+        assert!(matches!(&values[LANGUAGE], FieldValue::Languages(l) if l.len() == 1));
+        let FieldValue::Yrs(doc) = values[CONTENT] else {
+            panic!("content document expected")
+        };
+        assert_eq!(imported.docs[&doc], vec![1, 2, 3]);
+        assert!(imported.dropped.is_empty(), "{:?}", imported.dropped);
+        // what has no role is kept as custom field
+        assert_eq!(
+            values[CUSTOM_FIELDS],
+            FieldValue::List(custom_field_rows(HashMap::from([
+                ("wp_acf".to_string(), json!({"image": false, "teaser": "t"})),
+                ("wp_categories".to_string(), json!([1])),
+            ])))
+        );
+    }
+
+    #[test]
+    fn values_without_role_are_dropped() {
+        let layout: TemplateLayout = serde_json::from_value(json!({
+            "root_views": ["blog"],
+            "views": [
+                {"name": "blog", "addable_views": ["post"]},
+                {"name": "post", "fields": [
+                    {"name": "headline", "type": "text", "role": "title"},
+                    {"name": "when", "type": "date_time", "role": "published"},
+                    {"name": "tags", "type": "select", "options": [], "allow_other": true, "multiple": true, "role": "wp_tags"},
+                    {"name": "body", "type": "block_editor", "role": "content"}
+                ]}
+            ]
+        }))
+        .unwrap();
+        let tree = ProjectViews(HashMap::from([(
+            "blog".to_string(),
+            values::instantiate(&layout, "blog").unwrap(),
+        )]));
+        let target = import_target(&layout, &tree, None).unwrap();
+        assert_eq!(target.view, "post");
+        assert_eq!(target.parent_id, tree.0["blog"].id);
+
+        let imported = import_into(&layout, "post", &wordpress_post());
+        let values = &imported.section.values.0;
+        assert_eq!(values["headline"], FieldValue::Text("Post".to_string()));
+        assert!(matches!(values["when"], FieldValue::DateTime(_)));
+        assert!(matches!(&values["tags"], FieldValue::Choices(tags) if tags.len() == 2));
+        for dropped in [
+            "subtitle",
+            "authors",
+            "link",
+            "doi",
+            "modified",
+            "language",
+            "wp_slug",
+            "copyright",
+            "wp_acf",
+            "wp_categories",
+        ] {
+            assert!(imported.dropped.contains(&dropped.to_string()), "{dropped}");
+        }
+    }
+
+    #[test]
+    fn layouts_without_content_role_have_no_target() {
+        let layout: TemplateLayout = serde_json::from_value(json!({
+            "root_views": ["meta"],
+            "views": [{"name": "meta", "fields": [{"name": "title", "type": "text"}]}]
+        }))
+        .unwrap();
+        assert!(matches!(
+            import_target(&layout, &ProjectViews::default(), None),
+            Err(ImportError::NoImportTarget)
+        ));
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn sanitize_html_removes_script_and_keeps_formatting() {
+        let html = sanitize_html(
+            r#"<p>An <b>abstract</b> <img src=x onerror="alert(1)"><script>alert(2)</script></p><div>line<br>two</div><a href=" javascript:alert(3)">link</a>"#,
+        );
+        assert_eq!(
+            html,
+            r#"<p>An <b>abstract</b> <img src="x"></p><div>line<br>two</div><a>link</a>"#
+        );
+        assert_eq!(sanitize_html(&html), html);
+        assert_eq!(sanitize_html("a &lt; b &amp; c"), "a &lt; b &amp; c");
+        assert_eq!(
+            sanitize_html(r#"<a href="https://example.org">x</a>"#),
+            r#"<a href="https://example.org">x</a>"#
+        );
+    }
+
     use super::*;
-    use crate::db::repositories::{sections as sections_repo, users};
+    use crate::db::repositories::users;
     use crate::settings::{ExportServer, Settings};
     use crate::storage::project_storage::current::Bibliography;
     use crate::storage::project_storage::sections::content::current::decode_yjs_content;
@@ -2998,47 +3591,19 @@ mod tests {
     fn dummy_settings() -> Settings {
         Settings {
             app_title: "test".to_string(),
-            instance_url: "".to_string(),
             project_cache_time: 0,
             data_path: "/tmp".to_string(),
-            database_url: "".to_string(),
             database_max_connections: 1,
             file_lock_timeout: 0,
             backup_to_file_interval: 0,
             max_connections_to_rendering_server: 0,
             max_import_threads: 0,
-            max_external_rendering_jobs: 0,
-            external_rendering_result_validity: 0,
-            rendering_server_timeout: 0,
-            rendering_server_connect_timeout: 0,
-            rendering_preprocessing_timeout: 0,
-            import_timeout: 0,
-            zotero_translation_server: "".to_string(),
             export_servers: vec![ExportServer {
                 hostname: "".to_string(),
                 port: 0,
                 domain_name: "".to_string(),
             }],
-            ca_cert_path: "".to_string(),
-            client_cert_path: "".to_string(),
-            client_key_path: "".to_string(),
-            revocation_list_path: "".to_string(),
-            version: "test".to_string(),
-            max_login_attempts: 5,
-            public_registration: false,
-            lockout_window_minutes: 15,
-            smtp_connection_url: "".to_string(),
-            mail_from_address: "".to_string(),
-            smtp_pool_min_idle: 0,
-            smtp_pool_max_size: 0,
-            smtp_pool_idle_timeout: 0,
-            mail_max_retries: 0,
-            mail_base_retry_delay_seconds: 0,
-            email_verification_validity_hours: 24,
-            email_verification_resend_cooldown_minutes: 1,
-            min_password_length: 8,
-            zotero_translation_timeout: 2,
-            import_media_download_timeout: 30,
+            ..crate::session::login::integration_tests::test_settings()
         }
     }
 
@@ -3046,6 +3611,7 @@ mod tests {
         ImportProcessor {
             settings: dummy_settings(),
             pool,
+            collab: Arc::default(),
             job_queue: RwLock::new(VecDeque::new()),
             job_archive: RwLock::new(HashMap::new()),
         }
@@ -3062,17 +3628,27 @@ mod tests {
         .unwrap()
     }
 
-    /// Fetches the (single) section written for `project_id` and returns its decoded content.
+    /// Fetches the (single) section imported into `project_id` (a child of the `contents` root
+    /// section of the legacy layout) and returns the decoded content of its document.
     async fn imported_blocks(
         pool: &PgPool,
         settings: &Settings,
         project_id: Uuid,
     ) -> Vec<NewContentBlock> {
-        let tree = sections_repo::get_tree_for_project_with_content(pool, settings, project_id)
+        use crate::templates_editor::legacy_template::{CONTENT, CONTENTS_VIEW};
+        use crate::templates_editor::template::FieldValue;
+        let tree = crate::db::repositories::project_sections::get_tree(pool, project_id)
             .await
             .unwrap();
-        assert_eq!(tree.len(), 1);
-        decode_yjs_content(&tree[0].content).unwrap()
+        let children = &tree.0[CONTENTS_VIEW].children;
+        assert_eq!(children.len(), 1);
+        let FieldValue::Yrs(doc) = children[0].values.0[CONTENT] else {
+            panic!("content document expected")
+        };
+        let state = crate::db::section_content::read(settings, doc)
+            .await
+            .unwrap();
+        decode_yjs_content(&state).unwrap()
     }
 
     fn empty_section() -> Section {
@@ -3164,7 +3740,16 @@ mod tests {
         .to_string();
 
         processor
-            .import_html_from_pandoc(html, project_id, false, false, false)
+            .import_html_from_pandoc(
+                html,
+                &processor
+                    .resolve_destination(project_id.into())
+                    .await
+                    .unwrap(),
+                false,
+                false,
+                false,
+            )
             .await
             .unwrap();
 
@@ -3242,6 +3827,7 @@ mod tests {
         ImportJob {
             id: Uuid::new_v4(),
             project_id,
+            parent_section_id: None,
             convert_footnotes_to_endnotes: false,
             shift_headings_up: false,
             convert_links: false,
@@ -3410,7 +3996,7 @@ mod tests {
         assert!(!imported.section.content.is_empty());
         let decoded = decode_yjs_content(&imported.section.content).unwrap();
         assert_eq!(first_paragraph_text(&decoded), "Hello");
-        let sections = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM sections")
+        let sections = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM project_sections")
             .fetch_one(&pool)
             .await?;
         assert_eq!(sections, 0);
@@ -3670,6 +4256,7 @@ mod tests {
         let processor = ImportProcessor {
             settings: settings.clone(),
             pool: pool.clone(),
+            collab: Arc::default(),
             job_queue: RwLock::new(VecDeque::new()),
             job_archive: RwLock::new(HashMap::new()),
         };
@@ -3749,7 +4336,16 @@ mod tests {
         let html = r#"<ul class="my-list"><li>One</li><li><em>Two</em></li></ul>"#.to_string();
 
         processor
-            .import_html_from_pandoc(html, project_id, false, false, false)
+            .import_html_from_pandoc(
+                html,
+                &processor
+                    .resolve_destination(project_id.into())
+                    .await
+                    .unwrap(),
+                false,
+                false,
+                false,
+            )
             .await
             .unwrap();
 
@@ -3778,7 +4374,16 @@ mod tests {
         let html = r#"<blockquote class="q">Hello <em>world</em></blockquote>"#.to_string();
 
         processor
-            .import_html_from_pandoc(html, project_id, false, false, false)
+            .import_html_from_pandoc(
+                html,
+                &processor
+                    .resolve_destination(project_id.into())
+                    .await
+                    .unwrap(),
+                false,
+                false,
+                false,
+            )
             .await
             .unwrap();
 
@@ -3818,7 +4423,16 @@ mod tests {
         .to_string();
 
         processor
-            .import_html_from_pandoc(html, project_id, false, false, false)
+            .import_html_from_pandoc(
+                html,
+                &processor
+                    .resolve_destination(project_id.into())
+                    .await
+                    .unwrap(),
+                false,
+                false,
+                false,
+            )
             .await
             .unwrap();
 
@@ -3853,7 +4467,16 @@ mod tests {
         .to_string();
 
         processor
-            .import_html_from_pandoc(html, project_id, false, false, false)
+            .import_html_from_pandoc(
+                html,
+                &processor
+                    .resolve_destination(project_id.into())
+                    .await
+                    .unwrap(),
+                false,
+                false,
+                false,
+            )
             .await
             .unwrap();
 

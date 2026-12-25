@@ -18,7 +18,8 @@ export function stop_loading_spinner(){
     }
 }
 
-export function show_alert(message: string, type: string = "danger|warning|success|info|primary|secondary|light|dark"){
+/** Shows an alert above the page, removed after `timeout` ms (0: only when it's closed) */
+export function show_alert(message: string, type: string = "danger|warning|success|info|primary|secondary|light|dark", timeout: number = 5000){
     let id = Math.floor(Math.random() * 100000000);
 
     // @ts-ignore
@@ -32,11 +33,13 @@ export function show_alert(message: string, type: string = "danger|warning|succe
         alert.remove();
     });
 
-    setTimeout(() => {
-        if (alert !== null) {
-            alert.remove();
-        }
-    }, 5000);
+    if (timeout > 0) {
+        setTimeout(() => {
+            if (alert !== null) {
+                alert.remove();
+            }
+        }, timeout);
+    }
 }
 
 let overlay_keydown_handler: ((e: KeyboardEvent) => void) | null = null;
@@ -175,7 +178,7 @@ export function add_search(searchbar: HTMLInputElement, search_result_overlay: H
             }
         } catch (e) {
             console.error(e);
-            show_alert("Couldn't fetch search results: " + e);
+            show_alert("Couldn't fetch search results: " + (e instanceof Error ? e.message : e));
         }
 
     });
