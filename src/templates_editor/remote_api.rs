@@ -2,6 +2,8 @@
 //! template's team may use them, like every other part of the template editor.
 
 use crate::permissions::AuthorizedTemplate;
+use crate::projects::collab::CollabManager;
+use crate::session::session_guard::Session;
 use crate::settings::Settings;
 use crate::templates_editor::remote::{
     self, GitStatus, PullOutcome, PushOutcome, RemoteSettings, RemoteView,
@@ -10,6 +12,7 @@ use crate::utils::api_helpers::APIResult;
 use rocket::State;
 use rocket::serde::json::Json;
 use sqlx::PgPool;
+use std::sync::Arc;
 
 /// GET /api/templates/<_>/git
 /// The template's remote (if any) and how it compares to the template.
@@ -76,17 +79,27 @@ pub struct PullRequest {
 }
 
 /// POST /api/templates/<_>/git/pull
-/// Pulls the remote's state into the template.
+/// Pulls the remote's state into the template. Editors of the template's projects that are open
+/// are told to reload if the layout changed.
 #[post("/api/templates/<_>/git/pull", data = "<data>")]
 pub async fn pull_git_remote(
     auth: AuthorizedTemplate,
     data: Json<PullRequest>,
     pool: &State<PgPool>,
     settings: &State<Settings>,
+    collab: &State<Arc<CollabManager>>,
+    session: Session,
 ) -> APIResult<PullOutcome> {
-    Ok(remote::pull(pool, settings, auth.id, data.replace_local)
-        .await?
-        .into())
+    Ok(remote::pull(
+        pool,
+        settings,
+        collab,
+        auth.id,
+        data.replace_local,
+        session.user_id,
+    )
+    .await?
+    .into())
 }
 
 #[derive(serde::Deserialize)]

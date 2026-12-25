@@ -95,7 +95,7 @@ async fn migrate_project(pool: &PgPool, project_id: Uuid) -> Result<bool, DbErro
         .flat_map(project_sections::tree_person_ids)
         .collect();
     let linkable = persons::linkable_ids(&mut *tx, &ids, project_id).await?;
-    let names = project_sections::person_names(&mut *tx, &ids).await?;
+    let names = persons::person_names(&mut *tx, &ids).await?;
     for section in views.0.values_mut() {
         for id in project_sections::replace_unlinkable_persons(section, &linkable, &names) {
             error!(
@@ -271,9 +271,7 @@ fn html_of(text: &str) -> String {
     if has_tag {
         return sanitize_html(text);
     }
-    text.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
+    crate::import::processing::escape_html(text, false)
         .replace("\r\n", "\n")
         .replace('\n', "<br>")
 }
@@ -1022,7 +1020,7 @@ mod tests {
             .is_err()
         );
         assert!(matches!(
-            project_sections::reconcile(&pool, project, legacy_layout()).await,
+            project_sections::reconcile(&pool, project, legacy_layout(), || ()).await,
             Err(DbError::Conflict(_))
         ));
         assert!(

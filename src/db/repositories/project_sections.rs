@@ -87,6 +87,30 @@ pub async fn get<'e>(
     .ok_or(DbError::NotFound("section"))
 }
 
+/// The names of the top level fields of the section's view in the layout of the project (see
+/// [`layout_for`]), none if the view isn't in it; `NotFound` if the project has no such section
+pub async fn top_level_fields(
+    pool: &PgPool,
+    project_id: Uuid,
+    id: Uuid,
+) -> Result<Vec<String>, DbError> {
+    let view = async {
+        sqlx::query_scalar::<_, String>(
+            "SELECT view FROM project_sections WHERE project_id = $1 AND id = $2",
+        )
+        .bind(project_id)
+        .bind(id)
+        .fetch_optional(pool)
+        .await?
+        .ok_or(DbError::NotFound("section"))
+    };
+    let (layout, view) = tokio::try_join!(layout_for(pool, project_id), view)?;
+    Ok(layout
+        .view(&view)
+        .map(|view| view.fields.iter().map(|field| field.name.clone()).collect())
+        .unwrap_or_default())
+}
+
 /// The section rows with the given ids, scoped to the project (ids of other projects are left
 /// out)
 pub async fn get_many<'e>(
@@ -290,16 +314,20 @@ async fn sync_refs(
     old: &FieldValues,
     new: &FieldValues,
 ) -> Result<(), DbError> {
-    let (old, new) = (values::collect_refs(old), values::collect_refs(new));
+    let (mut old, mut new) = (values::collect_refs(old), values::collect_refs(new));
+    old.persons.sort();
+    new.persons.sort();
+    old.docs.sort();
+    new.docs.sort();
     let mut fresh = values::Refs::default();
-    if sorted(old.persons) != sorted(new.persons.clone()) {
+    if old.persons != new.persons {
         sqlx::query("DELETE FROM project_section_persons WHERE section_id = $1")
             .bind(section_id)
             .execute(&mut *conn)
             .await?;
         fresh.persons = new.persons;
     }
-    if sorted(old.docs) != sorted(new.docs.clone()) {
+    if old.docs != new.docs {
         sqlx::query("DELETE FROM project_section_docs WHERE section_id = $1")
             .bind(section_id)
             .execute(&mut *conn)
@@ -307,11 +335,6 @@ async fn sync_refs(
         fresh.docs = new.docs;
     }
     insert_refs(conn, project_id, vec![(section_id, fresh)]).await
-}
-
-fn sorted<T: Ord>(mut items: Vec<T>) -> Vec<T> {
-    items.sort();
-    items
 }
 
 /// Sets the top level fields in `set` and removes the ones in `remove`, merging into the stored
@@ -354,7 +377,7 @@ pub async fn write_values(
             && (set.0.contains_key(top) || remove.contains(top))
             && title_section(conn, project_id, layout).await? == Some(id)
         {
-            store_title(conn, project_id, &title, id, view, values.clone()).await?;
+            store_title(conn, project_id, &title, &values).await?;
         }
     }
     Ok(values)
@@ -383,29 +406,10 @@ pub async fn sync_title(
     let Some(id) = title_section(conn, project_id, layout).await? else {
         return Ok(());
     };
-    let row = get(&mut *conn, project_id, id).await?;
-    let mut probe = title.clone();
-    probe.sub_path.clear();
-    let Some((last, groups)) = probe.field_path.split_last() else {
-        return Ok(());
-    };
-    let mut stored = Some(&row.values);
-    for group in groups {
-        stored = match stored.and_then(|values| values.0.get(group)) {
-            Some(FieldValue::Group(values)) => Some(values),
-            _ => None,
-        };
-    }
-    if stored.is_none_or(|values| !values.0.contains_key(last)) {
-        let mut section = Section {
-            id,
-            view: row.view,
-            values: row.values,
-            sub_sections: HashMap::new(),
-            children: vec![],
-        };
+    let mut values = get(&mut *conn, project_id, id).await?.values;
+    if title.stored_in(&values).is_none() {
         let name = super::projects::get_title(&mut *conn, project_id).await?;
-        if let Some((_, top, value)) = probe.set(&mut section, FieldValue::Text(name)) {
+        if let Some((top, value)) = title.set_in(&mut values, FieldValue::Text(name)) {
             write_values(
                 conn,
                 project_id,
@@ -418,54 +422,55 @@ pub async fn sync_title(
         }
         return Ok(());
     }
-    store_title(conn, project_id, &title, id, row.view, row.values).await
+    store_title(conn, project_id, &title, &values).await
 }
 
-/// After the layout of a template changed from `old` to `new`: if the title is in another field
-/// now, updates the cached `projects.title` of the template's projects (see [`sync_title`])
+/// After the layout of a template was saved as `new` (formerly `old`): if the title is in another
+/// field now, updates the cached `projects.title` of the template's projects (see
+/// [`sync_title`]). Returns the (v2) projects of the template if the layout changed, e.g. to tell
+/// their editors (see `projects::collab`); a project whose title couldn't be synced is logged and
+/// returned as well, its stale title is fixed by the next write of the title field.
 pub async fn template_layout_changed(
     pool: &PgPool,
     template_id: Uuid,
     old: &TemplateLayout,
     new: &TemplateLayout,
-) -> Result<(), DbError> {
-    let location =
-        |layout| title_field(layout).map(|(view, field)| (view, field.sub_path, field.field_path));
-    if location(old) == location(new) {
-        return Ok(());
+) -> Result<Vec<Uuid>, DbError> {
+    // layouts aren't `PartialEq`, their JSON is
+    if serde_json::to_value(old).ok() == serde_json::to_value(new).ok() {
+        return Ok(vec![]);
     }
     let projects: Vec<Uuid> =
         sqlx::query_scalar("SELECT id FROM projects WHERE template_id = $1 AND v2_migrated")
             .bind(template_id)
             .fetch_all(pool)
             .await?;
-    for project_id in projects {
-        let mut tx = pool.begin().await?;
-        sync_title(&mut tx, project_id, new).await?;
-        tx.commit().await?;
+    let location =
+        |layout| title_field(layout).map(|(view, field)| (view, field.sub_path, field.field_path));
+    if location(old) != location(new) {
+        for &project_id in &projects {
+            let synced = async {
+                let mut tx = pool.begin().await?;
+                sync_title(&mut tx, project_id, new).await?;
+                tx.commit().await.map_err(DbError::from)
+            };
+            if let Err(e) = synced.await {
+                error!("Couldn't update the title of project {project_id} of template {template_id}: {e:?}");
+            }
+        }
     }
-    Ok(())
+    Ok(projects)
 }
 
+/// Sets `projects.title` from the `title` field in `values`, those of the section holding it
 async fn store_title(
     conn: &mut PgConnection,
     project_id: Uuid,
     title: &values::RoleField<'_>,
-    id: Uuid,
-    view: String,
-    values: FieldValues,
+    values: &FieldValues,
 ) -> Result<(), DbError> {
-    let section = Section {
-        id,
-        view,
-        values,
-        sub_sections: HashMap::new(),
-        children: vec![],
-    };
-    let mut probe = title.clone();
-    probe.sub_path.clear();
     // an emptied or removed title doesn't blank the name the project is known by
-    let text = match probe.get(&section) {
+    let text = match title.get_in(values) {
         Some(FieldValue::Text(text)) if !text.is_empty() => text.clone(),
         _ => return Ok(()),
     };
@@ -630,6 +635,8 @@ pub async fn add_child(
 /// What [`delete_subtree`] deleted, whose files the caller has to delete
 #[derive(Debug, Default, PartialEq)]
 pub struct DeletedSubtree {
+    /// The deleted sections: the section and the ones below it
+    pub sections: Vec<Uuid>,
     /// The yrs documents of the deleted sections
     pub docs: Vec<Uuid>,
     /// The uploaded files referenced by the deleted sections, possibly still referenced by other
@@ -643,13 +650,13 @@ pub async fn delete_subtree(
     project_id: Uuid,
     id: Uuid,
 ) -> Result<DeletedSubtree, DbError> {
-    let rows: Vec<(Json<FieldValues>, Vec<Uuid>)> = sqlx::query_as(
+    let rows: Vec<(Uuid, Json<FieldValues>, Vec<Uuid>)> = sqlx::query_as(
         "WITH RECURSIVE subtree AS (
              SELECT id FROM project_sections WHERE id = $1 AND project_id = $2
              UNION ALL
              SELECT s.id FROM project_sections s JOIN subtree t ON s.parent_id = t.id
          )
-         SELECT s.field_values,
+         SELECT s.id, s.field_values,
                 ARRAY(SELECT d.doc_id FROM project_section_docs d WHERE d.section_id = s.id)
          FROM project_sections s JOIN subtree t ON s.id = t.id",
     )
@@ -658,7 +665,8 @@ pub async fn delete_subtree(
     .fetch_all(&mut *conn)
     .await?;
     let mut deleted = DeletedSubtree::default();
-    for (Json(values), docs) in rows {
+    for (section, Json(values), docs) in rows {
+        deleted.sections.push(section);
         deleted.docs.extend(docs);
         deleted.files.extend(
             values::collect_refs(&values)
@@ -749,21 +757,15 @@ async fn move_to(
     Ok(())
 }
 
-/// Moves the child `id` directly after the child `after` (into `after`'s parent). The caller
-/// checks that the parent accepts the view.
+/// Moves the child `id` directly after the child `after` of `parent_id`. The caller holds
+/// [`lock_project`] and checks that `after` is a child of `parent_id`, which accepts the view.
 pub async fn move_after(
     conn: &mut PgConnection,
     project_id: Uuid,
     id: Uuid,
+    parent_id: Uuid,
     after: Uuid,
 ) -> Result<(), DbError> {
-    lock_project(conn, project_id).await?;
-    let after_row = get(&mut *conn, project_id, after).await?;
-    let (Some(parent_id), None) = (after_row.parent_id, &after_row.slot) else {
-        return Err(DbError::Conflict(
-            "sections can only be moved next to children".to_string(),
-        ));
-    };
     if id == after {
         return Ok(());
     }
@@ -772,16 +774,14 @@ pub async fn move_after(
     move_to(conn, project_id, id, parent_id, position).await
 }
 
-/// Moves the child `id` to become the first child of `parent_id`. The caller checks that the
-/// parent accepts the view.
+/// Moves the child `id` to become the first child of `parent_id`. The caller holds
+/// [`lock_project`] and checks that the parent exists and accepts the view.
 pub async fn move_child_of(
     conn: &mut PgConnection,
     project_id: Uuid,
     id: Uuid,
     parent_id: Uuid,
 ) -> Result<(), DbError> {
-    lock_project(conn, project_id).await?;
-    get(&mut *conn, project_id, parent_id).await?;
     lock_children(conn, parent_id).await?;
     let min: Option<f64> = sqlx::query_scalar(
         "SELECT MIN(position) FROM project_sections WHERE parent_id = $1 AND slot IS NULL AND id != $2",
@@ -835,26 +835,34 @@ pub async fn all_doc_ids<'e>(
     .await?)
 }
 
-/// The layout of the project and its complete tree, see [`reconcile`]
-pub async fn reconcile_project(
+/// What [`reconcile`] added and the value `under_lock` returned while the project was locked
+/// for it, `None` if nothing was missing
+pub type ReconciledUnderLock<T> = Option<(T, Vec<Reconciled>)>;
+
+/// The layout of the project, its complete tree and what was added, see [`reconcile`]
+pub async fn reconcile_project<T>(
     pool: &PgPool,
     project_id: Uuid,
-) -> Result<(TemplateLayout, ProjectViews), DbError> {
+    under_lock: impl FnOnce() -> T,
+) -> Result<(TemplateLayout, ProjectViews, ReconciledUnderLock<T>), DbError> {
     let layout = layout_for(pool, project_id).await?;
-    reconcile(pool, project_id, layout).await
+    reconcile(pool, project_id, layout, under_lock).await
 }
 
 /// Adds what the layout requires but the project lacks (see [`values::reconcile`]) and returns
-/// the layout and the complete tree. Only locks and writes if something is missing; the layout is
-/// read again under the lock then, in case the template changed in the meantime.
-pub async fn reconcile(
+/// the layout, the complete tree and the changes, e.g. to tell the editors (see
+/// `CollabManager::reconcile`, whose `under_lock` takes the ticket ordering the notifications
+/// with the commits). Only locks and writes if something is missing; the layout is read again
+/// under the lock then, in case the template changed in the meantime.
+pub async fn reconcile<T>(
     pool: &PgPool,
     project_id: Uuid,
     layout: TemplateLayout,
-) -> Result<(TemplateLayout, ProjectViews), DbError> {
+    under_lock: impl FnOnce() -> T,
+) -> Result<(TemplateLayout, ProjectViews, ReconciledUnderLock<T>), DbError> {
     let mut tree = get_tree(pool, project_id).await?;
     if !values::needs_reconcile(&layout, &tree) {
-        return Ok((layout, tree));
+        return Ok((layout, tree, None));
     }
 
     let mut tx = pool.begin().await?;
@@ -864,12 +872,13 @@ pub async fn reconcile(
             "the project hasn't been converted to v2 yet".to_string(),
         ));
     }
+    let locked = under_lock();
     let layout = layout_for(&mut *tx, project_id).await?;
     tree = get_tree(&mut *tx, project_id).await?;
     let changes = values::reconcile(&layout, &mut tree);
     apply_reconciled(&mut tx, project_id, &changes, &layout).await?;
     tx.commit().await?;
-    Ok((layout, tree))
+    Ok((layout, tree, Some((locked, changes))))
 }
 
 /// Like [`reconcile_project`] after the template of the project changed: also updates the cached
@@ -878,7 +887,7 @@ pub async fn template_changed(
     pool: &PgPool,
     project_id: Uuid,
 ) -> Result<(TemplateLayout, ProjectViews), DbError> {
-    let (layout, tree) = reconcile_project(pool, project_id).await?;
+    let (layout, tree, _) = reconcile_project(pool, project_id, || ()).await?;
     let mut tx = pool.begin().await?;
     sync_title(&mut tx, project_id, &layout).await?;
     tx.commit().await?;
@@ -913,26 +922,14 @@ pub async fn apply_reconciled(
                 slot,
                 section,
             } => insert_tree(conn, project_id, *parent_id, Some(slot), 0.0, section).await?,
-            Reconciled::Fields { section_id, set } => {
+            Reconciled::Fields {
+                section_id, set, ..
+            } => {
                 write_values(conn, project_id, *section_id, set, &[], layout).await?;
             }
         }
     }
     Ok(())
-}
-
-/// The names of the persons in `ids` that exist
-pub async fn person_names<'e>(
-    exec: impl PgExecutor<'e>,
-    ids: &[Uuid],
-) -> Result<HashMap<Uuid, String>, DbError> {
-    let names: Vec<(Uuid, String)> = sqlx::query_as(
-        "SELECT id, concat_ws(' ', first_names, last_names) FROM persons WHERE id = ANY($1)",
-    )
-    .bind(ids)
-    .fetch_all(exec)
-    .await?;
-    Ok(names.into_iter().collect())
 }
 
 /// Every person referenced in `values` (recursively), for callers that resolve them
@@ -1030,9 +1027,11 @@ mod tests {
         let (project, _) = seed_project(&pool).await;
         let layout = legacy_layout();
         assert!(!has_sections(&pool, project).await.unwrap());
-        let (_, tree) = reconcile(&pool, project, layout.clone()).await.unwrap();
+        let (_, tree, changed) = reconcile(&pool, project, layout.clone(), || ()).await.unwrap();
+        assert!(changed.is_some());
         assert_eq!(tree.0.len(), 3);
-        let (_, again) = reconcile(&pool, project, layout.clone()).await.unwrap();
+        let (_, again, changed) = reconcile(&pool, project, layout.clone(), || ()).await.unwrap();
+        assert!(changed.is_none_or(|(_, changes)| changes.is_empty()));
         assert_eq!(tree, again);
         let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM project_sections")
             .fetch_one(&pool)
@@ -1044,7 +1043,7 @@ mod tests {
     #[sqlx::test]
     async fn children_keep_their_order_and_docs(pool: PgPool) -> sqlx::Result<()> {
         let (project, _) = seed_project(&pool).await;
-        let (_, tree) = reconcile(&pool, project, legacy_layout()).await.unwrap();
+        let (_, tree, _) = reconcile(&pool, project, legacy_layout(), || ()).await.unwrap();
         let contents = tree.0[CONTENTS_VIEW].id;
         let a = chapter(&pool, project, contents, None).await;
         let c = chapter(&pool, project, contents, None).await;
@@ -1084,7 +1083,7 @@ mod tests {
     #[sqlx::test]
     async fn moves_reject_cycles_and_renormalize(pool: PgPool) -> sqlx::Result<()> {
         let (project, _) = seed_project(&pool).await;
-        let (_, tree) = reconcile(&pool, project, legacy_layout()).await.unwrap();
+        let (_, tree, _) = reconcile(&pool, project, legacy_layout(), || ()).await.unwrap();
         let contents = tree.0[CONTENTS_VIEW].id;
         let a = chapter(&pool, project, contents, None).await;
         let b = chapter(&pool, project, contents, None).await;
@@ -1092,12 +1091,13 @@ mod tests {
         let inner = chapter(&pool, project, a, None).await;
 
         let mut tx = pool.begin().await?;
+        lock_project(&mut tx, project).await.unwrap();
         assert!(matches!(
             move_child_of(&mut tx, project, a, inner).await,
             Err(DbError::Conflict(_))
         ));
         assert!(matches!(
-            move_after(&mut tx, project, a, inner).await,
+            move_after(&mut tx, project, a, a, inner).await,
             Err(DbError::Conflict(_))
         ));
         drop(tx);
@@ -1112,7 +1112,8 @@ mod tests {
             .execute(&pool)
             .await?;
         let mut tx = pool.begin().await?;
-        move_after(&mut tx, project, c, a).await.unwrap();
+        lock_project(&mut tx, project).await.unwrap();
+        move_after(&mut tx, project, c, contents, a).await.unwrap();
         tx.commit().await?;
         assert_eq!(
             child_ids(&get_tree(&pool, project).await.unwrap(), CONTENTS_VIEW),
@@ -1120,6 +1121,7 @@ mod tests {
         );
 
         let mut tx = pool.begin().await?;
+        lock_project(&mut tx, project).await.unwrap();
         move_child_of(&mut tx, project, b, a).await.unwrap();
         tx.commit().await?;
         let tree = get_tree(&pool, project).await.unwrap();
@@ -1139,7 +1141,7 @@ mod tests {
     async fn concurrent_writes_of_different_fields_survive(pool: PgPool) -> sqlx::Result<()> {
         let (project, _) = seed_project(&pool).await;
         let layout = legacy_layout();
-        let (_, tree) = reconcile(&pool, project, layout.clone()).await.unwrap();
+        let (_, tree, _) = reconcile(&pool, project, layout.clone(), || ()).await.unwrap();
         let metadata = tree.0[METADATA_VIEW].id;
 
         let mut first = pool.begin().await?;
@@ -1183,7 +1185,7 @@ mod tests {
     async fn sync_title_reads_the_title_field(pool: PgPool) -> sqlx::Result<()> {
         let (project, _) = seed_project(&pool).await;
         let layout = legacy_layout();
-        let (_, tree) = reconcile(&pool, project, layout.clone()).await.unwrap();
+        let (_, tree, _) = reconcile(&pool, project, layout.clone(), || ()).await.unwrap();
         // e.g. the title field of the new template, written while another template was set
         sqlx::query("UPDATE project_sections SET field_values = field_values || $2 WHERE id = $1")
             .bind(tree.0[METADATA_VIEW].id)
@@ -1221,6 +1223,24 @@ mod tests {
     }
 
     #[sqlx::test]
+    async fn top_level_fields_are_looked_up_in_the_projects_layout(
+        pool: PgPool,
+    ) -> sqlx::Result<()> {
+        let (project, _) = seed_project(&pool).await;
+        let (_, tree, _) = reconcile(&pool, project, legacy_layout(), || ()).await.unwrap();
+        let metadata = tree.0[METADATA_VIEW].id;
+        let fields = top_level_fields(&pool, project, metadata).await.unwrap();
+        assert!(fields.iter().any(|field| field == TITLE));
+        assert!(!fields.iter().any(|field| field == "nope"));
+        let (other, _) = seed_project(&pool).await;
+        assert!(matches!(
+            top_level_fields(&pool, other, metadata).await,
+            Err(DbError::NotFound(_))
+        ));
+        Ok(())
+    }
+
+    #[sqlx::test]
     async fn moving_the_title_field_updates_the_titles(pool: PgPool) -> sqlx::Result<()> {
         let (project, team) = seed_project(&pool).await;
         let old = legacy_layout();
@@ -1229,7 +1249,7 @@ mod tests {
         projects::update_template(&pool, project, Some(template))
             .await
             .unwrap();
-        let (_, tree) = reconcile(&pool, project, old.clone()).await.unwrap();
+        let (_, tree, _) = reconcile(&pool, project, old.clone(), || ()).await.unwrap();
         sqlx::query("UPDATE project_sections SET field_values = field_values || $2 WHERE id = $1")
             .bind(tree.0[METADATA_VIEW].id)
             .bind(Json(FieldValues(HashMap::from([(
@@ -1240,9 +1260,10 @@ mod tests {
             .await?;
 
         // the title stays where it was: nothing to do
-        template_layout_changed(&pool, template, &old, &old)
+        let changed = template_layout_changed(&pool, template, &old, &old)
             .await
             .unwrap();
+        assert!(changed.is_empty(), "the layout didn't change");
         assert_eq!(
             projects::get_title(&pool, project).await.unwrap(),
             "Old title"
@@ -1261,9 +1282,10 @@ mod tests {
                 _ => {}
             }
         }
-        template_layout_changed(&pool, template, &old, &new)
+        let changed = template_layout_changed(&pool, template, &old, &new)
             .await
             .unwrap();
+        assert_eq!(changed, vec![project]);
         assert_eq!(
             projects::get_title(&pool, project).await.unwrap(),
             "Subtitle"
@@ -1275,7 +1297,7 @@ mod tests {
     async fn title_and_persons_are_kept_in_sync(pool: PgPool) -> sqlx::Result<()> {
         let (project, team) = seed_project(&pool).await;
         let layout = legacy_layout();
-        let (_, tree) = reconcile(&pool, project, layout.clone()).await.unwrap();
+        let (_, tree, _) = reconcile(&pool, project, layout.clone(), || ()).await.unwrap();
         let metadata = tree.0[METADATA_VIEW].id;
         let person: Uuid = sqlx::query_scalar(
             "INSERT INTO persons (last_names, owner_team_id) VALUES ('Lovelace', $1) RETURNING id",
@@ -1387,7 +1409,7 @@ mod tests {
     async fn deleting_a_project_with_its_own_persons_works(pool: PgPool) -> sqlx::Result<()> {
         let (project, _) = seed_project(&pool).await;
         let layout = legacy_layout();
-        let (_, tree) = reconcile(&pool, project, layout.clone()).await.unwrap();
+        let (_, tree, _) = reconcile(&pool, project, layout.clone(), || ()).await.unwrap();
         let person: Uuid = sqlx::query_scalar(
             "INSERT INTO persons (last_names, project_id) VALUES ('Local', $1) RETURNING id",
         )
@@ -1424,7 +1446,7 @@ mod tests {
             .await
             .unwrap();
         let layout = legacy_layout();
-        let (_, tree) = reconcile(&pool, project, layout.clone()).await.unwrap();
+        let (_, tree, _) = reconcile(&pool, project, layout.clone(), || ()).await.unwrap();
         let person: Uuid = sqlx::query_scalar(
             "INSERT INTO persons (last_names, owner_team_id) VALUES ('Team person', $1) RETURNING id",
         )

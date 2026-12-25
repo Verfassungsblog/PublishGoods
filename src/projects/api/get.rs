@@ -133,6 +133,9 @@ pub(crate) mod integration_tests {
             .manage(pool)
             .manage(dummy_settings())
             .manage(SessionStorage::new())
+            .manage(std::sync::Arc::new(
+                crate::projects::collab::CollabManager::default(),
+            ))
             .attach(Template::fairing())
             .mount(
                 "/",

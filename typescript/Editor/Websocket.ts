@@ -1,4 +1,5 @@
 import {show_alert} from "../tools";
+import {Emitter, Reconnector, socket_url} from "./Reconnect";
 
 export enum WebsocketMessageType {
     CONNECT = 10,
@@ -59,38 +60,17 @@ export function WebsocketClient(projectId: string) {
     let ws: WebSocket | null = null;
     let clientId: string | null = null;
     let connection_end_requested: boolean = false;
-    let first_connection: boolean = true;
-    let connection_lost_alerted: boolean = false;
-    let reconnect_attempts: number = 0;
-    let reconnect_timer: ReturnType<typeof setTimeout> | null = null;
 
-    const handlers: { [K in keyof WebsocketEventMap]?: ((data: WebsocketEventMap[K]) => void)[] } = {};
-
-    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const url = `${protocol}//${window.location.host}/api/projects/${projectId}/websocket`;
-
-    const RECONNECT_BASE_DELAY_MS = 1000;
-    const RECONNECT_MAX_DELAY_MS = 30000;
-
-    /**
-     * Exponential backoff with jitter: ~1s, 2s, 4s, ... capped at 30s (each randomized to 50-100%).
-     */
-    function nextReconnectDelay(): number {
-        const exp = Math.min(RECONNECT_MAX_DELAY_MS, RECONNECT_BASE_DELAY_MS * 2 ** reconnect_attempts);
-        reconnect_attempts++;
-        return exp * (0.5 + Math.random() * 0.5);
-    }
-
-    function scheduleReconnect(): void {
-        if (reconnect_timer !== null) return;
-        const delay = nextReconnectDelay();
-        reconnect_timer = setTimeout(() => {
-            reconnect_timer = null;
-            if (connection_end_requested) return;
-            // Failures are handled by onclose scheduling the next attempt.
-            connect().catch(() => {});
-        }, delay);
-    }
+    const events = new Emitter<WebsocketEventMap>();
+    const url = socket_url(`/api/projects/${projectId}/websocket`);
+    const reconnector = new Reconnector(() => {
+        if (connection_end_requested) return;
+        // Failures are handled by onclose scheduling the next attempt.
+        connect().catch(() => {});
+    }, {
+        lost: 'Verbindung zum Server verloren. Versuche, die Verbindung wiederherzustellen...',
+        restored: 'Verbindung zum Server wiederhergestellt!',
+    });
 
     function connect(): Promise<void> {
         return new Promise((resolve, reject) => {
@@ -104,12 +84,10 @@ export function WebsocketClient(projectId: string) {
                 opened = true;
                 opened_time = performance.now();
                 console.log('WebSocket connected');
-                // Also a reconnect if the very first attempts failed and an alert was shown.
-                const reconnect = !first_connection || connection_lost_alerted;
-                first_connection = false;
+                const reconnect = reconnector.opened();
                 resolve();
                 // Every (re)connection is a fresh server-side session, so listeners must redo the handshake.
-                trigger('open', { reconnect });
+                events.emit('open', { reconnect });
             };
 
             socket.onerror = (error) => {
@@ -137,29 +115,10 @@ export function WebsocketClient(projectId: string) {
                 if (!opened) reject(new Error(`WebSocket closed before opening (code ${event.code})`));
                 if(!connection_end_requested) { // Only try to reconnect if disconnect wasn't requested by the user
                     console.log('WebSocket closed. Trying to reconnect...');
-                    // Signal to user that connection is lost (once, not per retry)
-                    if (!connection_lost_alerted) {
-                        connection_lost_alerted = true;
-                        show_alert('Verbindung zum Server verloren. Versuche, die Verbindung wiederherzustellen...', 'warning');
-                    }
-                    scheduleReconnect();
+                    reconnector.lost();
                 }
             };
         });
-    }
-
-    function on<K extends keyof WebsocketEventMap>(event: K, handler: (data: WebsocketEventMap[K]) => void): void {
-        if (!handlers[event]) {
-            handlers[event] = [];
-        }
-        handlers[event]!.push(handler);
-    }
-
-    function trigger<K extends keyof WebsocketEventMap>(event: K, data: WebsocketEventMap[K]): void {
-        const eventHandlers = handlers[event];
-        if (eventHandlers) {
-            eventHandlers.forEach(handler => handler(data));
-        }
     }
 
     function handleMessage(data: ArrayBuffer): void {
@@ -173,37 +132,30 @@ export function WebsocketClient(projectId: string) {
             case WebsocketMessageType.WELCOME:
                 const welcome: WelcomeMessage = JSON.parse(new TextDecoder().decode(payload));
                 clientId = welcome.client_id;
-                // Only now is the connection proven usable: the server accepted the session. Resetting
-                // the backoff on mere socket open would let a server that accepts and immediately closes
-                // be retried at the minimum delay forever.
-                reconnect_attempts = 0;
-                if (connection_lost_alerted) {
-                    connection_lost_alerted = false;
-                    show_alert('Verbindung zum Server wiederhergestellt!', 'success');
-                }
-                trigger('welcome', welcome);
+                reconnector.established();
+                events.emit('welcome', welcome);
                 break;
             case WebsocketMessageType.DOCUPDATE:
-                trigger('docUpdate', payload);
+                events.emit('docUpdate', payload);
                 break;
             case WebsocketMessageType.RECEIVEDDOCUPDATE:
-                trigger('receivedDocUpdate', null);
+                events.emit('receivedDocUpdate', null);
                 break;
             case WebsocketMessageType.SETCURSOR:
                 const setCursor: SetCursorMessage = JSON.parse(new TextDecoder().decode(payload));
-                trigger('setCursor', setCursor);
+                events.emit('setCursor', setCursor);
                 break;
             case WebsocketMessageType.REMOVECURSOR:
                 const removeCursor: RemoveCursorMessage = JSON.parse(new TextDecoder().decode(payload));
-                trigger('removeCursor', removeCursor);
+                events.emit('removeCursor', removeCursor);
                 break;
             case WebsocketMessageType.DISCONNECT:
                 const disconnect: DisconnectMessage = JSON.parse(new TextDecoder().decode(payload));
-                trigger('disconnect', disconnect);
+                events.emit('disconnect', disconnect);
                 break;
             case WebsocketMessageType.ERROR:
                 const error: ErrorMessage = JSON.parse(new TextDecoder().decode(payload));
-                trigger('error', error);
+                events.emit('error', error);
                 break;
             default:
                 console.warn('Unknown WebSocket message type:', type);
@@ -243,11 +195,7 @@ export function WebsocketClient(projectId: string) {
 
     function sendDisconnect(): void {
         connection_end_requested = true;
-        first_connection = true;
-        if (reconnect_timer !== null) {
-            clearTimeout(reconnect_timer);
-            reconnect_timer = null;
-        }
+        reconnector.stop();
         if (clientId && ws && ws.readyState === WebSocket.OPEN) {
             const msg: DisconnectMessage = { client_id: clientId };
             sendJson(WebsocketMessageType.DISCONNECT, msg);
@@ -279,7 +227,7 @@ export function WebsocketClient(projectId: string) {
 
     return {
         connect,
-        on,
+        on: events.on,
         sendConnect,
         sendGetDoc,
         sendDocUpdate,

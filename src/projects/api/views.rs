@@ -7,12 +7,13 @@ use crate::db::repositories::{DbError, project_sections, projects};
 use crate::db::section_content;
 use crate::import::processing::custom_field_rows;
 use crate::permissions::AuthorizedProject;
+use crate::projects::collab::{CollabConn, CollabManager, SectionChange, ServerMsg};
 use crate::projects::websocket::WebsocketManager;
 use crate::settings::Settings;
 use crate::storage::project_storage::current::PersonUuidOrString;
 use crate::templates_editor::template::{
     FieldRole, FieldType, FieldValue, FieldValueKind, FieldValues, ProjectViews, Section,
-    TemplateLayout,
+    TemplateLayout, View,
 };
 use crate::templates_editor::values::{self, Placement};
 use crate::utils::api_helpers::{APIResult, ApiError, ApiErrorType};
@@ -22,6 +23,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::{PgConnection, PgPool};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
+use std::time::Instant;
 use uuid::Uuid;
 use vb_exchange::projects::Person;
 
@@ -140,10 +142,16 @@ fn node(
 }
 
 /// GET /api/projects/<project_id>/tree
-/// Creates missing sections required by the layout first (see `values::reconcile`).
+/// Creates missing sections required by the layout first (see `values::reconcile`); the other
+/// connected editors (see `projects::collab`) are told what was added.
 #[get("/api/projects/<_>/tree")]
-pub async fn get_tree(pool: &State<PgPool>, auth: AuthorizedProject) -> APIResult<Vec<TreeNode>> {
-    let (layout, tree) = project_sections::reconcile_project(pool.inner(), auth.id).await?;
+pub async fn get_tree(
+    pool: &State<PgPool>,
+    collab: &State<Arc<CollabManager>>,
+    conn: CollabConn,
+    auth: AuthorizedProject,
+) -> APIResult<Vec<TreeNode>> {
+    let (layout, tree) = collab.reconcile(pool.inner(), auth.id, conn.0).await?;
     Ok(tree_nodes(&layout, &tree).into())
 }
 
@@ -212,9 +220,11 @@ pub async fn get_section(
 pub type SectionsPatch = HashMap<Uuid, HashMap<String, Option<FieldValue>>>;
 
 /// A checked patch of one section
-struct SectionWrite {
+struct SectionWrite<'a> {
     id: Uuid,
-    view: String,
+    view: &'a View,
+    /// The written top level fields: the patched ones and those values were moved aside to
+    fields: Vec<String>,
     write: values::ClientWrite,
     /// The values before the write
     stored: FieldValues,
@@ -225,11 +235,18 @@ struct SectionWrite {
 /// value is validated against its field first; if one is invalid, nothing is written and the
 /// errors are answered by section and field ([`FieldErrors`]). Uploaded files no value references
 /// any more are deleted.
+///
+/// Fields written (patched, or a value moved aside to) that are locked by another connection than
+/// the request's [`CollabConn`] (see `projects::collab`) reject the whole patch with
+/// [`ApiErrorType::FieldsLocked`], before invalid values do. The written values are published to
+/// the connected editors.
 #[patch("/api/projects/<_>/sections", data = "<patch>")]
 pub async fn patch_sections(
     patch: Json<SectionsPatch>,
     pool: &State<PgPool>,
     settings: &State<Settings>,
+    collab: &State<Arc<CollabManager>>,
+    conn: CollabConn,
     auth: AuthorizedProject,
 ) -> APIResult<HashMap<Uuid, FieldValues>> {
     let pool = pool.inner();
@@ -241,6 +258,7 @@ pub async fn patch_sections(
     // document to a group
     let mut tx = pool.begin().await.map_err(DbError::from)?;
     project_sections::lock_project(&mut tx, project_id).await?;
+    let ticket = collab.ticket(project_id, conn.0);
     let layout = project_sections::layout_for(&mut *tx, project_id).await?;
     let rows = project_sections::get_many(&mut *tx, project_id, &ids).await?;
     let mut rows: HashMap<Uuid, project_sections::StoredSection> =
@@ -248,6 +266,8 @@ pub async fn patch_sections(
 
     let mut errors = FieldErrors::new();
     let mut writes = Vec::new();
+    // the patched fields of the sections with invalid values, which aren't written
+    let mut invalid: Vec<(Uuid, Vec<String>)> = Vec::new();
     let mut persons = Vec::new();
     let uploads = settings.project_uploads_dir(project_id);
     for (section_id, fields) in patch {
@@ -260,13 +280,20 @@ pub async fn patch_sections(
             )
             .into());
         };
+        let mut names: Vec<String> = fields.keys().cloned().collect();
         let write = match values::apply_client_values(view, &row.values, fields) {
             Ok(write) => write,
             Err(section_errors) => {
                 errors.insert(section_id, section_errors);
+                invalid.push((section_id, names));
                 continue;
             }
         };
+        for name in write.set.0.keys().chain(&write.remove) {
+            if !names.contains(name) {
+                names.push(name.clone());
+            }
+        }
         // only references the client added are checked: the written values also hold stored
         // ones the client can't change (moved aside or kept in groups), which may reference a
         // file or person that is gone and must not make the field unsaveable
@@ -294,11 +321,26 @@ pub async fn patch_sections(
         }
         writes.push(SectionWrite {
             id: section_id,
-            view: row.view,
+            view,
+            fields: names,
             write,
             stored: row.values,
         });
     }
+    // also the fields of the invalid values: the client learns they are locked before it
+    // corrects them
+    let checked = writes
+        .iter()
+        .map(|write| (write.id, &write.fields))
+        .chain(invalid.iter().map(|(id, fields)| (*id, fields)));
+    collab.check_writable(
+        project_id,
+        conn.0,
+        checked.flat_map(|(section_id, fields)| {
+            fields.iter().map(move |field| (section_id, field.as_str()))
+        }),
+        Instant::now(),
+    )?;
     if !errors.is_empty() {
         return Err(ApiError::invalid_values(errors));
     }
@@ -311,10 +353,12 @@ pub async fn patch_sections(
     crate::persons::ensure_linkable(&mut *tx, project_id, &links, "person").await?;
 
     let mut result = HashMap::new();
+    let mut changed = Vec::new();
     let mut removed_files = Vec::new();
     for SectionWrite {
         id,
         view,
+        fields,
         write,
         stored,
     } in writes
@@ -329,16 +373,21 @@ pub async fn patch_sections(
         )
         .await?;
         removed_files.extend(values::removed_files(&stored, &values));
+        changed.push(SectionChange::new(
+            id,
+            Some(&view.fields),
+            fields.into_iter().map(|field| {
+                let value = values.0.get(&field).cloned();
+                (field, value)
+            }),
+        ));
         // answer with what the editor shows, like `get_section`
-        let values = match layout.view(&view) {
-            Some(view) => values::split_values(&view.fields, values).0,
-            None => values,
-        };
-        result.insert(id, values);
+        result.insert(id, values::split_values(&view.fields, values).0);
     }
     let removed_files =
         project_sections::unreferenced_files(&mut *tx, project_id, &removed_files).await?;
     tx.commit().await.map_err(DbError::from)?;
+    ticket.publish_values(pool, changed);
     delete_uploads(settings, project_id, &removed_files).await;
     crate::db::repositories::folders::touch_project_last_interaction(pool, project_id).await?;
     Ok(result.into())
@@ -364,6 +413,7 @@ pub enum OrphanedValueAction {
     "/api/projects/<_>/sections/<section_id>/orphaned_values/<key>",
     data = "<action>"
 )]
+#[allow(clippy::too_many_arguments)]
 pub async fn resolve_orphaned_value(
     section_id: &str,
     key: &str,
@@ -371,6 +421,8 @@ pub async fn resolve_orphaned_value(
     pool: &State<PgPool>,
     settings: &State<Settings>,
     websocket_manager: &State<Arc<WebsocketManager>>,
+    collab: &State<Arc<CollabManager>>,
+    conn: CollabConn,
     auth: AuthorizedProject,
 ) -> APIResult<SectionValues> {
     let pool = pool.inner();
@@ -379,6 +431,7 @@ pub async fn resolve_orphaned_value(
     // like `patch_sections`: the stored values must not change until they are written
     let mut tx = pool.begin().await.map_err(DbError::from)?;
     project_sections::lock_project(&mut tx, project_id).await?;
+    let ticket = collab.ticket(project_id, conn.0);
     let layout = project_sections::layout_for(&mut *tx, project_id).await?;
     let row = project_sections::get(&mut *tx, project_id, section_id).await?;
     let view = layout.view(&row.view).ok_or_else(|| {
@@ -482,6 +535,14 @@ pub async fn resolve_orphaned_value(
         write.set.0.remove(key);
         write.remove.push(key.to_string());
     }
+    // the written fields, which another connection may be editing, like in `patch_sections`
+    let fields: Vec<String> = write.set.0.keys().chain(&write.remove).cloned().collect();
+    collab.check_writable(
+        project_id,
+        conn.0,
+        fields.iter().map(|field| (section_id, field.as_str())),
+        Instant::now(),
+    )?;
 
     let values = project_sections::write_values(
         &mut tx,
@@ -496,13 +557,23 @@ pub async fn resolve_orphaned_value(
     let removed_files =
         project_sections::unreferenced_files(&mut *tx, project_id, &removed_files).await?;
     tx.commit().await.map_err(DbError::from)?;
+    let changed = SectionChange::new(
+        section_id,
+        Some(&view.fields),
+        fields.into_iter().map(|field| {
+            let value = values.0.get(&field).cloned();
+            (field, value)
+        }),
+    );
+    ticket.publish_values(pool, vec![changed]);
+    let section = SectionValues::new(&layout, row, values);
     // a deleted block editor value takes its document with it, a deleted upload its file
     if deleted {
         delete_docs(settings, websocket_manager, &docs).await;
     }
     delete_uploads(settings, project_id, &removed_files).await;
 
-    Ok(SectionValues::new(&layout, row, values).into())
+    Ok(section.into())
 }
 
 #[derive(Deserialize, Debug)]
@@ -521,6 +592,8 @@ pub async fn add_child(
     parent_id: &str,
     child: Json<NewChild>,
     pool: &State<PgPool>,
+    collab: &State<Arc<CollabManager>>,
+    conn: CollabConn,
     auth: AuthorizedProject,
 ) -> APIResult<TreeNode> {
     let pool = pool.inner();
@@ -544,6 +617,7 @@ pub async fn add_child(
     let mut tx = pool.begin().await.map_err(DbError::from)?;
     project_sections::add_child(&mut tx, auth.id, parent_id, child.after, &section).await?;
     tx.commit().await.map_err(DbError::from)?;
+    collab.publish(auth.id, conn.0, ServerMsg::TreeChanged);
     Ok(node(&layout, &section, None, false).into())
 }
 
@@ -589,6 +663,8 @@ pub async fn delete_section(
     pool: &State<PgPool>,
     settings: &State<Settings>,
     websocket_manager: &State<Arc<WebsocketManager>>,
+    collab: &State<Arc<CollabManager>>,
+    conn: CollabConn,
     auth: AuthorizedProject,
 ) -> APIResult<()> {
     let pool = pool.inner();
@@ -608,6 +684,14 @@ pub async fn delete_section(
     let deleted = project_sections::delete_subtree(&mut tx, auth.id, section_id).await?;
     let files = project_sections::unreferenced_files(&mut *tx, auth.id, &deleted.files).await?;
     tx.commit().await.map_err(DbError::from)?;
+    collab.release(auth.id, Some(&deleted.sections));
+    collab.publish(
+        auth.id,
+        conn.0,
+        ServerMsg::SectionDeleted {
+            section_ids: deleted.sections,
+        },
+    );
     delete_docs(settings, websocket_manager, &deleted.docs).await;
     delete_uploads(settings, auth.id, &files).await;
     Ok(().into())
@@ -652,6 +736,8 @@ pub async fn move_section(
     section_id: &str,
     target: Json<MoveTarget>,
     pool: &State<PgPool>,
+    collab: &State<Arc<CollabManager>>,
+    conn: CollabConn,
     auth: AuthorizedProject,
 ) -> APIResult<()> {
     let pool = pool.inner();
@@ -664,16 +750,20 @@ pub async fn move_section(
     if section.slot.is_some() {
         return Err(ApiErrorType::Conflict("only added sections can be moved".into()).into());
     }
-    let parent_id = match &*target {
-        MoveTarget::After(after) => project_sections::get(&mut *tx, auth.id, *after)
-            .await?
-            .parent_id
-            .ok_or_else(|| {
-                ApiError::from(ApiErrorType::Conflict(
-                    "sections can only be moved next to children".into(),
-                ))
-            })?,
-        MoveTarget::ChildOf(parent_id) => *parent_id,
+    let parent_id = match *target {
+        MoveTarget::After(after) => {
+            let after = project_sections::get(&mut *tx, auth.id, after).await?;
+            match (after.parent_id, after.slot) {
+                (Some(parent_id), None) => parent_id,
+                _ => {
+                    return Err(ApiErrorType::Conflict(
+                        "sections can only be moved next to children".into(),
+                    )
+                    .into());
+                }
+            }
+        }
+        MoveTarget::ChildOf(parent_id) => parent_id,
     };
     let parent = project_sections::get(&mut *tx, auth.id, parent_id).await?;
     if !layout.accepts_child(&parent.view, &section.view) {
@@ -686,13 +776,14 @@ pub async fn move_section(
 
     match target.into_inner() {
         MoveTarget::After(after) => {
-            project_sections::move_after(&mut tx, auth.id, section_id, after).await?
+            project_sections::move_after(&mut tx, auth.id, section_id, parent_id, after).await?
         }
         MoveTarget::ChildOf(parent_id) => {
             project_sections::move_child_of(&mut tx, auth.id, section_id, parent_id).await?
         }
     }
     tx.commit().await.map_err(DbError::from)?;
+    collab.publish(auth.id, conn.0, ServerMsg::TreeChanged);
     Ok(().into())
 }
 
@@ -716,6 +807,9 @@ mod integration_tests {
         settings: Settings,
         project: Uuid,
         team: Uuid,
+        /// The logged in user
+        user: Uuid,
+        collab: Arc<CollabManager>,
     }
 
     async fn world(pool: PgPool) -> World {
@@ -731,9 +825,11 @@ mod integration_tests {
             .hash_password(b"correct horse", &SaltString::generate(&mut OsRng))
             .unwrap()
             .to_string();
-        users::insert(&pool, "editor@example.com", "Editor", &hash, team)
+        let user = users::insert(&pool, "editor@example.com", "Editor", &hash, team)
             .await
-            .unwrap();
+            .unwrap()
+            .id;
+        let collab = Arc::new(CollabManager::default());
         let project = Uuid::new_v4();
         projects::insert(&pool, project, "Book", None, None, None, team)
             .await
@@ -748,6 +844,7 @@ mod integration_tests {
                 Arc::new(settings.clone()),
             )))
             .manage(SessionStorage::new())
+            .manage(collab.clone())
             .attach(Template::fairing())
             .register("/api", catchers![crate::permissions::api_error_catcher])
             .mount(
@@ -785,6 +882,8 @@ mod integration_tests {
             settings,
             project,
             team,
+            user,
+            collab,
         }
     }
 
@@ -1622,6 +1721,202 @@ mod integration_tests {
             )
             .await;
         assert_eq!(status, Status::Ok);
+        Ok(())
+    }
+
+    /// Fields locked by another connection reject the whole patch, also when the request names a
+    /// connection of another user; the holder and requests for unlocked fields write
+    #[sqlx::test]
+    async fn locked_fields_reject_patches(pool: PgPool) -> sqlx::Result<()> {
+        use crate::projects::collab::{ClientMsg, FieldKey, Holder};
+        use rocket::http::{Header, Method};
+        let w = world(pool).await;
+        let section = w.root(METADATA_VIEW).await["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let section_id: Uuid = section.parse().unwrap();
+        let other = users::insert(&w.pool, "other@example.com", "Other", "hash", w.team)
+            .await
+            .unwrap()
+            .id;
+        let (mine, theirs) = (Uuid::new_v4(), Uuid::new_v4());
+        // the tabs have the ids of their connections
+        let (_, mut rx) =
+            w.collab
+                .join(w.project, Holder::new(mine, w.user, "Editor".into()), mine);
+        let _rx_theirs = w
+            .collab
+            .join(w.project, Holder::new(theirs, other, "Other".into()), theirs);
+        let lock = |conn: Uuid, field: &str| {
+            let key = FieldKey {
+                section_id,
+                field: field.into(),
+            };
+            w.collab
+                .handle(w.project, conn, ClientMsg::Lock(key), Instant::now());
+        };
+        lock(theirs, "title");
+        lock(mine, "series");
+        let text = |value: &str| json!({"type": "text", "value": value});
+        let patch = async |tab: Option<Uuid>, body: Value| {
+            let mut request = w
+                .client
+                .req(
+                    Method::Patch,
+                    format!("/api/projects/{}/sections", w.project),
+                )
+                .header(ContentType::JSON)
+                .body(body.to_string());
+            if let Some(tab) = tab {
+                request = request.header(Header::new("X-Collab-Tab", tab.to_string()));
+            }
+            w.json(request.dispatch().await).await
+        };
+
+        // without a connection only unlocked fields are writable, nothing is written
+        let (status, body) = patch(
+            None,
+            json!({&section: {"series": text("S"), SHORT_ABSTRACT: text("A")}}),
+        )
+        .await;
+        assert_eq!(status, Status::Conflict, "{body}");
+        let locked = &body["error"]["FieldsLocked"][&section];
+        assert_eq!(locked["series"]["conn_id"], mine.to_string());
+        assert_eq!(locked["series"]["name"], "Editor");
+        assert!(locked[SHORT_ABSTRACT].is_null());
+        assert_eq!(
+            body["error_description"],
+            "Some fields are being edited by someone else."
+        );
+        let (_, stored) = w.get(&format!("/sections/{section}")).await;
+        assert!(stored["data"]["values"][SHORT_ABSTRACT].is_null());
+        let (status, body) = patch(None, json!({&section: {SHORT_ABSTRACT: text("A")}})).await;
+        assert_eq!(status, Status::Ok, "{body}");
+
+        // the holder writes its field, but not the one of the other connection
+        let (status, body) = patch(
+            Some(mine),
+            json!({&section: {"series": text("S"), "title": text("T")}}),
+        )
+        .await;
+        assert_eq!(status, Status::Conflict, "{body}");
+        assert_eq!(
+            body["error"]["FieldsLocked"][&section]["title"]["conn_id"],
+            theirs.to_string()
+        );
+        assert!(body["error"]["FieldsLocked"][&section]["series"].is_null());
+        while rx.try_recv().is_ok() {}
+        let (status, body) = patch(
+            Some(mine),
+            json!({&section: {"series": text("S"), SHORT_ABSTRACT: null}}),
+        )
+        .await;
+        assert_eq!(status, Status::Ok, "{body}");
+        // published to the others, not to the writer: only the patched fields, `null` for the
+        // removed one
+        let delivery = crate::projects::collab::next_values_changed(&mut rx).await;
+        let msg: Value = serde_json::from_str(&delivery.text).unwrap();
+        assert_eq!(msg["section_id"], section);
+        assert!(!delivery.is_for(mine) && delivery.is_for(theirs));
+        assert_eq!(
+            msg["values"],
+            json!({"series": text("S"), SHORT_ABSTRACT: null}),
+            "{msg}"
+        );
+        assert_eq!(
+            msg["orphaned_values"],
+            json!({"series": null, SHORT_ABSTRACT: null}),
+            "{msg}"
+        );
+        assert!(msg.get("origin").is_none());
+        assert!(rx.try_recv().is_err(), "one values_changed is published");
+
+        // a connection of another user isn't accepted as the request's one
+        let (status, body) = patch(Some(theirs), json!({&section: {"title": text("T")}})).await;
+        assert_eq!(status, Status::Conflict, "{body}");
+        Ok(())
+    }
+
+    /// Resolving an orphaned value checks the locks of the fields it writes and publishes only
+    /// them, without a `tree_changed`
+    #[sqlx::test]
+    async fn resolving_orphaned_values_respects_locks(pool: PgPool) -> sqlx::Result<()> {
+        use crate::projects::collab::{ClientMsg, FieldKey, Holder};
+        let w = world(pool).await;
+        use_layout(&w, version_one()).await;
+        let (book, _) = book_section(&w).await;
+        let (status, _) = w
+            .send(
+                rocket::http::Method::Patch,
+                "/sections",
+                json!({&book: {"pages": {"type": "int", "value": 120}}}),
+            )
+            .await;
+        assert_eq!(status, Status::Ok);
+        use_layout(
+            &w,
+            json!({"root_views": ["book"], "views": [{"name": "book", "fields": [
+                {"name": "title", "type": "text", "role": "title"},
+                {"name": "count", "type": "number"}
+            ]}]}),
+        )
+        .await;
+        let (status, _) = w.get(&format!("/sections/{book}")).await;
+        assert_eq!(status, Status::Ok);
+        let (holder, observer) = (Uuid::new_v4(), Uuid::new_v4());
+        let _rx_holder = w.collab.join(
+            w.project,
+            Holder::new(holder, Uuid::new_v4(), "Other".into()),
+            Uuid::new_v4(),
+        );
+        let (_, mut rx) = w.collab.join(
+            w.project,
+            Holder::new(observer, Uuid::new_v4(), "Observer".into()),
+            Uuid::new_v4(),
+        );
+        let count = FieldKey {
+            section_id: book.parse().unwrap(),
+            field: "count".into(),
+        };
+        w.collab.handle(
+            w.project,
+            holder,
+            ClientMsg::Lock(count.clone()),
+            Instant::now(),
+        );
+        let path = format!("/sections/{book}/orphaned_values/pages");
+        let move_to = json!({"action": "move_to", "field": "count"});
+
+        let (status, body) = w
+            .send(rocket::http::Method::Post, &path, move_to.clone())
+            .await;
+        assert_eq!(status, Status::Conflict, "{body}");
+        assert_eq!(
+            body["error"]["FieldsLocked"][&book]["count"]["conn_id"],
+            holder.to_string()
+        );
+        let (_, section) = w.get(&format!("/sections/{book}")).await;
+        assert_eq!(section["data"]["orphaned_values"]["pages"]["value"], 120);
+
+        w.collab
+            .handle(w.project, holder, ClientMsg::Unlock(count), Instant::now());
+        while rx.try_recv().is_ok() {}
+        let (status, body) = w.send(rocket::http::Method::Post, &path, move_to).await;
+        assert_eq!(status, Status::Ok, "{body}");
+        let delivery = crate::projects::collab::next_values_changed(&mut rx).await;
+        assert!(delivery.is_for(observer));
+        assert_eq!(
+            serde_json::from_str::<Value>(&delivery.text).unwrap(),
+            json!({
+                "type": "values_changed",
+                "section_id": book,
+                "values": {"count": {"type": "int", "value": 120}, "pages": null},
+                "orphaned_values": {"count": null, "pages": null},
+                "persons": {}
+            })
+        );
+        assert!(rx.try_recv().is_err());
         Ok(())
     }
 }

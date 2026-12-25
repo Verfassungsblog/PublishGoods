@@ -1,8 +1,9 @@
-use crate::db::repositories::{bibliography, project_sections, projects, templates};
+use crate::db::repositories::{bibliography, projects, templates};
 use crate::export::preprocessing::project::{
     DocSource, ExportProject, PrepareContext, prepare_project,
 };
 use crate::export::zip::create_zip_from_bytes;
+use crate::projects::collab::CollabManager;
 use crate::settings::{ExportServer, Settings};
 use crate::utils::csl::CslData;
 use crate::utils::timeout::{limit_from_seconds, with_timeout};
@@ -112,6 +113,8 @@ pub struct RenderingManager {
     /// shared by both the internal queue and [`Self::prepare_and_send`] callers outside of it (e.g.
     /// external rendering jobs), so `max_connections_to_rendering_server` is enforced globally.
     pub slots: Arc<Semaphore>,
+    /// Tells the open editors of a project about sections created before rendering
+    pub collab: Arc<CollabManager>,
 }
 
 impl RenderingManager {
@@ -132,6 +135,7 @@ impl RenderingManager {
         pool: sqlx::PgPool,
         csl_data: Arc<CslData>,
         client_config: Arc<ClientConfig>,
+        collab: Arc<CollabManager>,
     ) -> Arc<RenderingManager> {
         let rendering_manager = RenderingManager {
             settings: settings.clone(),
@@ -144,6 +148,7 @@ impl RenderingManager {
             slots: Arc::new(Semaphore::new(
                 settings.max_connections_to_rendering_server as usize,
             )),
+            collab,
         };
 
         let rendering_manager = Arc::new(rendering_manager);
@@ -244,7 +249,9 @@ impl RenderingManager {
         // Only a template of the project's own team is rendered with
         let template_id = template_id.ok_or(RenderingError::TemplateNotFound)?;
         // sections the layout requires but the project lacks yet are created first
-        let (layout, views) = project_sections::reconcile_project(pool, request.project_id)
+        let (layout, views) = rendering_manager
+            .collab
+            .reconcile(pool, request.project_id, None)
             .await
             .map_err(|_| RenderingError::ProjectNotFound)?;
 
@@ -291,10 +298,11 @@ impl RenderingManager {
         let template_id = job.project.info.template_id;
 
         // Get current version id of the template
-        let template_version_id = match templates::get(&rendering_manager.pool, template_id).await {
-            Ok(template) => template.version,
-            Err(_) => return Err(RenderingError::TemplateNotFound),
-        };
+        let template_version_id =
+            match templates::version(&rendering_manager.pool, template_id).await {
+                Ok(Some(version)) => version,
+                _ => return Err(RenderingError::TemplateNotFound),
+            };
 
         let RenderingJob {
             request_id,

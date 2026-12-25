@@ -20,6 +20,7 @@ use crate::import::wordpress::{
     Post, PostDataType, WordpressAPI, WordpressAPIContext, WordpressAPIError, WpAuthorIds, WpBio,
     WpFields,
 };
+use crate::projects::collab::{CollabManager, ServerMsg};
 use crate::settings::Settings;
 use crate::storage::BibEntryV3;
 use crate::storage::project_storage::current::{BibEntryOrFolder, PersonUuidOrString};
@@ -102,6 +103,8 @@ pub struct ImportProcessor {
     settings: Settings,
     /// Postgres connection pool
     pool: sqlx::PgPool,
+    /// Tells the open editors of a project about imported sections
+    collab: Arc<CollabManager>,
     /// Queue of import jobs that are still waiting for a worker thread
     pub job_queue: RwLock<VecDeque<ImportJob>>,
     /// HashMap with information about jobs currently running or finished/failed
@@ -340,17 +343,26 @@ impl ImportProcessor {
     /// they become available in the queue.
     /// Creates an `ImportProcessor` without starting the background worker. Useful for
     /// importing content into memory via the `fetch_*` functions.
-    pub fn new(settings: Settings, pool: sqlx::PgPool) -> ImportProcessor {
+    pub fn new(
+        settings: Settings,
+        pool: sqlx::PgPool,
+        collab: Arc<CollabManager>,
+    ) -> ImportProcessor {
         ImportProcessor {
             settings,
             pool,
+            collab,
             job_queue: RwLock::new(VecDeque::new()),
             job_archive: RwLock::new(HashMap::new()),
         }
     }
 
-    pub fn start(settings: Settings, pool: sqlx::PgPool) -> Arc<ImportProcessor> {
-        let processor = Arc::new(ImportProcessor::new(settings, pool));
+    pub fn start(
+        settings: Settings,
+        pool: sqlx::PgPool,
+        collab: Arc<CollabManager>,
+    ) -> Arc<ImportProcessor> {
+        let processor = Arc::new(ImportProcessor::new(settings, pool, collab));
 
         let processor_clone = processor.clone();
         tokio::spawn(async move {
@@ -525,46 +537,45 @@ impl ImportProcessor {
                 parent_section_id: job.parent_section_id,
             })
             .await;
+        // the uploaded files are removed below in any case
         let mut failed = false;
-        let destination = match destination {
-            Ok(destination) => Some(destination),
+        match destination {
             Err(e) => {
                 self.update_import_status(&job.id, ImportStatus::Failed(e));
                 failed = true;
-                None
             }
-        };
+            Ok(destination) => {
+                for (num, (file, content_type)) in job_data.files_to_process.iter().enumerate() {
+                    debug!("Processing file: {}", file);
 
-        for (num, (file, content_type)) in job_data.files_to_process.iter().enumerate() {
-            // the uploaded files are removed below in any case
-            let Some(destination) = &destination else {
-                break;
-            };
-            debug!("Processing file: {}", file);
-
-            match self
-                .convert_file(
-                    file,
-                    content_type,
-                    destination,
-                    job.convert_footnotes_to_endnotes,
-                    job.shift_headings_up,
-                    job.convert_links,
-                )
-                .await
-            {
-                Ok(_) => {
-                    debug!("File processed successfully");
-                    self.update_import_status(
-                        &job.id,
-                        ImportStatus::Processing(ProcessingDetails::new(num + 1, Some(total_num))),
-                    )
-                }
-                Err(e) => {
-                    warn!("Error processing file: {:?}", e);
-                    self.update_import_status(&job.id, ImportStatus::Failed(e));
-                    failed = true;
-                    break;
+                    match self
+                        .convert_file(
+                            file,
+                            content_type,
+                            &destination,
+                            job.convert_footnotes_to_endnotes,
+                            job.shift_headings_up,
+                            job.convert_links,
+                        )
+                        .await
+                    {
+                        Ok(_) => {
+                            debug!("File processed successfully");
+                            self.update_import_status(
+                                &job.id,
+                                ImportStatus::Processing(ProcessingDetails::new(
+                                    num + 1,
+                                    Some(total_num),
+                                )),
+                            )
+                        }
+                        Err(e) => {
+                            warn!("Error processing file: {:?}", e);
+                            self.update_import_status(&job.id, ImportStatus::Failed(e));
+                            failed = true;
+                            break;
+                        }
+                    }
                 }
             }
         }
@@ -914,7 +925,7 @@ impl ImportProcessor {
     ) -> Result<ResolvedDestination, ImportError> {
         use crate::db::repositories::project_sections;
         let project_id = destination.project_id;
-        let (layout, tree) = project_sections::reconcile_project(&self.pool, project_id).await?;
+        let (layout, tree) = self.collab.reconcile(&self.pool, project_id, None).await?;
         let parent = match destination.parent_section_id {
             Some(parent_id) => {
                 Some(project_sections::get(&self.pool, project_id, parent_id).await?)
@@ -986,6 +997,8 @@ impl ImportProcessor {
         tx.commit()
             .await
             .map_err(crate::db::repositories::DbError::from)?;
+        self.collab
+            .publish(project_id, None, ServerMsg::TreeChanged);
         Ok(())
     }
 
@@ -1644,7 +1657,10 @@ impl ImportProcessor {
         // the first heading names the section (the dom is dropped before the awaits below)
         let title = {
             let dom = parse_dom(&input);
-            find_first_heading(&dom.document).map(|heading| {
+            find_descendant(&dom.document, &|tag| {
+                matches!(tag, "h1" | "h2" | "h3" | "h4" | "h5" | "h6")
+            })
+            .map(|heading| {
                 let mut text = String::new();
                 collect_text(&heading, &mut text);
                 text.split_whitespace().collect::<Vec<_>>().join(" ")
@@ -2025,29 +2041,13 @@ fn element_children(handle: &Handle) -> Vec<Handle> {
         .collect()
 }
 
-/// Depth-first search for the first descendant element with the given (lowercase) tag name.
-fn find_descendant(handle: &Handle, name: &str) -> Option<Handle> {
+/// Depth-first search for the first descendant element whose (lowercase) tag name matches.
+fn find_descendant(handle: &Handle, matches: &dyn Fn(&str) -> bool) -> Option<Handle> {
     for child in handle.children.borrow().iter() {
-        if tag_name(child).as_deref() == Some(name) {
+        if tag_name(child).as_deref().is_some_and(matches) {
             return Some(child.clone());
         }
-        if let Some(found) = find_descendant(child, name) {
-            return Some(found);
-        }
-    }
-    None
-}
-
-/// Depth-first search for the first heading (`h1` to `h6`).
-fn find_first_heading(handle: &Handle) -> Option<Handle> {
-    for child in handle.children.borrow().iter() {
-        if matches!(
-            tag_name(child).as_deref(),
-            Some("h1" | "h2" | "h3" | "h4" | "h5" | "h6")
-        ) {
-            return Some(child.clone());
-        }
-        if let Some(found) = find_first_heading(child) {
+        if let Some(found) = find_descendant(child, matches) {
             return Some(found);
         }
     }
@@ -2105,7 +2105,7 @@ fn extension_from_url(url: &str) -> String {
 /// double-quoted attribute value (additionally escapes `"`) and `false` for
 /// text content; `>` is escaped in both modes so the output is safe
 /// regardless of the surrounding context.
-fn escape_html(s: &str, attr_mode: bool) -> String {
+pub(crate) fn escape_html(s: &str, attr_mode: bool) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
         match c {
@@ -2901,7 +2901,7 @@ fn child_block_image(child: &Handle) -> Option<Handle> {
     match tag.as_str() {
         "img" | "figure" | "picture" => Some(child.clone()),
         "a" | "span" | "strong" | "em" | "b" | "i" => {
-            let img = find_descendant(child, "img")?;
+            let img = find_descendant(child, &|tag| tag == "img")?;
             let mut text = String::new();
             collect_text(child, &mut text);
             if text.trim().is_empty() {
@@ -2947,10 +2947,11 @@ fn image_or_raw_block(
     let (src, caption) = if tag == "img" {
         (attr_value(node, "src").unwrap_or_default(), None)
     } else {
-        let src = find_descendant(node, "img")
+        let src = find_descendant(node, &|tag| tag == "img")
             .and_then(|img| attr_value(&img, "src"))
             .unwrap_or_default();
-        let caption = find_descendant(node, "figcaption").map(|fc| serialize_children(&fc, ctx));
+        let caption = find_descendant(node, &|tag| tag == "figcaption")
+            .map(|fc| serialize_children(&fc, ctx));
         (src, caption)
     };
 
@@ -2999,7 +3000,9 @@ fn media_raw_block(
 ) -> Option<NewContentBlock> {
     let src = attr_value(node, "src")
         .filter(|s| is_http_url(s))
-        .or_else(|| find_descendant(node, "source").and_then(|s| attr_value(&s, "src")))
+        .or_else(|| {
+            find_descendant(node, &|tag| tag == "source").and_then(|s| attr_value(&s, "src"))
+        })
         .filter(|s| !s.is_empty())?;
 
     let url = media_map
@@ -3608,6 +3611,7 @@ mod tests {
         ImportProcessor {
             settings: dummy_settings(),
             pool,
+            collab: Arc::default(),
             job_queue: RwLock::new(VecDeque::new()),
             job_archive: RwLock::new(HashMap::new()),
         }
@@ -4252,6 +4256,7 @@ mod tests {
         let processor = ImportProcessor {
             settings: settings.clone(),
             pool: pool.clone(),
+            collab: Arc::default(),
             job_queue: RwLock::new(VecDeque::new()),
             job_archive: RwLock::new(HashMap::new()),
         };

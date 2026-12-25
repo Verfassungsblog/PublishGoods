@@ -474,11 +474,11 @@ pub struct ErrorMessage {
 /// Interval between server-initiated WebSocket `Ping` frames. Keeps idle connections alive through
 /// reverse proxies / load balancers that close connections without traffic (e.g. nginx's default
 /// `proxy_read_timeout` of 60s), so it must stay well below the shortest such timeout.
-const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(25);
+pub(crate) const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(25);
 
 /// A connection that sent nothing (not even a `Pong` answering our pings) for this long is
 /// considered dead, e.g. a client that lost its network without the TCP connection being closed.
-const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(60);
+pub(crate) const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Upgrades the connection to a WebSocket and drives the collaborative-editing protocol
 /// for a project: parses/dispatches incoming client messages via [`handle_client_msg`],

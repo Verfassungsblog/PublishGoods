@@ -200,8 +200,9 @@ function escape_html(text: string): string {
     return element.innerHTML;
 }
 
+/** `message` is text, `actions` HTML */
 function git_alert(type: string, message: string, actions: string = ""): string {
-    return `<div class="alert alert-${type} alert-inline" role="alert">${message}${actions ? `<div class="mt-2">${actions}</div>` : ""}</div>`;
+    return `<div class="alert alert-${type} alert-inline" role="alert">${escape_html(message)}${actions ? `<div class="mt-2">${actions}</div>` : ""}</div>`;
 }
 
 const GIT_DIVERGED_ACTIONS = `
@@ -211,16 +212,14 @@ const GIT_DIVERGED_ACTIONS = `
 /**
  * Shows the outcome of a git operation that started when the main panel was at `generation` (see
  * `main_panel_generation`): on top of the git panel if that is still shown, otherwise as an alert, so whatever the
- * user opened meanwhile (e.g. a file with unsaved changes) stays. `message` is HTML; `actions` (HTML) are only offered
+ * user opened meanwhile (e.g. a file with unsaved changes) stays. `message` is text; `actions` (HTML) are only offered
  * in the git panel; `failed`: the operation failed.
  */
 async function git_result(generation: number, type: string, message: string, actions: string = "", failed: boolean = false) {
     if (generation === main_panel_generation) {
         await show_git(git_alert(type, message, actions), failed);
     } else {
-        // DOMParser doesn't run anything in the HTML
-        let text = new DOMParser().parseFromString(message, "text/html").body.textContent ?? "";
-        Tools.show_alert(text, type);
+        Tools.show_alert(message, type);
     }
 }
 
@@ -236,7 +235,7 @@ async function git_operation<T>(operation: () => Promise<T>): Promise<[T | null,
     try {
         return [await operation(), generation];
     } catch (e) {
-        await git_result(generation, "danger", escape_html(e.message), "", true);
+        await git_result(generation, "danger", e.message, "", true);
         return [null, generation];
     } finally {
         Tools.stop_loading_spinner();
@@ -281,7 +280,7 @@ async function git_push(force: boolean) {
     if (outcome.status === "pushed") {
         await git_result(generation, "success", "Pushed the template to the remote.");
     } else {
-        await git_result(generation, "warning", escape_html(outcome.message),
+        await git_result(generation, "warning", outcome.message,
             `<button type="button" class="btn btn-sm btn-outline-primary" id="template_editor_git_outcome_pull_btn">Pull</button>` + GIT_DIVERGED_ACTIONS);
     }
 }

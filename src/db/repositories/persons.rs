@@ -15,7 +15,7 @@
 //! names (`persons_projects.name` / `persons_sections.name`) are not persons and have no scope.
 
 use super::{DbError, project_sections};
-use crate::templates_editor::template::{FieldValues, Section, TemplateLayout};
+use crate::templates_editor::template::{Field, FieldValues, Section, TemplateLayout};
 use crate::templates_editor::values;
 use sqlx::PgPool;
 use sqlx::postgres::PgExecutor;
@@ -70,6 +70,10 @@ async fn replace_bios<'e>(
 const PERSON_COLUMNS: &str =
     "id, first_names, last_names, orcid, gnd, ror, owner_team_id, project_id";
 
+/// The persons the project bound to `$1` may reference: the condition of [`linkable_ids`].
+const PROJECT_SCOPE: &str =
+    "(project_id = $1 OR owner_team_id = (SELECT owner_team_id FROM projects WHERE id = $1))";
+
 /// Restricts a person search to one scope.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScopeFilter {
@@ -115,13 +119,10 @@ pub async fn get_many(
         return Ok(HashMap::new());
     }
     let persons: Vec<Person> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "SELECT {PERSON_COLUMNS} FROM persons
-         WHERE id = ANY($1)
-           AND (project_id = $2
-                OR owner_team_id = (SELECT owner_team_id FROM projects WHERE id = $2))"
+        "SELECT {PERSON_COLUMNS} FROM persons WHERE {PROJECT_SCOPE} AND id = ANY($2)"
     )))
-    .bind(ids)
     .bind(project_id)
+    .bind(ids)
     .fetch_all(pool)
     .await?;
     let ids: Vec<Uuid> = persons.iter().filter_map(|person| person.id).collect();
@@ -267,24 +268,21 @@ pub async fn search(
 ) -> Result<Vec<Person>, DbError> {
     let pattern = format!("%{}%", query);
     let (scope_condition, scope_id) = match filter {
-        ScopeFilter::Team(team_id) => ("owner_team_id = $3", team_id),
-        ScopeFilter::Project(project_id) => (
-            "(project_id = $3 OR owner_team_id = (SELECT owner_team_id FROM projects WHERE id = $3))",
-            project_id,
-        ),
+        ScopeFilter::Team(team_id) => ("owner_team_id = $1", team_id),
+        ScopeFilter::Project(project_id) => (PROJECT_SCOPE, project_id),
     };
     // Safe: `scope_condition` is one of the fixed strings above, never caller-supplied data.
     let sql = format!(
         "SELECT {PERSON_COLUMNS} FROM persons
          WHERE {scope_condition}
-           AND (first_names ILIKE $1 OR last_names ILIKE $1
-                OR orcid ILIKE $1 OR gnd ILIKE $1 OR ror ILIKE $1)
-         ORDER BY last_names LIMIT $2"
+           AND (first_names ILIKE $2 OR last_names ILIKE $2
+                OR orcid ILIKE $2 OR gnd ILIKE $2 OR ror ILIKE $2)
+         ORDER BY last_names LIMIT $3"
     );
     let people: Vec<Person> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .bind(scope_id)
         .bind(pattern)
         .bind(limit)
-        .bind(scope_id)
         .fetch_all(pool)
         .await?;
     Ok(people)
@@ -459,22 +457,45 @@ pub async fn usage(pool: &PgPool, id: Uuid) -> Result<Vec<PersonUsage>, DbError>
     Ok(usages)
 }
 
+/// The names of the persons in `ids` that exist
+pub async fn person_names<'e>(
+    exec: impl PgExecutor<'e>,
+    ids: &[Uuid],
+) -> Result<HashMap<Uuid, String>, DbError> {
+    let names: Vec<(Uuid, String)> = sqlx::query_as(
+        "SELECT id, concat_ws(' ', first_names, last_names) FROM persons WHERE id = ANY($1)",
+    )
+    .bind(ids)
+    .fetch_all(exec)
+    .await?;
+    Ok(names.into_iter().collect())
+}
+
+/// A section whose links to a person [`convert_links_to_names`] replaced
+#[derive(Debug)]
+pub struct ConvertedSection {
+    pub project_id: Uuid,
+    pub section_id: Uuid,
+    /// The rewritten top level values
+    pub values: FieldValues,
+    /// The fields of the section's view, `None` if the layout has no such view (any more)
+    pub fields: Option<Vec<Field>>,
+}
+
 /// Replaces every link to the person in the values of sections with a free-text name, so that
 /// deleting the person afterwards keeps the credit visible. Free-text names are project-local,
 /// which matches where the links lived anyway.
 ///
-/// Returns the number of sections whose links were converted.
+/// Returns the (v2) sections whose links were converted. Their projects stay locked (see
+/// [`project_sections::lock_project`]) until the end of the transaction.
 pub async fn convert_links_to_names(
     conn: &mut sqlx::PgConnection,
     id: Uuid,
-) -> Result<u64, DbError> {
-    let name: String = sqlx::query_scalar(
-        "SELECT concat_ws(' ', first_names, last_names) FROM persons WHERE id = $1",
-    )
-    .bind(id)
-    .fetch_optional(&mut *conn)
-    .await?
-    .ok_or(DbError::NotFound("person"))?;
+) -> Result<Vec<ConvertedSection>, DbError> {
+    let name = person_names(&mut *conn, &[id])
+        .await?
+        .remove(&id)
+        .ok_or(DbError::NotFound("person"))?;
     // projects not converted to v2 yet are converted again from their legacy links, see
     // `db::template_v2_migration`. Their links would be deleted with the person.
     sqlx::query(
@@ -513,8 +534,8 @@ pub async fn convert_links_to_names(
     }
     // The top level fields holding the link come from the side table (`field_path` starts with
     // them).
-    let sections: Vec<(Uuid, Uuid, Json<FieldValues>, Vec<String>)> = sqlx::query_as(
-        "SELECT s.project_id, s.id, s.field_values,
+    let sections: Vec<(Uuid, Uuid, String, Json<FieldValues>, Vec<String>)> = sqlx::query_as(
+        "SELECT s.project_id, s.id, s.view, s.field_values,
                 ARRAY(SELECT DISTINCT split_part(p.field_path, '.', 1) FROM project_section_persons p
                       WHERE p.section_id = s.id AND p.person_id = $1)
          FROM project_sections s
@@ -526,8 +547,8 @@ pub async fn convert_links_to_names(
     .await?;
 
     let mut layouts: HashMap<Uuid, TemplateLayout> = HashMap::new();
-    let mut converted = 0;
-    for (project_id, section_id, Json(mut values), fields) in sections {
+    let mut converted = Vec::new();
+    for (project_id, section_id, view, Json(mut values), fields) in sections {
         let mut changed = FieldValues::default();
         for field in fields {
             if let Some((field, mut value)) = values.0.remove_entry(&field) {
@@ -547,7 +568,12 @@ pub async fn convert_links_to_names(
             }
         };
         project_sections::write_values(conn, project_id, section_id, &changed, &[], layout).await?;
-        converted += 1;
+        converted.push(ConvertedSection {
+            project_id,
+            section_id,
+            values: changed,
+            fields: layout.view(&view).map(|view| view.fields.clone()),
+        });
     }
     Ok(converted)
 }
@@ -950,7 +976,16 @@ mod tests {
         link_to_project(&pool, id, project_id).await;
 
         let mut tx = pool.begin().await?;
-        assert_eq!(convert_links_to_names(&mut tx, id).await.unwrap(), 1);
+        let converted = convert_links_to_names(&mut tx, id).await.unwrap();
+        let [section] = &converted[..] else {
+            panic!("one section is converted: {converted:?}");
+        };
+        assert_eq!(section.project_id, project_id);
+        assert_eq!(
+            section.values.0.keys().collect::<Vec<_>>(),
+            vec![AUTHORS],
+            "only the rewritten field"
+        );
         delete(&mut *tx, id).await.unwrap();
         tx.commit().await?;
 

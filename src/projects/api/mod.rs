@@ -1,5 +1,6 @@
 use crate::db::repositories::{DbError, project_sections, templates};
 use crate::permissions::{AnyProjectResource, Authorized, AuthorizedProject};
+use crate::projects::collab::{CollabConn, CollabManager};
 use crate::projects::websocket::WebsocketManager;
 use crate::session::session_guard::Session;
 use crate::settings::Settings;
@@ -202,18 +203,33 @@ pub async fn get_project_template(
 /// The template must be owned by the team the project belongs to (enforced by
 /// [`crate::db::repositories::projects::update_template`]); any other template is
 /// `ResourceNotFound`.
+///
+/// All field locks of the project are dropped and the connected editors are told to reload (see
+/// `projects::collab`).
 #[put("/api/projects/<_>/template", data = "<template_id>")]
 pub async fn set_project_template(
     template_id: Json<uuid::Uuid>,
     pool: &State<sqlx::PgPool>,
+    collab: &State<std::sync::Arc<CollabManager>>,
+    conn: CollabConn,
+    session: Session,
     auth: AuthorizedProject,
 ) -> APIResult<()> {
     let template_id = template_id.into_inner();
     let project_id = auth.id;
     let pool = pool.inner();
-    crate::db::repositories::projects::update_template(pool, project_id, Some(template_id)).await?;
+    let changed =
+        crate::db::repositories::projects::update_template(pool, project_id, Some(template_id))
+            .await?;
+    // the current template set again changes nothing, the editors keep their locks
+    if !changed {
+        return Ok(().into());
+    }
     // Sections the new layout requires are created, the ones it doesn't know are kept as orphans
     project_sections::template_changed(pool, project_id).await?;
+    collab
+        .template_changed(pool, &[project_id], conn.0, Some(session.user_id))
+        .await;
     Ok(().into())
 }
 

@@ -271,7 +271,7 @@ pub fn api_error_catcher(status: Status, request: &Request<'_>) -> (Status, ApiE
 }
 
 /// The raw path segment of the resource id: the one after `collection` in the matched route.
-fn id_segment<'r>(request: &'r Request<'_>, collection: &str) -> Option<&'r str> {
+pub(crate) fn id_segment<'r>(request: &'r Request<'_>, collection: &str) -> Option<&'r str> {
     // Both the route's and the request's path include the mount base, so positions line up.
     let route = request.route()?;
     let mut route_segments = route.uri.path().split('/').filter(|s| !s.is_empty());

@@ -204,12 +204,16 @@ async fn rocket() -> _ {
             .with_client_auth_cert(client_cert, client_key2)
             .expect("Couldn't build Client Config. Check Certs & Key!");
 
+    let collab_manager = Arc::new(projects::collab::CollabManager::default());
+    collab_manager.spawn_reaper();
+
     info!("Starting rendering worker...");
     let rendering_manager = export::rendering_manager::RenderingManager::start(
         settings.clone(),
         db_pool.clone(),
         csl_data.clone(),
         Arc::new(client_config),
+        Arc::clone(&collab_manager),
     );
 
     info!("Starting external rendering api...");
@@ -220,8 +224,11 @@ async fn rocket() -> _ {
     );
 
     info!("Starting import processing worker...");
-    let import_manager =
-        import::processing::ImportProcessor::start(settings.clone(), db_pool.clone());
+    let import_manager = import::processing::ImportProcessor::start(
+        settings.clone(),
+        db_pool.clone(),
+        Arc::clone(&collab_manager),
+    );
 
     let websocket_manager = Arc::new(WebsocketManager::new(
         db_pool.clone(),
@@ -252,6 +259,7 @@ async fn rocket() -> _ {
         .manage(rendering_manager)
         .manage(external_render_manager)
         .manage(websocket_manager)
+        .manage(collab_manager)
         .manage(mailer)
 }
 
@@ -362,6 +370,7 @@ fn app_routes() -> Vec<rocket::Route> {
         profile_settings::account::delete_own_account,
         import::api::import_from_upload,
         projects::websocket::websocket,
+        projects::collab::collab,
         profile_settings::profile_settings,
         profile_settings::teams::list_teams,
         profile_settings::teams::get_team,

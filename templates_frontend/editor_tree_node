@@ -1,11 +1,13 @@
 {{!--
   A section in the sidebar tree (see typescript/Editor/Views/Tree.ts), rendered recursively.
   Expects a TreeNode decorated by Tree.ts: `addable` (views that can be added as children),
-  `deletable`, `accepts_children` and `view_label`.
+  `deletable`, `accepts_children` and `view_label`. The dots of other users looking at the section
+  are put into .tree-node-presence by Tree.ts.
 --}}
 <div class="sidebar-contents-section{{#if orphaned}} sidebar-contents-section-orphaned{{/if}}" data-section-id="{{id}}" data-view="{{view}}"{{#if slot}} data-slot="{{slot}}"{{/if}}>
     <div class="sidebar-contents-section-body"{{#unless slot}}{{#unless orphaned}} draggable="true"{{/unless}}{{/unless}}{{#if orphaned}} title="This section doesn't fit the template any more"{{/if}}>
         <span class="section-title">{{title}}</span>
+        <span class="tree-node-presence"></span>
         <span class="tree-node-actions">
             {{#if addable.length}}
                 <button class="iconbutton tree-node-add" title="Add a section">

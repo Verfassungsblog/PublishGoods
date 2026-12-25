@@ -245,7 +245,11 @@ mod inner {
             let max_jobs = (settings.max_external_rendering_jobs as usize).max(1);
             let result_validity = Duration::from_secs(settings.external_rendering_result_validity);
             let manager = Arc::new(ExternalRenderManager {
-                importer: ImportProcessor::new(settings.clone(), pool),
+                importer: ImportProcessor::new(
+                    settings.clone(),
+                    pool,
+                    Arc::clone(&rendering_manager.collab),
+                ),
                 settings,
                 rendering_manager,
                 http_client: reqwest::Client::builder()
@@ -1452,6 +1456,7 @@ mod inner {
                 pool.clone(),
                 csl_data,
                 Arc::new(client_config),
+                Arc::default(),
             );
             let external_manager =
                 ExternalRenderManager::init(settings.clone(), pool.clone(), rendering_manager);

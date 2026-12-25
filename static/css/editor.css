@@ -1120,6 +1120,50 @@ customstyle{
     font-size: 0.875rem;
     margin-top: 0.2rem;
 }
+/* a field edited by another user: greyed out, its badge names the user (in their color) */
+.view-field-locked{
+    --view-field-lock-color: #6c757d;
+    cursor: not-allowed;
+}
+.view-field-locked > .view-field-widget{
+    border-left: 3px solid var(--view-field-lock-color);
+    padding-left: 0.5rem;
+}
+.view-field-locked .view-field-shared{
+    cursor: auto;
+}
+/* what the lock disables: the whole widget, or all of it but the shared fields inside */
+.view-field-locked-part{
+    opacity: 0.5;
+    pointer-events: none;
+}
+.view-field-lock{
+    display: flex;
+    align-items: center;
+    gap: 0.4rem;
+    margin-bottom: 0.25rem;
+    font-size: 0.875rem;
+    cursor: default;
+}
+.view-field-lock.hide{
+    display: none;
+}
+.view-field-lock-dot{
+    flex: 0 0 auto;
+    width: 0.6rem;
+    height: 0.6rem;
+    border-radius: 50%;
+    background-color: var(--view-field-lock-color);
+}
+.view-field-lock-text{
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+.view-field-lock-take-over{
+    padding: 0 0.4rem;
+}
 .view-html-input{
     overflow-y: auto;
 }
@@ -1277,4 +1321,52 @@ customstyle{
 }
 .view-persons-search, .view-gnd .position-relative{
     position: relative;
+}
+
+/* presence */
+.sidebar-full-presence{
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-height: 26px;
+    margin-top: 8px;
+    width: 270px;
+}
+.editor-presence{
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+}
+.editor-presence-avatar{
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 24px;
+    height: 24px;
+    border-radius: 50%;
+    color: white;
+    font-size: 12px;
+    font-weight: bold;
+    cursor: default;
+    user-select: none;
+}
+.editor-presence-avatar.editor-presence-own{
+    box-shadow: 0 0 0 2px white, 0 0 0 3px #333;
+}
+.editor-live-offline{
+    font-size: 11px;
+    padding: 1px 6px;
+    border-radius: 8px;
+    background-color: #fff3cd;
+    color: #664d03;
+    border: 1px solid #ffe69c;
+}
+.tree-node-presence{
+    display: flex;
+    gap: 2px;
+}
+.tree-node-presence-dot{
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
 }

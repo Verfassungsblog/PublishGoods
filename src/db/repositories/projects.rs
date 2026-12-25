@@ -114,12 +114,14 @@ pub async fn get_usable_template_id<'e>(
 
 /// Updates a project's assigned template. A project can only use templates of its own team:
 /// fails with [`DbError::NotFound`]`("template")` for any other template, and with
-/// `NotFound("project")` for an unknown project.
+/// `NotFound("project")` for an unknown project. Returns whether the template changed, i.e.
+/// wasn't the assigned one already.
 pub async fn update_template<'e>(
     exec: impl PgExecutor<'e>,
     id: Uuid,
     template_id: Option<Uuid>,
-) -> Result<(), DbError> {
+) -> Result<bool, DbError> {
+    // the main query sees the row as it was before the update
     let result = sqlx::query!(
         r#"WITH updated AS (
                UPDATE projects p SET template_id = $2
@@ -130,14 +132,16 @@ pub async fn update_template<'e>(
                RETURNING 1
            )
            SELECT EXISTS(SELECT 1 FROM projects WHERE id = $1) AS "project_exists!",
-                  EXISTS(SELECT 1 FROM updated) AS "updated!""#,
+                  EXISTS(SELECT 1 FROM updated) AS "updated!",
+                  (SELECT template_id FROM projects WHERE id = $1)
+                      IS DISTINCT FROM $2 AS "changed!""#,
         id,
         template_id
     )
     .fetch_one(exec)
     .await?;
     match (result.project_exists, result.updated) {
-        (_, true) => Ok(()),
+        (_, true) => Ok(result.changed),
         (false, false) => Err(DbError::NotFound("project")),
         (true, false) => Err(DbError::NotFound("template")),
     }
@@ -297,8 +301,8 @@ pub async fn get_metadata(pool: &PgPool, id: Uuid) -> Result<ProjectMetadataV5, 
     Ok(metadata)
 }
 
-/// Transaction-scoped variant of [`get_metadata`], for callers (e.g. `patch_project`) that
-/// need to read-then-write metadata as part of a single larger atomic transaction.
+/// Fetches a project's legacy metadata, including its authors/editors, within `tx` (the v2
+/// migration reads it while holding the project lock).
 pub(crate) async fn get_metadata_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     id: Uuid,

@@ -16,11 +16,24 @@ export interface WidgetContext {
 /** Called by a widget with its new value, `null` removes the value */
 export type OnChange = (value: FieldValue | null) => void;
 
+/** The input element(s) of a field, created by a {@link WidgetFactory} */
+export interface FieldWidget {
+    element: HTMLElement;
+    /**
+     * Shows a value saved elsewhere (e.g. by another client) without calling `on_change`, later
+     * edits start from it. Undefined clears the field.
+     */
+    set_value(value: FieldValue | undefined): void;
+    /** `false` for widgets that are never locked for other users (no lock hooks fire for them),
+     * e.g. labels, which can't be edited, and block editors, which are edited together */
+    lockable?: false;
+}
+
 /**
  * Creates the input element(s) of a field. `value` is undefined if the field has no value yet
  * (or a value of another type, which the server filters out).
  */
-export type WidgetFactory = (field: LayoutField, value: FieldValue | undefined, on_change: OnChange, ctx: WidgetContext) => HTMLElement;
+export type WidgetFactory = (field: LayoutField, value: FieldValue | undefined, on_change: OnChange, ctx: WidgetContext) => FieldWidget;
 
 /** Creates an element with classes and attributes */
 export function el<K extends keyof HTMLElementTagNameMap>(

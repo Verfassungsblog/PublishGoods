@@ -502,7 +502,7 @@ fn sanitize_html_values(fields: &[Field], values: &mut FieldValues) {
 /// never requires values.
 pub fn missing_required(view: &View, values: &FieldValues) -> Vec<String> {
     let mut missing = Vec::new();
-    missing_in_fields(&view.fields, values, "", &mut |field| missing.push(field));
+    missing_in_fields(&view.fields, values, "", &mut missing);
     missing
 }
 
@@ -510,7 +510,7 @@ fn missing_in_fields(
     fields: &[Field],
     values: &FieldValues,
     prefix: &str,
-    report: &mut dyn FnMut(String),
+    missing_fields: &mut Vec<String>,
 ) {
     let unfilled = FieldValues::default();
     for field in fields {
@@ -524,7 +524,7 @@ fn missing_in_fields(
         };
         let missing = (field.required && value.is_none_or(is_empty)) || too_few_rows;
         if missing {
-            report(format!("{prefix}{}", field.name));
+            missing_fields.push(format!("{prefix}{}", field.name));
         }
         let FieldType::FieldGroup { fields, .. } = &field.field_type else {
             continue;
@@ -535,7 +535,12 @@ fn missing_in_fields(
             None if !missing => &unfilled,
             _ => continue,
         };
-        missing_in_fields(fields, group, &format!("{prefix}{}.", field.name), report);
+        missing_in_fields(
+            fields,
+            group,
+            &format!("{prefix}{}.", field.name),
+            missing_fields,
+        );
     }
 }
 
@@ -696,9 +701,13 @@ pub enum Reconciled {
         slot: String,
         section: Section,
     },
-    /// Top level fields of an existing section got new values: a new yrs document id, a field
-    /// group containing one, or an incompatible value moved aside for one
-    Fields { section_id: Uuid, set: FieldValues },
+    /// Top level fields of an existing section of `view` got new values: a new yrs document id,
+    /// a field group containing one, or an incompatible value moved aside for one
+    Fields {
+        section_id: Uuid,
+        view: String,
+        set: FieldValues,
+    },
 }
 
 /// Adds what `layout` requires but `tree` lacks: sections of root views and sub views, and yrs
@@ -799,6 +808,7 @@ fn reconcile_section<'a>(
             .collect();
         changes.push(Reconciled::Fields {
             section_id: section.id,
+            view: section.view.clone(),
             set: FieldValues(set),
         });
     }
@@ -1087,18 +1097,27 @@ impl RoleField<'_> {
     /// The field's value in `section` (the section of the view the field was searched in), `None`
     /// if missing or not fitting the field
     pub fn get<'s>(&self, section: &'s Section) -> Option<&'s FieldValue> {
+        self.get_in(&self.section(section)?.values)
+    }
+
+    /// Like [`Self::get`], in the `values` of the section holding the field
+    pub fn get_in<'v>(&self, values: &'v FieldValues) -> Option<&'v FieldValue> {
+        self.stored_in(values)
+            .filter(|value| fits(&self.field.field_type, value))
+    }
+
+    /// The value stored for the field in the `values` of the section holding it, whether it fits
+    /// the field or not
+    pub fn stored_in<'v>(&self, values: &'v FieldValues) -> Option<&'v FieldValue> {
         let (last, groups) = self.field_path.split_last()?;
-        let mut values = &self.section(section)?.values;
+        let mut values = values;
         for group in groups {
             match values.0.get(group)? {
                 FieldValue::Group(group_values) => values = group_values,
                 _ => return None,
             }
         }
-        values
-            .0
-            .get(last)
-            .filter(|value| fits(&self.field.field_type, value))
+        values.0.get(last)
     }
 
     /// Sets the field's value in `section`, creating surrounding groups. The value is converted
@@ -1111,6 +1130,17 @@ impl RoleField<'_> {
         section: &mut Section,
         value: FieldValue,
     ) -> Option<(Uuid, String, FieldValue)> {
+        let target = self.section_mut(section)?;
+        let (top, top_value) = self.set_in(&mut target.values, value)?;
+        Some((target.id, top, top_value))
+    }
+
+    /// Like [`Self::set`], in the `values` of the section holding the field
+    pub fn set_in(
+        &self,
+        values: &mut FieldValues,
+        value: FieldValue,
+    ) -> Option<(String, FieldValue)> {
         let mut value = match self.role {
             Some(role) => role.coerce(&self.field.field_type, value)?,
             None => value,
@@ -1120,8 +1150,9 @@ impl RoleField<'_> {
         }
         sanitize_html_value(self.field, &mut value);
         let (last, groups) = self.field_path.split_last()?;
-        let target = self.section_mut(section)?;
-        let mut values = &mut target.values;
+        let top = self.field_path[0].clone();
+        let all = values;
+        let mut values = &mut *all;
         for group in groups {
             let entry = values
                 .0
@@ -1133,9 +1164,8 @@ impl RoleField<'_> {
             }
         }
         values.0.insert(last.clone(), value);
-        let top = self.field_path[0].clone();
-        let top_value = target.values.0.get(&top)?.clone();
-        Some((target.id, top, top_value))
+        let top_value = all.0.get(&top)?.clone();
+        Some((top, top_value))
     }
 }
 

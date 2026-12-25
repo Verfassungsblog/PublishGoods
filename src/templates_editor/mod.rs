@@ -67,6 +67,9 @@ mod integration_tests {
             .manage(pool.clone())
             .manage(settings.clone())
             .manage(SessionStorage::new())
+            .manage(std::sync::Arc::new(
+                crate::projects::collab::CollabManager::default(),
+            ))
             .attach(Template::fairing())
             .mount(
                 "/",

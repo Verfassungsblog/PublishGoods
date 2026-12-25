@@ -1,6 +1,7 @@
-use crate::db::repositories::project_sections;
 use crate::db::repositories::templates::{self, Template};
 use crate::permissions::AuthorizedTemplate;
+use crate::projects::collab::CollabManager;
+use crate::session::session_guard::Session;
 use crate::settings::Settings;
 use crate::storage::ProjectTemplateV2;
 use crate::templates_editor::git;
@@ -17,6 +18,7 @@ use std::fs;
 use std::io;
 use std::path::PathBuf;
 use std::path::{Component, Path};
+use std::sync::Arc;
 use uuid::Uuid;
 use vb_exchange::export_formats::{ExportFormat, ExportStep};
 
@@ -600,13 +602,16 @@ pub async fn get_layout(
 /// Replaces the layout with the JSON body. A body that isn't a layout is rejected with 400 (with
 /// line and column), an invalid layout with 422 and the list of errors as
 /// [`ApiErrorType::InvalidValues`]. Projects pick the change up when they are opened: missing
-/// sections are created, values of removed fields are kept but hidden.
+/// sections are created, values of removed fields are kept but hidden. Editors of the template's
+/// projects that are open are told to reload (see `projects::collab`).
 #[put("/api/templates/<_>/layout", data = "<body>")]
 pub async fn put_layout(
     auth: AuthorizedTemplate,
     body: String,
     pool: &State<PgPool>,
     settings: &State<Settings>,
+    collab: &State<Arc<CollabManager>>,
+    session: Session,
 ) -> APIResult<()> {
     let template_id = auth.id;
     let layout: TemplateLayout = serde_json::from_str(&body).map_err(|e| {
@@ -630,11 +635,9 @@ pub async fn put_layout(
     templates::set_layout(pool.inner(), template_id, &layout).await?;
     record_change(pool.inner(), settings, template_id, lock, "Update layout").await?;
     // the layout is saved, a stale title is fixed by the next write of the title field
-    if let Err(e) =
-        project_sections::template_layout_changed(pool.inner(), template_id, &old, &layout).await
-    {
-        error!("Couldn't update the project titles of template {template_id}: {e:?}");
-    }
+    collab
+        .layout_changed(pool.inner(), template_id, &old, &layout, session.user_id)
+        .await;
     Ok(().into())
 }
 

@@ -22,14 +22,15 @@ import {el, value_of, WidgetFactory} from "./types";
 
 /**
  * EditorJS bound to the field's yrs document (its value, assigned by the server), synced with
- * other clients over the project's websocket. Never changes the value itself.
+ * other clients over the project's websocket. Never changes the value itself, `set_value` does
+ * nothing.
  */
 export const block_editor: WidgetFactory = (field, value, on_change, ctx) => {
     const doc_id = value_of(value, "yrs");
     const wrapper = el("div", "view-block-editor");
     if (!doc_id) {
         wrapper.textContent = "This editor has no document yet. Reload the page.";
-        return wrapper;
+        return {element: wrapper, set_value: () => {}, lockable: false};
     }
     const holder = el("div", "view-block-editor-holder", {"data-doc-id": doc_id});
     wrapper.append(holder);
@@ -94,5 +95,6 @@ export const block_editor: WidgetFactory = (field, value, on_change, ctx) => {
             current.isReady?.then((): void => { current.destroy?.(); }).catch((): void => undefined);
         }
     });
-    return wrapper;
+    // the document id never changes, its content is synced by the document itself
+    return {element: wrapper, set_value: () => {}, lockable: false};
 };

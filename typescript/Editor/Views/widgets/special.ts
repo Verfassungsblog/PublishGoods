@@ -1,4 +1,4 @@
-import {EditorAPI, Keyword, Person, PersonsAPI, PersonUuidOrString} from "../../../api_requests";
+import {EditorAPI, FieldValue, Keyword, Person, PersonsAPI, PersonUuidOrString} from "../../../api_requests";
 import {add_search, show_alert} from "../../../tools";
 import {display_name, open_person_overlay} from "../../PersonOverlay";
 import {chip, el, value_of, WidgetFactory} from "./types";
@@ -109,7 +109,15 @@ export const persons: WidgetFactory = (field, value, on_change, ctx) => {
 
     wrapper.append(chips, search_row);
     render();
-    return wrapper;
+    return {
+        element: wrapper,
+        set_value: (value) => {
+            links = [...(value_of(value, "persons") ?? [])];
+            // the form adds the persons of new values to the context
+            Object.assign(known, ctx.persons);
+            render();
+        },
+    };
 };
 
 /**
@@ -173,7 +181,13 @@ export const gnd_tag: WidgetFactory = (field, value, on_change) => {
     }
     wrapper.append(chips, search_row);
     render();
-    return wrapper;
+    return {
+        element: wrapper,
+        set_value: (value) => {
+            tags = [...(value_of(value, "gnd_tags") ?? [])];
+            render();
+        },
+    };
 };
 
 /** Dewey Decimal Classification: three dependent selects (main class, division, section) */
@@ -211,15 +225,20 @@ export const ddc: WidgetFactory = (field, value, on_change) => {
         third.addEventListener("change", () => send(third.value));
     });
 
-    const current = value_of(value, "ddc");
-    if (current) {
+    const set_value = (value: FieldValue | undefined) => {
+        const current = value_of(value, "ddc");
         const main = select("main");
-        if (main) main.value = current.charAt(0);
-        // like choosing it: the select of the next level is shown too, also if nothing is chosen there yet
-        show(current.charAt(0), current.length >= 2 ? current.substring(0, 2) : undefined);
-        if (current.length >= 2) show(current.substring(0, 2), current.length >= 3 ? current.substring(0, 3) : undefined);
-    }
-    return wrapper;
+        // "none" is the placeholder of the main classes
+        if (main) main.value = current ? current.charAt(0) : "none";
+        hide_below("second");
+        if (current) {
+            // like choosing it: the select of the next level is shown too, also if nothing is chosen there yet
+            show(current.charAt(0), current.length >= 2 ? current.substring(0, 2) : undefined);
+            if (current.length >= 2) show(current.substring(0, 2), current.length >= 3 ? current.substring(0, 3) : undefined);
+        }
+    };
+    set_value(value);
+    return {element: wrapper, set_value};
 };
 
 /** Uploads (images): previews with a remove button and a file input */
@@ -276,5 +295,11 @@ export const upload: WidgetFactory = (field, value, on_change, ctx) => {
 
     wrapper.append(list, input);
     render();
-    return wrapper;
+    return {
+        element: wrapper,
+        set_value: (value) => {
+            files = [...(value_of(value, "files") ?? [])];
+            render();
+        },
+    };
 };

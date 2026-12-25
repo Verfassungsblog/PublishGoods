@@ -1,3 +1,5 @@
+import type {Holder} from "./Editor/CollabClient";
+
 export async function send_get_template_id_for_project(project_id: string) {
     const response = await fetch(`/api/projects/${project_id}/template`, {
         method: 'GET',
@@ -19,24 +21,7 @@ export async function send_list_project_templates(project_id: string) {
 }
 
 export async function send_set_project_template(project_id: string, template_id: string) {
-    const response = await fetch(`/api/projects/${project_id}/template`, {
-        method: 'PUT',
-        headers: {
-            'Content-Type': 'application/json'
-        },
-        body: JSON.stringify(template_id)
-    });
-    return await unwrap<any>(response, "set project template");
-}
-
-export async function send_get_content_blocks(project_id: string, section_path: string) {
-    const response = await fetch(`/api/projects/` + project_id + `/sections/` + section_path + "/content_blocks/", {
-        method: 'GET',
-        headers: {
-            'Content-Type': 'application/json'
-        }
-    });
-    return await unwrap<any>(response, "get content blocks");
+    return request<any>("set project template", 'PUT', `/api/projects/${project_id}/template`, template_id);
 }
 
 export async function send_get_current_user() {
@@ -164,6 +149,7 @@ export type ApiError =
     | { InternalServerError?: never }
     | { Conflict?: string }
     | { InvalidValues?: any }
+    | { FieldsLocked?: FieldsLocked }
     | { Other?: string };
 
 export function apiErrorToString(error: ApiError): string {
@@ -198,6 +184,9 @@ export async function unwrap<T>(response: Response, action: string): Promise<T> 
         if (typeof error === "object" && "InvalidValues" in error) {
             throw new InvalidValuesError(error.InvalidValues);
         }
+        if (typeof error === "object" && "FieldsLocked" in error) {
+            throw new FieldsLockedError(error.FieldsLocked);
+        }
         const message = typeof error === "string" ? response_data.error_description || error : apiErrorToString(error);
         throw new ApiRequestError(`Failed to ${action}: ${message}`, response.status);
     }
@@ -207,12 +196,26 @@ export async function unwrap<T>(response: Response, action: string): Promise<T> 
     return response_data.data as T;
 }
 
-/** Sends `body` (if any) as JSON and {@link unwrap}s the response */
-async function request<T>(action: string, method: string, url: string, body?: object): Promise<T> {
+/** The id of this tab at the project's collaboration socket, see {@link set_collab_tab} */
+let collab_tab: string | null = null;
+
+/**
+ * Sets the id this tab connects to the project's collaboration socket with, the same for all its
+ * connections. Requests send it as `X-Collab-Tab`, so the server knows the locks this tab holds
+ * (also while it reconnects) and doesn't send the broadcasts of the changes back to it.
+ */
+export function set_collab_tab(tab_id: string) {
+    collab_tab = tab_id;
+}
+
+/** Sends `body` (if any) as JSON and {@link unwrap}s the response, with the
+ * {@link set_collab_tab} header */
+async function request<T>(action: string, method: string, url: string, body?: unknown): Promise<T> {
     const response = await fetch(url, {
         method: method,
         headers: {
-            'Content-Type': 'application/json'
+            'Content-Type': 'application/json',
+            ...(collab_tab ? {'X-Collab-Tab': collab_tab} : {}),
         },
         body: body === undefined ? undefined : JSON.stringify(body)
     });
@@ -468,19 +471,6 @@ export interface AssetFile {
 
 export type Asset = AssetFolder | AssetFile;
 
-export type SectionOrToc =
-    | { Section: Section }
-    | { Toc: never };
-
-export interface Section {
-    id?: string; // UUID represented as a string in JavaScript/TypeScript
-    css_classes: string[];
-    sub_sections: Section[];
-    children: NewContentBlock[];
-    visible_in_toc: boolean;
-    metadata: SectionMetadata;
-}
-
 /** Who a person belongs to: a team's shared person library, or a single project. */
 export type PersonScope = { Team: string } | { Project: string };
 
@@ -510,40 +500,6 @@ export interface Biography {
     /** BCP-47 language tag, e.g. `en-US`. */
     lang?: string | null;
 }
-
-export type NewContentBlock = {
-    id: string;
-    block_type: BlockType;
-    data: BlockData;
-    css_classes: string[];
-    revision_id?: string;
-};
-
-enum BlockType {
-    Paragraph,
-    Heading,
-    Raw,
-    List,
-    Quote,
-    Image,
-}
-
-type SectionMetadata = {
-    title: string,
-    toc_title_subtitle_override: string|null,
-    subtitle: string | null,
-    authors: PersonOrString[],
-    editors: PersonOrString[],
-    web_url: string | null,
-    identifiers: Identifier[],
-    published: Date | null,
-    last_changed: Date | null,
-    lang: string | null,
-};
-
-type PersonOrString =
-    | {Person: Person}
-    | {NameString: string};
 
 export type PersonUuidOrString =
     | {PersonUuid: string}
@@ -1007,15 +963,7 @@ export function TemplateAPI() {
 
     /** Sets the template's name and description only, see `update_template_metadata` in the API. */
     async function update_template_metadata(template_id: string, name: string, description: string) {
-        const response = await fetch(`/api/templates/${template_id}/metadata`, {
-            method: 'POST',
-            headers: {
-                'Content-Type': 'application/json'
-            },
-            body: JSON.stringify({name, description})
-        });
-
-        return await unwrap<null>(response, "update template");
+        return request<null>('update template', 'POST', `/api/templates/${template_id}/metadata`, {name, description});
     }
 
     async function update_template(template: ProjectTemplateV2) {
@@ -1593,63 +1541,6 @@ export function ImportAPI(){
 // These interfaces mirror the Rust types used in src/projects/api/get.rs so that
 // JSON returned from the backend can be deserialized into TypeScript safely.
 
-// Rust: pub struct ProjectMetadataV4 { ... }
-// TS representation of Rust enum vb_exchange::projects::License
-// Serde JSON (externally tagged):
-// - Unit variants serialize as a bare string, e.g. "CC0"
-// - Newtype variant serializes as an object: { Other: string }
-export type License =
-    | "CC0"
-    | "CC_BY_4"
-    | "CC_BY_SA_4"
-    | "CC_BY_ND_4"
-    | "CC_BY_NC_4"
-    | "CC_BY_NC_SA_4"
-    | "CC_BY_NC_ND_4"
-    | { Other: string };
-
-export interface ProjectMetadata {
-    title: string;
-    subtitle: string | null;
-    authors: PersonUuidOrString[] | null;
-    authors_expanded: PersonOrString[] | null;
-    editors: PersonUuidOrString[] | null;
-    editors_expanded: PersonOrString[] | null;
-    web_url: string | null;
-    identifiers: Identifier[] | null;
-    // Rust uses chrono::NaiveDate; it is serialized as an ISO date string like "YYYY-MM-DD"
-    published: string | null;
-    // Rust uses `language::Language`; represented here as BCP-47 / IETF language tags
-    languages: string[] | null;
-    number_of_pages: number | null;
-    short_abstract: string | null;
-    long_abstract: string | null;
-    // Rust uses vb_exchange::projects::Keyword; represent as plain strings
-    keywords: string[] | null;
-    ddc: string | null;
-    // Unit variants serialize as strings like "CC0"; the newtype variant serializes as { Other: string }
-    license: License | null;
-    series: string | null;
-    volume: string | null;
-    edition: string | null;
-    publisher: string | null;
-    custom_fields: Record<string, unknown> | null;
-}
-
-export type BibEntryV2 = BibEntryV3; // updated to V3 structure
-
-// Rust: pub struct ProjectSettingsV5 (from vb_exchange crate)
-// Exact TS mirror so JSON from Rust can be deserialized safely.
-export interface ProjectSettingsV5 {
-    toc_enabled: boolean;
-    csl_style: string | null;
-    csl_language_code: string | null;
-    metadata_page_additional_html: string | null;
-    cover_image_path: string | null;
-    backcover_image_path: string | null;
-    add_soft_hyphens: boolean;
-}
-
 // Rust: pub struct APIProjectData { ... }
 export interface APIProjectData {
     // Project id
@@ -1662,14 +1553,8 @@ export interface APIProjectData {
     template_id: string;
     // Optionally extended ProjectTemplate
     template_extended: ProjectTemplateV2 | null;
-    // Optionally extended ProjectMetadata
-    metadata: ProjectMetadata | null;
-    // Optionally extended ProjectSettings
-    settings: ProjectSettingsV5 | null;
-    // Optionally extended Sections
-    sections: SectionOrToc[] | null;
     // Optionally extended Bibliography
-    bibliography: Record<string, BibEntryV2> | null;
+    bibliography: Record<string, BibEntryV3> | null;
     // Optionally extend available_csl_styles
     available_csl_styles: string[] | null;
     // Optionally extend available_csl_locales
@@ -1681,7 +1566,7 @@ export function EditorAPI(){
     /**
      * Fetch the project data as JSON and deserialize into APIProjectData.
      *
-     * GET /api/projects/<project_id>?extend=template,metadata,settings,sections,bibliography
+     * GET /api/projects/<project_id>?extend=template,bibliography,available_csl_styles,available_csl_locales
      *
      * @param project_id - UUID string of the project
      * @param opts
@@ -1690,7 +1575,7 @@ export function EditorAPI(){
      */
     async function getProject(
         project_id: string,
-        opts?: { extend?: ("template"|"metadata"|"metadata.authors"|"metadata.editors"|"settings"|"sections"|"bibliography" | "available_csl_styles" | "available_csl_locales")[] }
+        opts?: { extend?: ("template" | "bibliography" | "available_csl_styles" | "available_csl_locales")[] }
     ): Promise<APIProjectData> {
         const extend = opts?.extend && opts.extend.length > 0
             ? `?extend=${opts.extend.join(",")}`
@@ -1933,22 +1818,34 @@ export class InvalidValuesError<E = FieldErrors> extends Error {
     }
 }
 
+/** Fields being edited by other connections, by section id and field name, with who edits them */
+export type FieldsLocked = { [section_id: string]: { [field: string]: Holder } };
+
+/** Thrown by `unwrap` if a patch changed fields locked by another connection (409
+ * `FieldsLocked`), nothing of the patch was saved */
+export class FieldsLockedError extends Error {
+    status = 409;
+
+    constructor(public locked: FieldsLocked) {
+        super("Some fields are being edited by someone else.");
+        // instanceof of Error subclasses only works with the prototype set (ES5 target)
+        Object.setPrototypeOf(this, FieldsLockedError.prototype);
+    }
+}
+
 export function ViewsAPI() {
     const base = (project_id: string) => `/api/projects/${project_id}`;
 
     async function get_layout(project_id: string): Promise<ProjectLayout> {
-        return unwrap<ProjectLayout>(await fetch(`${base(project_id)}/layout`), "load the layout");
+        return request<ProjectLayout>('load the layout', 'GET', `${base(project_id)}/layout`);
     }
 
     async function get_tree(project_id: string): Promise<TreeNode[]> {
-        return unwrap<TreeNode[]>(await fetch(`${base(project_id)}/tree`), "load the sections");
+        return request<TreeNode[]>('load the sections', 'GET', `${base(project_id)}/tree`);
     }
 
     async function get_section(project_id: string, section_id: string): Promise<SectionValues> {
-        return unwrap<SectionValues>(
-            await fetch(`${base(project_id)}/sections/${section_id}?expand=persons`),
-            "load the section"
-        );
+        return request<SectionValues>('load the section', 'GET', `${base(project_id)}/sections/${section_id}?expand=persons`);
     }
 
     /** Sets (or with null removes) values by section id and field name */
@@ -1964,7 +1861,7 @@ export function ViewsAPI() {
     }
 
     async function delete_section(project_id: string, section_id: string): Promise<void> {
-        await unwrap(await fetch(`${base(project_id)}/sections/${section_id}`, {method: 'DELETE'}), "delete the section");
+        await request('delete the section', 'DELETE', `${base(project_id)}/sections/${section_id}`);
     }
 
     async function move_section(project_id: string, section_id: string, target: { after: string } | { child_of: string }): Promise<void> {

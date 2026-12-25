@@ -20,7 +20,8 @@
 use crate::db::repositories::template_remotes::{
     self, GitLogEntry, Operation, PatchTemplateRemote, TemplateRemote,
 };
-use crate::db::repositories::{DbError, project_sections, templates};
+use crate::db::repositories::{DbError, templates};
+use crate::projects::collab::CollabManager;
 use crate::settings::Settings;
 use crate::templates_editor::git::TemplateFile;
 use crate::templates_editor::git::{self, CommitConfig, GitError};
@@ -42,7 +43,7 @@ use sqlx::PgPool;
 use std::cell::{Cell, RefCell};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 use url::{Host, Url};
 use uuid::Uuid;
@@ -1246,10 +1247,6 @@ async fn discard_replaced(replaced: Option<PathBuf>) {
 /// One lock per template for network operations, see the module documentation.
 static REMOTE_LOCKS: git::KeyedLocks = git::KeyedLocks::new();
 
-async fn lock_remote(template_id: Uuid) -> tokio::sync::OwnedMutexGuard<()> {
-    REMOTE_LOCKS.lock(template_id).await
-}
-
 /// The template's remote and a connection to it, after checking its URL.
 async fn checked_remote(
     pool: &PgPool,
@@ -1344,7 +1341,7 @@ async fn push_inner(
     template_id: Uuid,
     force: bool,
 ) -> Result<PushOutcome, RemoteError> {
-    let _guard = lock_remote(template_id).await;
+    let _guard = REMOTE_LOCKS.lock(template_id).await;
     let (remote, connection) = checked_remote(pool, settings, template_id).await?;
     if connection.transport != Transport::Ssh {
         return Err(RemoteError::Invalid(
@@ -1364,16 +1361,19 @@ async fn push_inner(
 
 /// Pulls the remote's state into the template, see the module documentation. `replace_local`:
 /// replace the template by the remote's state if the histories diverged. Runs to completion
-/// even if the caller is dropped.
+/// even if the caller is dropped. If the layout changed, the editors of the template's projects
+/// are told so (see `projects::collab`), by the user `by`.
 pub async fn pull(
     pool: &PgPool,
     settings: &Settings,
+    collab: &Arc<CollabManager>,
     template_id: Uuid,
     replace_local: bool,
+    by: Uuid,
 ) -> Result<PullOutcome, RemoteError> {
-    let (pool, settings) = (pool.clone(), settings.clone());
+    let (pool, settings, collab) = (pool.clone(), settings.clone(), Arc::clone(collab));
     tokio::spawn(async move {
-        let result = pull_inner(&pool, &settings, template_id, replace_local).await;
+        let result = pull_inner(&pool, &settings, &collab, template_id, replace_local, by).await;
         record(&pool, template_id, Operation::Pull, &result, |outcome| {
             (*outcome == PullOutcome::Diverged).then(|| {
                 "The template and the remote both have changes the other doesn't have. Replace \
@@ -1390,10 +1390,12 @@ pub async fn pull(
 async fn pull_inner(
     pool: &PgPool,
     settings: &Settings,
+    collab: &CollabManager,
     template_id: Uuid,
     replace_local: bool,
+    by: Uuid,
 ) -> Result<PullOutcome, RemoteError> {
-    let _guard = lock_remote(template_id).await;
+    let _guard = REMOTE_LOCKS.lock(template_id).await;
     let (remote, connection) = checked_remote(pool, settings, template_id).await?;
     let limits = PullLimits::new(settings);
     let config = CommitConfig::new(settings);
@@ -1538,10 +1540,10 @@ async fn pull_inner(
     if let Some(new_layout) = metadata
         .as_ref()
         .and_then(|metadata| metadata.layout.as_ref())
-        && let Err(e) =
-            project_sections::template_layout_changed(pool, template_id, &layout, new_layout).await
     {
-        error!("Couldn't update the project titles of template {template_id}: {e:?}");
+        collab
+            .layout_changed(pool, template_id, &layout, new_layout, by)
+            .await;
     }
     // records whatever the database made of the metadata (e.g. formatting), which pushes the
     // replacing merge commit if auto-push is on; if nothing changed, that is done here
@@ -1766,7 +1768,7 @@ pub async fn set_remote(
 ) -> Result<RemoteView, RemoteError> {
     let (url, parsed, branch) = validate(settings, &new).await?;
 
-    let _guard = lock_remote(template_id).await;
+    let _guard = REMOTE_LOCKS.lock(template_id).await;
     let existing = template_remotes::get(pool, template_id).await?;
     let forget_host_key = existing.as_ref().is_some_and(|existing| {
         parse_url(&existing.url).map_or(true, |old| {
@@ -1829,7 +1831,7 @@ pub async fn delete_remote(
     settings: &Settings,
     template_id: Uuid,
 ) -> Result<(), RemoteError> {
-    let _guard = lock_remote(template_id).await;
+    let _guard = REMOTE_LOCKS.lock(template_id).await;
     template_remotes::delete(pool, template_id).await?;
     forget_tracking(settings, template_id).await;
     Ok(())
@@ -1838,7 +1840,7 @@ pub async fn delete_remote(
 /// Replaces the deploy key of a template's remote, e.g. when the remote repository changed (a
 /// key can only be added to one repository on GitHub) or the old one leaked.
 pub async fn regenerate_key(pool: &PgPool, template_id: Uuid) -> Result<RemoteView, RemoteError> {
-    let _guard = lock_remote(template_id).await;
+    let _guard = REMOTE_LOCKS.lock(template_id).await;
     let patch = PatchTemplateRemote {
         key: Some(generate_key(template_id)?),
         ..Default::default()
@@ -1851,7 +1853,7 @@ pub async fn regenerate_key(pool: &PgPool, template_id: Uuid) -> Result<RemoteVi
 /// Forgets the remembered host key of a template's remote: the next connection trusts whatever
 /// key the host presents.
 pub async fn forget_host_key(pool: &PgPool, template_id: Uuid) -> Result<(), RemoteError> {
-    let _guard = lock_remote(template_id).await;
+    let _guard = REMOTE_LOCKS.lock(template_id).await;
     let patch = PatchTemplateRemote {
         host_key_sha256: Some(None),
         ..Default::default()
